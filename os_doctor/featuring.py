@@ -49,6 +49,154 @@ ML_FEATURES = [
     "tcp_retrans_rate",
 ]
 
+# Linux /proc-derived ML features that must not be NULL when exporting baselines.
+PROC_ML_FEATURES = (
+    "nr_running_per_core",
+    "involuntary_context_switch_rate",
+    "uninterruptible_d_state_count",
+    "cpu_iowait_time",
+    "cpu_psi_some_avg10",
+    "memory_psi_full_avg10",
+    "direct_reclaim_rate",
+    "major_page_fault_rate",
+    "io_psi_some_avg10",
+    "io_psi_full_avg10",
+    "open_fds_gradient",
+    "tcp_retrans_rate",
+)
+
+# Fault counters that remain zero at rest on healthy Linux hosts.
+ZERO_AT_REST_FEATURES = (
+    "uninterruptible_d_state_count",
+    "memory_psi_full_avg10",
+    "direct_reclaim_rate",
+    "swap_out_rate",
+    "io_psi_full_avg10",
+    "zombie_process_count",
+    "thermal_throttling_events",
+)
+
+# Continuous Linux features expected to vary across healthy ticks and receive positive tree splits.
+CONTINUOUS_LINUX_FEATURES = tuple(
+    feat for feat in ML_FEATURES if feat not in ZERO_AT_REST_FEATURES
+)
+
+# Host-dependent steady-state resource features calibrated via rolling healthy IQR windows.
+HOST_CALIBRATED_FEATURES = (
+    "cpu_usage_percent",
+    "memory_percent",
+    "nr_running_per_core",
+    "involuntary_context_switch_rate",
+    "disk_read_mb_s",
+    "disk_write_mb_s",
+    "io_latency",
+)
+
+# Deterministic Linux kernel guardrail thresholds: feature -> (comparator, threshold).
+# Catches zero-at-rest kernel stalls, pressure stalls, resource leaks, thermal throttling,
+# and single-feature faults regardless of random subspace sampling in IsolationForest.
+KERNEL_GUARDRAIL_THRESHOLDS = {
+    "uninterruptible_d_state_count":   ("ge", 2.0),
+    "memory_psi_full_avg10":           ("ge", 2.0),
+    "direct_reclaim_rate":             ("ge", 10.0),
+    "swap_out_rate":                   ("ge", 2.0),
+    "io_psi_full_avg10":               ("ge", 5.0),
+    "zombie_process_count":            ("ge", 5.0),
+    "thermal_throttling_events":       ("ge", 1.0),
+    "nr_running_per_core":             ("ge", 4.0),
+    "involuntary_context_switch_rate": ("ge", 12000.0),
+    "cpu_iowait_time":                 ("ge", 20.0),
+    "cpu_psi_some_avg10":              ("ge", 25.0),
+    "major_page_fault_rate":           ("ge", 25.0),
+    "io_psi_some_avg10":               ("ge", 20.0),
+    "open_fds_gradient":               ("ge", 25.0),
+    "cpu_frequency_deviation":         ("le", -600.0),
+    "tcp_retrans_rate":                ("ge", 5.0),
+}
+
+
+def evaluate_kernel_guardrails(raw_features):
+    """
+    Deterministically evaluate Linux kernel stall, pressure, leak, thermal,
+    and retransmission thresholds against a single raw feature mapping or Series.
+
+    Returns
+    -------
+    dict with keys:
+        triggered : bool
+        violations : list[dict]  -- [{feature, value, comparator, threshold, ratio}]
+        guardrail_score : float  -- negative anomaly_score (<= -0.15) if triggered else 0.0
+    """
+    if isinstance(raw_features, pd.DataFrame):
+        row = raw_features.iloc[0].to_dict() if not raw_features.empty else {}
+    elif isinstance(raw_features, pd.Series):
+        row = raw_features.to_dict()
+    else:
+        row = dict(raw_features or {})
+
+    violations = []
+    for feat, (op, thresh) in KERNEL_GUARDRAIL_THRESHOLDS.items():
+        raw_val = row.get(feat, 0.0)
+        try:
+            val = float(raw_val) if raw_val is not None else 0.0
+        except (TypeError, ValueError):
+            continue
+        if pd.isna(val):
+            continue
+
+        if op == "ge" and val >= thresh:
+            ratio = val / max(abs(thresh), 1e-9)
+            violations.append({
+                "feature": feat,
+                "value": round(val, 4),
+                "comparator": ">=",
+                "threshold": thresh,
+                "ratio": round(ratio, 4),
+            })
+        elif op == "le" and val <= thresh:
+            ratio = abs(val) / max(abs(thresh), 1e-9)
+            violations.append({
+                "feature": feat,
+                "value": round(val, 4),
+                "comparator": "<=",
+                "threshold": thresh,
+                "ratio": round(ratio, 4),
+            })
+
+    # Combined single D-state task + elevated I/O stall/wait check
+    try:
+        d_state = float(row.get("uninterruptible_d_state_count") or 0.0)
+        io_psi_some = float(row.get("io_psi_some_avg10") or 0.0)
+        iowait = float(row.get("cpu_iowait_time") or 0.0)
+        if (
+            d_state >= 1.0
+            and (io_psi_some >= 5.0 or iowait >= 10.0)
+            and not any(v["feature"] == "uninterruptible_d_state_count" for v in violations)
+        ):
+            violations.append({
+                "feature": "uninterruptible_d_state_count",
+                "value": round(d_state, 4),
+                "comparator": ">=",
+                "threshold": 1.0,
+                "ratio": round(max(io_psi_some / 5.0, iowait / 10.0), 4),
+            })
+    except (TypeError, ValueError):
+        pass
+
+    if not violations:
+        return {"triggered": False, "violations": [], "guardrail_score": 0.0}
+
+    violations.sort(key=lambda item: item["ratio"], reverse=True)
+    max_ratio = violations[0]["ratio"]
+    # Calibrate negative anomaly score in [-0.35, -0.15] matching IsolationForest scale
+    # consumed by llm_layer.py and dashboard/data_provider.py.
+    guardrail_score = -min(0.35, max(0.15, 0.08 + 0.07 * max_ratio))
+    return {
+        "triggered": True,
+        "violations": violations,
+        "guardrail_score": round(float(guardrail_score), 4),
+    }
+
 # layer1_sys column -> ML feature, taken as the latest value
 _LATEST_VALUE_FEATURES = {
     "nr_running_per_core": "nr_running_per_core",
@@ -100,7 +248,7 @@ def _to_epoch_seconds(iso_text):
         return float("nan")
 
 
-def extract_and_engineer_sys(db_path, window_size=120):
+def extract_and_engineer_sys(db_path, window_size=120, coerce_nulls=True):
     source_cols = sorted(set(_LATEST_VALUE_FEATURES) | set(_GRADIENT_FEATURES) | set(_DEVIATION_FEATURES))
     # ORDER BY id (insert order), not timestamp: a backwards clock jump (NTP)
     # would otherwise shuffle the rows.
@@ -126,7 +274,6 @@ def extract_and_engineer_sys(db_path, window_size=120):
     df_sys = df_sys.iloc[::-1].reset_index(drop=True)
 
     # All-NULL columns load as dtype=object with None; coerce to numeric (NaN).
-    # NaN is turned into 0.0 only at the very end.
     for col in source_cols:
         df_sys[col] = pd.to_numeric(df_sys[col], errors='coerce')
 
@@ -147,9 +294,17 @@ def extract_and_engineer_sys(db_path, window_size=120):
         rolling_baseline = df_sys[src].rolling(window=120, min_periods=1).mean()
         features[name] = df_sys[src].iloc[-1] - rolling_baseline.iloc[-1]
 
-    # Single-row frame [1, 24] in the fixed ML_FEATURES order; missing -> 0.0
-    sys_vec = pd.DataFrame([{name: features[name] for name in ML_FEATURES}])
-    sys_vec = sys_vec.astype(float).fillna(0.0).round(4)
+    # Single-row frame [1, 24] in the fixed ML_FEATURES order.
+    # At runtime inference (coerce_nulls=True), optional missing counters default to 0.0.
+    # During strict Linux baseline collection (coerce_nulls=False), NULL /proc columns
+    # remain NaN so i_forest_train.py blocks incomplete or non-Linux training sets.
+    sys_vec = pd.DataFrame([{name: features[name] for name in ML_FEATURES}]).astype(float)
+    if coerce_nulls:
+        sys_vec = sys_vec.fillna(0.0)
+    else:
+        non_proc_cols = [c for c in ML_FEATURES if c not in PROC_ML_FEATURES]
+        sys_vec[non_proc_cols] = sys_vec[non_proc_cols].fillna(0.0)
+    sys_vec = sys_vec.round(4)
     sys_vec['timestamp'] = df_sys['timestamp'].iloc[-1]   # metadata, not a feature
     return sys_vec
 
@@ -388,7 +543,7 @@ def get_inference_payload_predict(db_path, scaler=None):
         print(f"Critical error during feature engineering pipeline orchestration: {e}")
         return None, None, None
 
-def get_inference_payload_train(db_path, scaler=None):
+def get_inference_payload_train(db_path, scaler=None, coerce_nulls=False):
     # Run safety check to ensure database has enough historical data
     # We need a minimum of 120 rows (120 seconds) of system metrics to build our vectors
     conn = None
@@ -415,8 +570,8 @@ def get_inference_payload_train(db_path, scaler=None):
 
     # Sequential execution 
     try:
-        # 1. Fetch system vector
-        sys_vec = extract_and_engineer_sys(db_path)
+        # 1. Fetch system vector (preserve NULL /proc columns by default during training collection)
+        sys_vec = extract_and_engineer_sys(db_path, coerce_nulls=coerce_nulls)
         
         # 2. Fetch process vectors 
         proc_vec = extract_and_engineer_processes(db_path)
