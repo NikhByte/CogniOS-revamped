@@ -138,6 +138,8 @@ rsync -a --delete \
     --exclude='*.db-wal' \
     --exclude='*.log' \
     --exclude='dist' \
+    --exclude='target' \
+    --exclude='*.so' \
     "$SOURCE_DIR/" /opt/cognios/
 
 if [[ -f "$SOURCE_DIR/.env" && ! -e /opt/cognios/.env ]]; then

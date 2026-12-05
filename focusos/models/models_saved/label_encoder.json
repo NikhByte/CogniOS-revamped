@@ -1,0 +1,11 @@
+{
+  "classes": [
+    "BROWSING",
+    "CODING",
+    "COMPILATION",
+    "GAMING",
+    "IDLE",
+    "MEDIA_PROCESSING",
+    "VIDEO_CALL"
+  ]
+}

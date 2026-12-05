@@ -485,6 +485,7 @@ def collect_layer1_metrics():
         "uninterruptible_d_state_count": uninterruptible_d_state_count,
         "cpu_iowait_percent": cpu_iowait_percent,
         "cpu_psi_some_avg10": cpu_psi["some"],
+        "memory_psi_some_avg10": memory_psi["some"],
         "memory_psi_full_avg10": memory_psi["full"],
         "io_psi_some_avg10": io_psi["some"],
         "io_psi_full_avg10": io_psi["full"],
@@ -553,7 +554,7 @@ if __name__ == "__main__":
             metrics['net_drops'],
             json.dumps(metrics['process_data']),
             sum(metrics["num_threads"]),   # was json.dumps(list) -> text in an INTEGER column
-            **{col: metrics.get(col) for col in LAYER1_NEW_COLUMNS}
+            **{col: metrics.get(col) for col in list(LAYER1_NEW_COLUMNS) + ["udp_tcp_ratio"]}
         )
         print(f"Successfully saved Layer 1 metrics to database table 'layer1_sys' in {DB_PATH}!")
     except Exception as e:
