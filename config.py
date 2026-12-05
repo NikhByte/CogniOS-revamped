@@ -78,8 +78,19 @@ RULE_SCORE_WEIGHT_PERSISTENCE = 0.10  # weight for temporal persistence
 
 # Blackbox config
 
+DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
+_DEPRECATED_GROQ_MODELS = frozenset({"qwen/qwen3.8-27b"})
+
+
+def _normalize_groq_model(model_value) -> str:
+    cleaned = str(model_value or "").strip()
+    if not cleaned or cleaned in _DEPRECATED_GROQ_MODELS:
+        return DEFAULT_GROQ_MODEL
+    return cleaned
+
+
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
-GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
+GROQ_MODEL = _normalize_groq_model(os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL))
 BLACKBOX_DB_PATH = "blackbox/blackbox.db"
 BLACKBOX_WINDOW_SEC = 1800  # 30 minutes
 BLACKBOX_PRUNE_INTERVAL_SEC = 60 # Run database cleanup once every 60 seconds
@@ -113,6 +124,8 @@ def load_config_overrides():
             with open(CONFIG_OVERRIDES_PATH, "r") as f:
                 overrides = json.load(f)
             for k, v in overrides.items():
+                if k == "GROQ_MODEL":
+                    v = _normalize_groq_model(v)
                 globals()[k] = v
         except Exception:
             pass
@@ -120,6 +133,10 @@ def load_config_overrides():
 def save_config_overrides(updates: dict):
     """Saves user config changes from UI to config_overrides.json and updates current module globals."""
     import json
+    updates = dict(updates)
+    if "GROQ_MODEL" in updates:
+        updates["GROQ_MODEL"] = _normalize_groq_model(updates["GROQ_MODEL"])
+
     existing = {}
     if os.path.exists(CONFIG_OVERRIDES_PATH):
         try:

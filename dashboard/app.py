@@ -84,7 +84,7 @@ def render_config_dialog():
 
     with tab3:
         st.subheader("AI Explainability & Groq LLM API")
-        model_name = st.text_input("Groq LLM Model", value=str(getattr(config, "GROQ_MODEL", "qwen/qwen3.8-27b")), help="e.g. qwen/qwen3.8-27b, llama-3.3-70b-versatile, mixtral-8x7b-32768")
+        model_name = st.text_input("Groq LLM Model", value=str(getattr(config, "GROQ_MODEL", "llama-3.3-70b-versatile")), help="e.g. llama-3.3-70b-versatile, llama-3.1-8b-instant, mixtral-8x7b-32768")
         api_key = st.text_input("Groq API Key", value=str(getattr(config, "GROQ_API_KEY", "")), type="password", help="Enter your Groq API key (starts with gsk_...)")
 
     st.markdown("<hr style='border-color:#1e293b; margin:16px 0;'>", unsafe_allow_html=True)
