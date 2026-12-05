@@ -6,8 +6,8 @@ for live hybrid (ML + Rule Engine) inference across all 7 workload classes:
   IDLE · CODING · BROWSING · VIDEO_CALL · COMPILATION · GAMING · MEDIA_PROCESSING
 
 Preprocessing parameters (StandardScaler mean/scale/var, LabelEncoder classes,
-and feature column ordering) are persisted as portable JSON files instead of
-Python pickle files.
+and feature column ordering) are persisted in a single versioned JSON manifest
+(`preprocessor.json`) alongside `xgboost_model.json`.
 """
 
 from __future__ import annotations
@@ -15,14 +15,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import sys
 import threading
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import classification_report, confusion_matrix
-from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
-from sklearn.preprocessing import LabelEncoder, StandardScaler
 import xgboost as xgb
 
 # ──────────────────────────────────────────────────────────────────────
@@ -33,7 +29,9 @@ PROJECT_DIR = os.path.dirname(CURRENT_FILE)
 FOCUSOS_DIR = os.path.dirname(PROJECT_DIR)
 REPO_ROOT = os.path.dirname(FOCUSOS_DIR)
 MODELS_DIR = os.path.join(PROJECT_DIR, "models_saved")
-MIRROR_MODELS_DIR = os.path.join(FOCUSOS_DIR, "models_saved")
+PREPROCESSOR_FILENAME = "preprocessor.json"
+PREPROCESSOR_SCHEMA_VERSION = 1
+PREPROCESSOR_FORMAT = "cognios.focusos.preprocessor"
 
 _CANDIDATE_DATASET_PATHS = [
     os.path.join(REPO_ROOT, "collectors", "focusos_training_data_v5.csv"),
@@ -110,14 +108,28 @@ def normalize_workload_label(label: str) -> str:
 
 
 class JsonStandardScaler:
-    """Portable JSON-backed StandardScaler replacement (no pickle dependency)."""
+    """Portable JSON-backed StandardScaler replacement (pure NumPy, zero pickle dependency)."""
 
-    def __init__(self, mean: list[float], scale: list[float], var: list[float] | None = None, feature_columns: list[str] | None = None):
+    def __init__(
+        self,
+        mean: list[float],
+        scale: list[float],
+        var: list[float] | None = None,
+        feature_columns: list[str] | None = None,
+    ):
         self.mean_ = np.asarray(mean, dtype=np.float64)
         self.scale_ = np.asarray(scale, dtype=np.float64)
         self.var_ = np.asarray(var, dtype=np.float64) if var is not None else (self.scale_ ** 2)
         self.n_features_in_ = int(len(self.mean_))
+        if len(self.scale_) != self.n_features_in_:
+            raise ValueError(
+                f"Scaler scale length ({len(self.scale_)}) != mean length ({self.n_features_in_})."
+            )
         if feature_columns is not None:
+            if len(feature_columns) != self.n_features_in_:
+                raise ValueError(
+                    f"feature_columns length ({len(feature_columns)}) != scaler features ({self.n_features_in_})."
+                )
             self.feature_names_in_ = np.asarray(feature_columns, dtype=object)
 
     def transform(self, X) -> np.ndarray:
@@ -127,6 +139,7 @@ class JsonStandardScaler:
 
     def to_dict(self, feature_columns: list[str] | None = None) -> dict:
         return {
+            "type": "StandardScaler",
             "mean": [float(v) for v in self.mean_],
             "scale": [float(v) for v in self.scale_],
             "var": [float(v) for v in self.var_],
@@ -134,7 +147,7 @@ class JsonStandardScaler:
         }
 
     @classmethod
-    def from_sklearn(cls, scaler: StandardScaler, feature_columns: list[str] | None = None) -> "JsonStandardScaler":
+    def from_sklearn(cls, scaler, feature_columns: list[str] | None = None) -> "JsonStandardScaler":
         return cls(
             mean=scaler.mean_.tolist(),
             scale=scaler.scale_.tolist(),
@@ -146,6 +159,15 @@ class JsonStandardScaler:
     def load_json(cls, path: str) -> "JsonStandardScaler":
         with open(path, "r", encoding="utf-8") as fh:
             payload = json.load(fh)
+        if "scaler" in payload and isinstance(payload["scaler"], dict):
+            s_obj = payload["scaler"]
+            fc = payload.get("feature_columns") or s_obj.get("feature_columns")
+            return cls(
+                mean=s_obj["mean"],
+                scale=s_obj["scale"],
+                var=s_obj.get("var"),
+                feature_columns=fc,
+            )
         return cls(
             mean=payload["mean"],
             scale=payload["scale"],
@@ -155,9 +177,11 @@ class JsonStandardScaler:
 
 
 class JsonLabelEncoder:
-    """Portable JSON-backed LabelEncoder replacement (no pickle dependency)."""
+    """Portable JSON-backed LabelEncoder replacement (pure NumPy, zero pickle dependency)."""
 
     def __init__(self, classes: list[str]):
+        if not classes:
+            raise ValueError("JsonLabelEncoder requires a non-empty classes list.")
         self.classes_ = np.asarray([str(c) for c in classes], dtype=object)
         self._index = {str(c): idx for idx, c in enumerate(self.classes_)}
 
@@ -168,14 +192,76 @@ class JsonLabelEncoder:
         return np.asarray([str(self.classes_[int(i)]) for i in indices], dtype=object)
 
     def to_dict(self) -> dict:
-        return {"classes": [str(c) for c in self.classes_]}
+        return {
+            "type": "LabelEncoder",
+            "classes": [str(c) for c in self.classes_],
+        }
 
     @classmethod
     def load_json(cls, path: str) -> "JsonLabelEncoder":
         with open(path, "r", encoding="utf-8") as fh:
             payload = json.load(fh)
-        classes = payload["classes"] if isinstance(payload, dict) else payload
+        if isinstance(payload, dict) and "label_encoder" in payload:
+            classes = payload["label_encoder"]["classes"]
+        else:
+            classes = payload["classes"] if isinstance(payload, dict) else payload
         return cls(classes=[str(c) for c in classes])
+
+
+def build_preprocessor_manifest(
+    json_scaler: JsonStandardScaler,
+    json_le: JsonLabelEncoder,
+    feature_columns: list[str] | None = None,
+) -> dict:
+    """Construct the versioned preprocessor.json payload."""
+    cols = list(feature_columns or FEATURE_COLUMNS)
+    return {
+        "schema_version": PREPROCESSOR_SCHEMA_VERSION,
+        "format": PREPROCESSOR_FORMAT,
+        "feature_columns": cols,
+        "scaler": {
+            "type": "StandardScaler",
+            "mean": [float(v) for v in json_scaler.mean_],
+            "scale": [float(v) for v in json_scaler.scale_],
+            "var": [float(v) for v in json_scaler.var_],
+        },
+        "label_encoder": {
+            "type": "LabelEncoder",
+            "classes": [str(c) for c in json_le.classes_],
+        },
+    }
+
+
+def load_preprocessor_manifest(path: str) -> tuple[JsonStandardScaler, JsonLabelEncoder, list[str]]:
+    """Load and validate a versioned FocusOS preprocessor.json manifest."""
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"FocusOS preprocessor manifest not found at '{path}'.")
+    with open(path, "r", encoding="utf-8") as fh:
+        payload = json.load(fh)
+    if not isinstance(payload, dict):
+        raise ValueError(f"Invalid preprocessor manifest at '{path}': expected JSON object.")
+    version = payload.get("schema_version")
+    if version != PREPROCESSOR_SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported preprocessor schema_version={version!r} in '{path}' "
+            f"(expected {PREPROCESSOR_SCHEMA_VERSION})."
+        )
+    feature_columns = payload.get("feature_columns")
+    if not isinstance(feature_columns, list) or not feature_columns:
+        raise ValueError(f"Missing or empty 'feature_columns' in '{path}'.")
+    scaler_cfg = payload.get("scaler")
+    le_cfg = payload.get("label_encoder")
+    if not isinstance(scaler_cfg, dict) or not isinstance(le_cfg, dict):
+        raise ValueError(f"Preprocessor manifest '{path}' must include 'scaler' and 'label_encoder' objects.")
+
+    scaler = JsonStandardScaler(
+        mean=scaler_cfg["mean"],
+        scale=scaler_cfg["scale"],
+        var=scaler_cfg.get("var"),
+        feature_columns=feature_columns,
+    )
+    label_encoder = JsonLabelEncoder(classes=le_cfg["classes"])
+    return scaler, label_encoder, [str(c) for c in feature_columns]
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -188,9 +274,7 @@ class WorkloadPredictor:
         if not models_dir or not os.path.exists(os.path.join(models_dir, "xgboost_model.json")):
             candidates = [
                 MODELS_DIR,
-                MIRROR_MODELS_DIR,
                 os.path.join(REPO_ROOT, "focusos/models/models_saved"),
-                os.path.join(REPO_ROOT, "focusos/models_saved"),
             ]
             for c in candidates:
                 if os.path.exists(os.path.join(c, "xgboost_model.json")):
@@ -198,31 +282,16 @@ class WorkloadPredictor:
                     break
         self.models_dir = models_dir or MODELS_DIR
 
-        scaler_json = os.path.join(self.models_dir, "scaler.json")
-        le_json = os.path.join(self.models_dir, "label_encoder.json")
-        fc_json = os.path.join(self.models_dir, "feature_columns.json")
+        preprocessor_path = os.path.join(self.models_dir, PREPROCESSOR_FILENAME)
+        self.scaler, self.label_encoder, self.feature_columns = load_preprocessor_manifest(
+            preprocessor_path
+        )
 
-        if os.path.exists(scaler_json):
-            self.scaler = JsonStandardScaler.load_json(scaler_json)
-        else:
-            import joblib
-            self.scaler = joblib.load(os.path.join(self.models_dir, "scaler.pkl"))
-
-        if os.path.exists(le_json):
-            self.label_encoder = JsonLabelEncoder.load_json(le_json)
-        else:
-            import joblib
-            self.label_encoder = joblib.load(os.path.join(self.models_dir, "label_encoder.pkl"))
-
-        if os.path.exists(fc_json):
-            with open(fc_json, "r", encoding="utf-8") as fh:
-                loaded_fc = json.load(fh)
-            self.feature_columns = loaded_fc["feature_columns"] if isinstance(loaded_fc, dict) else list(loaded_fc)
-        else:
-            self.feature_columns = list(FEATURE_COLUMNS)
-
+        model_path = os.path.join(self.models_dir, "xgboost_model.json")
+        if not os.path.exists(model_path):
+            raise FileNotFoundError(f"FocusOS XGBoost model not found at '{model_path}'.")
         self.xgb = xgb.XGBClassifier()
-        self.xgb.load_model(os.path.join(self.models_dir, "xgboost_model.json"))
+        self.xgb.load_model(model_path)
 
     def predict(self, features_df: pd.DataFrame) -> dict | list[dict] | None:
         """
@@ -239,11 +308,11 @@ class WorkloadPredictor:
         if any(alias in work_df.columns and canon not in work_df.columns for alias, canon in _COLUMN_ALIASES.items()):
             work_df = work_df.rename(columns=_COLUMN_ALIASES)
 
-        missing = sorted(set(FEATURE_COLUMNS) - set(work_df.columns))
+        missing = sorted(set(self.feature_columns) - set(work_df.columns))
         if missing:
             raise ValueError(f"Input is missing required features: {missing}")
 
-        X_arr = work_df[FEATURE_COLUMNS].to_numpy(dtype=np.float64)
+        X_arr = work_df[self.feature_columns].to_numpy(dtype=np.float64)
         if not np.isfinite(X_arr).all():
             raise ValueError("Input contains NaN or non-finite feature values.")
 
@@ -436,24 +505,40 @@ def predict_live_workload(
 # ──────────────────────────────────────────────────────────────────────
 # Training Pipeline
 # ──────────────────────────────────────────────────────────────────────
-def _write_json_artifacts(target_dir: str, json_scaler: JsonStandardScaler, json_le: JsonLabelEncoder, model_src_path: str | None = None) -> None:
+def _write_json_artifacts(
+    target_dir: str,
+    json_scaler: JsonStandardScaler,
+    json_le: JsonLabelEncoder,
+    model_src_path: str | None = None,
+) -> None:
     os.makedirs(target_dir, exist_ok=True)
-    with open(os.path.join(target_dir, "scaler.json"), "w", encoding="utf-8") as fh:
-        json.dump(json_scaler.to_dict(FEATURE_COLUMNS), fh, indent=2)
-    with open(os.path.join(target_dir, "label_encoder.json"), "w", encoding="utf-8") as fh:
-        json.dump(json_le.to_dict(), fh, indent=2)
-    with open(os.path.join(target_dir, "feature_columns.json"), "w", encoding="utf-8") as fh:
-        json.dump(FEATURE_COLUMNS, fh, indent=2)
-    if model_src_path and os.path.abspath(model_src_path) != os.path.abspath(os.path.join(target_dir, "xgboost_model.json")):
+    manifest = build_preprocessor_manifest(json_scaler, json_le, FEATURE_COLUMNS)
+    preprocessor_path = os.path.join(target_dir, PREPROCESSOR_FILENAME)
+    with open(preprocessor_path, "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, indent=2)
+    if model_src_path and os.path.abspath(model_src_path) != os.path.abspath(
+        os.path.join(target_dir, "xgboost_model.json")
+    ):
         shutil.copy2(model_src_path, os.path.join(target_dir, "xgboost_model.json"))
-    # Remove obsolete pickle artifacts if present
-    for stale_pkl in ("scaler.pkl", "label_encoder.pkl", "feature_columns.pkl"):
-        pkl_path = os.path.join(target_dir, stale_pkl)
-        if os.path.exists(pkl_path):
-            os.remove(pkl_path)
+    # Remove obsolete pickle and split-JSON artifacts if present
+    for stale_file in (
+        "scaler.pkl",
+        "label_encoder.pkl",
+        "feature_columns.pkl",
+        "scaler.json",
+        "label_encoder.json",
+        "feature_columns.json",
+    ):
+        stale_path = os.path.join(target_dir, stale_file)
+        if os.path.exists(stale_path):
+            os.remove(stale_path)
 
 
-def train_classifier(dataset_path: str = DATASET_PATH, models_dir: str = MODELS_DIR, sync_mirror: bool = True) -> dict:
+def train_classifier(dataset_path: str = DATASET_PATH, models_dir: str = MODELS_DIR) -> dict:
+    from sklearn.metrics import classification_report, confusion_matrix
+    from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
+    from sklearn.preprocessing import LabelEncoder, StandardScaler
+
     print("\n" + "═" * 68)
     print("  FocusOS — 7-Class Hardware-Agnostic XGBoost Classifier Training")
     print("═" * 68)
@@ -581,12 +666,8 @@ def train_classifier(dataset_path: str = DATASET_PATH, models_dir: str = MODELS_
     model.save_model(model_path)
     _write_json_artifacts(models_dir, json_scaler, json_le)
 
-    if sync_mirror and os.path.abspath(models_dir) == os.path.abspath(MODELS_DIR):
-        _write_json_artifacts(MIRROR_MODELS_DIR, json_scaler, json_le, model_src_path=model_path)
-        print(f"[train] ✓ Mirrored JSON + XGBoost artifacts → {MIRROR_MODELS_DIR}/")
-
     reset_predictor()
-    print(f"[train] ✓ Saved scaler.json, label_encoder.json, feature_columns.json, xgboost_model.json → {models_dir}/")
+    print(f"[train] ✓ Saved {PREPROCESSOR_FILENAME}, xgboost_model.json → {models_dir}/")
     print("═" * 68 + "\n")
     return {
         "test_accuracy": accuracy,
