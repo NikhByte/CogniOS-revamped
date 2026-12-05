@@ -228,7 +228,7 @@ def profile_focusos_hotspots(iterations: int = 50, sqlite_rows: int = 50_000) ->
         "spotify", "unknown_worker_1", "backup_agent", "custom_daemon",
     ]
 
-    base_ts = datetime(2026, 12, 5, 0, 0, 0, tzinfo=timezone.utc)
+    base_ts = datetime.now(timezone.utc) - timedelta(seconds=sqlite_rows)
     proc_json = json.dumps([["gcc", 42.5, 4.1], ["code", 12.0, 6.2], ["chrome", 5.1, 8.0]])
 
     with tempfile.TemporaryDirectory() as tmpdir:

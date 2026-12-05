@@ -149,7 +149,7 @@ class SystemCpuMonitor:
         """
         with self._lock:
             now = time.time()
-            iso_now = datetime.now(timezone.utc).isoformat()
+            iso_now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
             # Check if we need to prime
             needs_prime = (

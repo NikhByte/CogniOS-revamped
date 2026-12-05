@@ -124,13 +124,19 @@ class WorkloadStateManager:
         ml_workload = None
         ml_conf = 0.0
         ml_valid = False
+        prev_ml_conf = self.latest_metrics.get("ml_confidence", 0.0)
+        prev_ml_workload = self.latest_metrics.get("ml_workload", "IDLE")
+        prev_ml_probs = self.latest_metrics.get("ml_probabilities", {})
         if ml_inference and ml_inference.get("is_valid"):
             ml_workload = _normalize_wl(ml_inference.get("workload", "IDLE"))
             ml_conf = float(ml_inference.get("confidence", 0.0))
             ml_valid = True
+            prev_ml_conf = ml_conf
+            prev_ml_workload = ml_workload
+            prev_ml_probs = ml_inference.get("probabilities", {})
             self.latest_metrics["ml_confidence"] = ml_conf
             self.latest_metrics["ml_workload"] = ml_workload
-            self.latest_metrics["ml_probabilities"] = ml_inference.get("probabilities", {})
+            self.latest_metrics["ml_probabilities"] = prev_ml_probs
 
         # Record active buckets in 8-cycle rolling window and compute persistence_ratio
         active_now: set[str] = {
@@ -284,9 +290,9 @@ class WorkloadStateManager:
                 "top_process": top_proc_name,
                 "evidence": evidence_items,
                 "target_pids": target_pids,
-                "ml_confidence": ml_conf,
-                "ml_workload": ml_workload or "IDLE",
-                "ml_probabilities": ml_inference.get("probabilities", {}) if ml_inference else {},
+                "ml_confidence": prev_ml_conf,
+                "ml_workload": prev_ml_workload,
+                "ml_probabilities": prev_ml_probs,
             }
         else:
             self.latest_metrics = {
@@ -298,9 +304,9 @@ class WorkloadStateManager:
                 "top_process": "system",
                 "evidence": evidence_items,
                 "target_pids": target_pids,
-                "ml_confidence": ml_conf,
-                "ml_workload": ml_workload or "IDLE",
-                "ml_probabilities": ml_inference.get("probabilities", {}) if ml_inference else {},
+                "ml_confidence": prev_ml_conf,
+                "ml_workload": prev_ml_workload,
+                "ml_probabilities": prev_ml_probs,
             }
 
         # Track consecutive occurrences of the top workload
