@@ -951,25 +951,24 @@ def get_latest_focusos_state():
                         "cpu_attribution": float(row_dict.get("cpu_attribution") or 0.0),
                         "ram_attribution": float(row_dict.get("ram_attribution") or 0.0),
                         "score": float(row_dict.get("workload_score") or 0.0),
+                        "confidence": float(row_dict.get("ml_confidence") or 0.0),
                         "system_cpu": float(row_dict.get("system_cpu") or 0.0),
                         "system_memory": float(row_dict.get("system_memory") or 0.0),
                         "top_process": row_dict.get("top_process", "system"),
                         "evidence": evidence,
                         "consecutive_cycles": int(row_dict.get("persistence") or 0),
-                        "ml_confidence": float(row_dict.get("ml_confidence") or 0.0),
+                        "ml_confidence": 0.0,
                         "ml_workload": row_dict.get("ml_workload", "IDLE"),
                     }
     except Exception as e:
         print(f"[get_latest_focusos_state] error: {e}")
     
-    # If no recent row in DB, evaluate live telemetry on the fly (Daemon offline mode)
+    # If no recent row in DB, evaluate live telemetry deterministically (Daemon offline mode)
     try:
-        from focusos.models.classifier import predict_live_workload
         from focusos.rules.rule_engine import evaluate
         from focusos.state_manager import WorkloadStateManager
         from collectors.layer1_system import collect_layer1_metrics
 
-        ml_result = predict_live_workload()
         sys_metrics = collect_layer1_metrics()
         
         sys_metrics_norm = dict(sys_metrics)
@@ -984,7 +983,7 @@ def get_latest_focusos_state():
 
         scores = evaluate(active_processes, sys_metrics_norm)
         sm = WorkloadStateManager()
-        state = sm.update(scores, sys_metrics_norm, ml_inference=ml_result)
+        state = sm.update(scores, sys_metrics_norm)
         
         return {
             "workload": state["workload"],
@@ -992,13 +991,14 @@ def get_latest_focusos_state():
             "cpu_attribution": state["cpu_attribution"],
             "ram_attribution": state["ram_attribution"],
             "score": state["score"],
+            "confidence": state.get("confidence", 0.0),
             "system_cpu": sys_metrics.get("cpu_usage_percent", 0.0),
             "system_memory": sys_metrics_norm.get("memory_used", 0.0),
             "top_process": state["top_process"],
             "evidence": state["evidence"],
             "consecutive_cycles": state["consecutive_cycles"],
-            "ml_confidence": state.get("ml_confidence", 0.0),
-            "ml_workload": state.get("ml_workload", "IDLE"),
+            "ml_confidence": 0.0,
+            "ml_workload": state.get("workload", "IDLE"),
         }
     except Exception as e:
         print(f"[get_latest_focusos_state] fallback live evaluation error: {e}")

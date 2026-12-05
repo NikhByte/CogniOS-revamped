@@ -132,9 +132,15 @@ def extract_features(df: pd.DataFrame):
             cpu_user_system_ratio = 10.0
 
         # 17-19. Linux Pressure Stall Information (PSI)
-        psi_cpu_some = float(df["psi_metrics_cpu"].mean()) if ("psi_metrics_cpu" in df.columns and not df["psi_metrics_cpu"].isna().all()) else 0.0
-        psi_mem_some = float(df["psi_metrics_mem"].mean()) if ("psi_metrics_mem" in df.columns and not df["psi_metrics_mem"].isna().all()) else 0.0
-        psi_io_some = float(df["psi_metrics_io"].mean()) if ("psi_metrics_io" in df.columns and not df["psi_metrics_io"].isna().all()) else 0.0
+        def _mean_psi(frame: pd.DataFrame, *cols: str) -> float:
+            for col in cols:
+                if col in frame.columns and not frame[col].isna().all():
+                    return float(frame[col].mean())
+            return 0.0
+
+        psi_cpu_some = _mean_psi(df, "cpu_psi_some_avg10", "psi_metrics_cpu")
+        psi_mem_some = _mean_psi(df, "memory_psi_some_avg10", "psi_metrics_mem")
+        psi_io_some = _mean_psi(df, "io_psi_some_avg10", "psi_metrics_io")
 
         # 20-22. Process detection binary indicators
         process_col = df["process_data"].fillna("").astype(str).str.lower() if "process_data" in df.columns else pd.Series([""])

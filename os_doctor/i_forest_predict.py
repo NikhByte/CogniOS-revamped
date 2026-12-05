@@ -196,17 +196,33 @@ def load_available_models(workloads_cfg: dict | None = None) -> dict[int, dict]:
     return models
 
 
+def _normalize_confidence_pct(conf_val, default: float = 85.0) -> float:
+    """Normalizes FocusOS confidence to the [0.0, 100.0] scale expected by OS Doctor diagnosis."""
+    if conf_val is None:
+        return default
+    try:
+        val = float(conf_val)
+    except (TypeError, ValueError):
+        return default
+    if 0.0 < val <= 1.0:
+        val = val * 100.0
+    return round(min(100.0, max(0.0, val)), 2)
+
+
 def _get_default_workload_id():
-    """Default callback fetching latest workload from workload_events table or fallback."""
+    """Default callback fetching latest workload ID and 0-100 confidence from workload_events table."""
     try:
         conn = sqlite3.connect(DB_PATH, timeout=2.0)
         cursor = conn.cursor()
-        cursor.execute("SELECT workload, ml_confidence FROM workload_events ORDER BY id DESC LIMIT 1")
+        cursor.execute(
+            "SELECT workload, ml_confidence, workload_score FROM workload_events ORDER BY id DESC LIMIT 1"
+        )
         row = cursor.fetchone()
         conn.close()
         if row:
             wl_str = (row[0] or "").lower()
-            conf = float(row[1] or 0.85)
+            raw_conf = row[1] if (row[1] is not None and float(row[1]) > 0.0) else row[2]
+            conf = _normalize_confidence_pct(raw_conf, default=85.0)
             wl_map = {
                 "idle": 0, "browsing": 1, "coding": 2, "compilation": 2,
                 "media_processing": 2, "gaming": 3, "video_call": 1,
@@ -214,23 +230,23 @@ def _get_default_workload_id():
             return wl_map.get(wl_str, 2), conf
     except Exception:
         pass
-    return 2, 0.85
+    return 2, 85.0
 
 
 def _parse_workload_input(workload_input) -> tuple[int, float]:
     if isinstance(workload_input, (tuple, list)):
         wid = int(workload_input[0])
         conf = (
-            float(workload_input[1])
+            _normalize_confidence_pct(workload_input[1], default=85.0)
             if len(workload_input) > 1 and workload_input[1] is not None
-            else 0.85
+            else 85.0
         )
         return wid, conf
     if isinstance(workload_input, dict):
         wid = int(workload_input.get("workload_id", 2))
-        conf = float(workload_input.get("confidence", 0.85))
+        conf = _normalize_confidence_pct(workload_input.get("confidence"), default=85.0)
         return wid, conf
-    return int(workload_input), 0.85
+    return int(workload_input), 85.0
 
 
 def evaluate_anomaly_tick(
@@ -252,6 +268,7 @@ def evaluate_anomaly_tick(
     Writes standard {raw, scaled, workload_id, workload_name, focusos_confidence, anomaly_score}
     payloads to alerts.db whenever IsolationForest or kernel guardrails fire.
     """
+    focusos_confidence = _normalize_confidence_pct(focusos_confidence, default=85.0)
     sub_df = raw_df[ML_FEATURES]
     if all(pd.api.types.is_numeric_dtype(dt) for dt in sub_df.dtypes):
         raw_array = np.nan_to_num(sub_df.to_numpy(dtype=np.float64, copy=True), nan=0.0)

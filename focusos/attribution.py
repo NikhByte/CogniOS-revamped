@@ -11,7 +11,11 @@ def compute_cpu_attribution(
     bucket_cpu_sum: float,
     system_cpu_used: float,
     total_cores: int = 1,
-    denominator: str = "active_load"
+    denominator: str = "active_load",
+    *,
+    per_core_floor: bool = False,
+    max_proc_cpu: float = 0.0,
+    matched_proc_count: int = 1,
 ) -> float:
     """Calculates CPU Resource Attribution Score.
     
@@ -24,6 +28,8 @@ def compute_cpu_attribution(
                          Formula = (bucket_cpu_sum / max(1, total_cores)) / max(system_cpu_used, 0.1)
         - "host_capacity": Workload CPU consumption relative to full host computing capacity (0.0 to 1.0).
                          Formula = (bucket_cpu_sum / max(1, total_cores)) / 100.0
+    - per_core_floor: When True, applies per-core floor normalization so single-threaded or sequential
+                      tasks saturating a logical core on multi-core hosts are not diluted below threshold.
     """
     if system_cpu_used <= 0.1 or bucket_cpu_sum <= 0.0:
         return 0.0
@@ -37,6 +43,13 @@ def compute_cpu_attribution(
     else:
         # Default: share of active host CPU load
         attr = bucket_norm_cpu / max(system_cpu_used, 0.1)
+        if per_core_floor and cores > 1:
+            eff_procs = max(1, min(cores, int(matched_proc_count or 1)))
+            per_proc_avg_cpu = bucket_cpu_sum / eff_procs
+            single_core_pct = max(float(max_proc_cpu or 0.0), per_proc_avg_cpu)
+            if eff_procs == 1:
+                single_core_pct = max(single_core_pct, bucket_cpu_sum)
+            attr = max(attr, single_core_pct / 100.0)
         
     return min(1.0, max(0.0, round(attr, 4)))
 
@@ -72,7 +85,6 @@ def compute_evidence_score(matched_proc_count: int, bucket: str) -> float:
         )
     )
 
-    # Logarithmic scaling for multiple process instances
     score = matched_proc_count * weight
     return round(score, 2)
 
@@ -81,12 +93,13 @@ def compute_workload_score(
     cpu_attr: float,
     ram_attr: float,
     evidence_score: float,
-    persistence_ratio: float = 1.0,
+    persistence_ratio: float = 1.0 / 8.0,
     weights: dict = None
 ) -> float:
     """Calculates multi-dimensional Workload Dominance Score.
     
     Score = w_c * CPU_attr + w_m * RAM_attr + w_e * Evidence + w_t * Persistence
+    Defaults persistence_ratio to 1/8 (0.125) for first-cycle evaluations.
     """
     # If no workload evidence or resource attribution is present, score is strictly 0.0
     if cpu_attr <= 0.0 and ram_attr <= 0.0 and evidence_score <= 0.0:
