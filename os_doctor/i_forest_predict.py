@@ -5,14 +5,16 @@ import logging
 import os
 import sqlite3
 import time
+import types
 import warnings
 
 import joblib
 import numpy as np
 import pandas as pd
+from sklearn.ensemble._iforest import _average_path_length
 
 import config
-from config import ALERTS_TABLE_NAME, DB_PATH, WORKLOADS
+from config import ALERTS_TABLE_NAME, ANOMALY_CHECK_INTERVAL_SEC, DB_PATH, WORKLOADS
 from os_doctor import alerts_db
 from os_doctor.alerts_db import write_to_alerts_table
 from os_doctor.featuring import (
@@ -25,6 +27,98 @@ from os_doctor.featuring import (
 logger = logging.getLogger("os_doctor.predict")
 
 _HOST_CALIBRATED_INDICES = tuple(ML_FEATURES.index(f) for f in HOST_CALIBRATED_FEATURES)
+_HOST_CALIBRATED_INDICES_ARR = np.array(_HOST_CALIBRATED_INDICES, dtype=np.intp)
+_CPU_USAGE_IDX = ML_FEATURES.index("cpu_usage_percent")
+_MEMORY_PCT_IDX = ML_FEATURES.index("memory_percent")
+_ML_FEATURES_TUPLE = tuple(ML_FEATURES)
+
+
+def _bind_fast_single_row_scoring(model) -> None:
+    """
+    Vectorize 100-tree IsolationForest leaf-depth traversal in NumPy for single-row
+    live ticks (8 depth steps across packed 2D arrays instead of 100 joblib.Parallel
+    wrappers), preserving 1-ULP (~3e-16) parity with sklearn IsolationForest.
+    """
+    orig_compute = getattr(model, "_compute_score_samples", None)
+    if orig_compute is None or getattr(model, "_fast_scoring_bound", False):
+        return
+    n_trees = len(model.estimators_)
+    if n_trees == 0:
+        return
+    avg_max_samples = float(_average_path_length([model._max_samples])[0])
+    denom = float(n_trees) * avg_max_samples
+    max_nodes = max(t.tree_.node_count for t in model.estimators_)
+    max_depth = max(t.tree_.max_depth for t in model.estimators_)
+
+    c_left = np.zeros((n_trees, max_nodes), dtype=np.intp)
+    c_right = np.zeros((n_trees, max_nodes), dtype=np.intp)
+    t_feat = np.full((n_trees, max_nodes), -2, dtype=np.intp)
+    t_thresh = np.zeros((n_trees, max_nodes), dtype=np.float64)
+    t_contrib = np.zeros((n_trees, max_nodes), dtype=np.float64)
+
+    for i, (est, feats) in enumerate(zip(model.estimators_, model.estimators_features_)):
+        tr = est.tree_
+        nc = tr.node_count
+        c_left[i, :nc] = tr.children_left
+        c_right[i, :nc] = tr.children_right
+        raw_f = tr.feature
+        t_feat[i, :nc] = np.where(raw_f >= 0, feats[np.maximum(raw_f, 0)], -2)
+        t_thresh[i, :nc] = tr.threshold
+        t_contrib[i, :nc] = (
+            model._decision_path_lengths[i] + model._average_path_length_per_tree[i] - 1.0
+        )
+
+    t_idx = np.arange(n_trees, dtype=np.intp)
+    estimators_and_feats = tuple(zip(model.estimators_, model.estimators_features_))
+    dpl = model._decision_path_lengths
+    apl = model._average_path_length_per_tree
+
+    def _fast_compute_score_samples(self, X, subsample_features):
+        n_samples = X.shape[0]
+        if n_samples == 1 and denom != 0.0 and np.isfinite(X).all():
+            xr = X[0]
+            nodes = np.zeros(n_trees, dtype=np.intp)
+            for _ in range(max_depth):
+                f_i = t_feat[t_idx, nodes]
+                active = f_i >= 0
+                if not active.any():
+                    break
+                safe_f = np.where(active, f_i, 0)
+                go_l = xr[safe_f] <= t_thresh[t_idx, nodes]
+                nodes = np.where(
+                    active,
+                    np.where(go_l, c_left[t_idx, nodes], c_right[t_idx, nodes]),
+                    nodes,
+                )
+            return np.array([2.0 ** (-float(np.sum(t_contrib[t_idx, nodes])) / denom)], dtype=np.float64)
+        if n_samples <= 32:
+            depths = np.zeros(n_samples, dtype=np.float64, order="f")
+            for tree_idx, (tree, features) in enumerate(estimators_and_feats):
+                X_sub = X[:, features] if subsample_features else X
+                leaves = tree.tree_.apply(X_sub)
+                depths += dpl[tree_idx][leaves] + apl[tree_idx][leaves] - 1.0
+            return 2.0 ** (-np.divide(depths, denom, out=np.ones_like(depths), where=denom != 0.0))
+        return orig_compute(X, subsample_features)
+
+    orig_score_samples = getattr(model, "score_samples", None)
+    n_features_expected = int(getattr(model, "n_features_in_", 0))
+    subsample_flag = bool(model._max_features != n_features_expected)
+
+    def _fast_score_samples(self, X):
+        if (
+            type(X) is np.ndarray
+            and X.ndim == 2
+            and X.shape[0] == 1
+            and X.shape[1] == n_features_expected
+        ):
+            X_f32 = X if X.dtype == np.float32 else X.astype(np.float32)
+            return -_fast_compute_score_samples(self, X_f32, subsample_flag)
+        return orig_score_samples(X)
+
+    model._compute_score_samples = types.MethodType(_fast_compute_score_samples, model)
+    if orig_score_samples is not None and n_features_expected > 0:
+        model.score_samples = types.MethodType(_fast_score_samples, model)
+    model._fast_scoring_bound = True
 
 
 class RollingIQRCalibrator:
@@ -71,6 +165,8 @@ class RollingIQRCalibrator:
         self._windows: dict[int, deque[np.ndarray]] = {
             wid: deque(maxlen=self.window_size) for wid in WORKLOADS
         }
+        self._versions: dict[int, int] = {wid: 0 for wid in WORKLOADS}
+        self._scale_cache: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray]] = {}
 
     def sample_count(self, workload_id: int) -> int:
         buf = self._windows.get(workload_id)
@@ -82,6 +178,12 @@ class RollingIQRCalibrator:
         scaler,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return calibrated (center, scale) vectors in ML_FEATURES order."""
+        ver = self._versions.get(workload_id, 0)
+        cache_key = (workload_id, id(scaler), ver)
+        cached = self._scale_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
         center = np.array(scaler.center_, dtype=np.float64, copy=True)
         scale = np.maximum(np.array(scaler.scale_, dtype=np.float64, copy=True), 1e-9)
 
@@ -89,19 +191,22 @@ class RollingIQRCalibrator:
         if buf is None or len(buf) < self.min_ticks:
             return center, scale
 
-        hist = np.vstack(buf)[:, _HOST_CALIBRATED_INDICES]
+        hist = np.asarray(buf, dtype=np.float64)
         alpha = min(self.max_blend, len(buf) / float(self.warmup_ticks))
 
-        host_med = np.median(hist, axis=0)
-        q25, q75 = np.percentile(hist, [25.0, 75.0], axis=0)
+        q25, host_med, q75 = np.percentile(hist, [25.0, 50.0, 75.0], axis=0)
         host_iqr = q75 - q25
 
-        idx_arr = np.array(_HOST_CALIBRATED_INDICES, dtype=np.intp)
+        idx_arr = _HOST_CALIBRATED_INDICES_ARR
         center[idx_arr] = (1.0 - alpha) * center[idx_arr] + alpha * host_med
         blended_scale = (1.0 - alpha) * scale[idx_arr] + alpha * host_iqr
         # Never collapse scale below the static baseline IQR on steady-state hosts
         scale[idx_arr] = np.maximum(np.maximum(scale[idx_arr], blended_scale), 1e-9)
 
+        # Evict prior cached entries for this workload_id
+        for k in [k for k in self._scale_cache if k[0] == workload_id]:
+            self._scale_cache.pop(k, None)
+        self._scale_cache[cache_key] = (center, scale)
         return center, scale
 
     def transform(self, workload_id: int, raw_values: np.ndarray, scaler) -> np.ndarray:
@@ -118,12 +223,11 @@ class RollingIQRCalibrator:
             self._windows[workload_id] = deque(maxlen=self.window_size)
 
         vec = np.asarray(raw_vector, dtype=np.float64).reshape(-1)
-        cpu_val = vec[ML_FEATURES.index("cpu_usage_percent")]
-        mem_val = vec[ML_FEATURES.index("memory_percent")]
-        if cpu_val >= 95.0 or mem_val >= 93.0:
+        if vec[_CPU_USAGE_IDX] >= 95.0 or vec[_MEMORY_PCT_IDX] >= 93.0:
             return False
 
-        self._windows[workload_id].append(vec.copy())
+        self._windows[workload_id].append(vec[_HOST_CALIBRATED_INDICES_ARR].copy())
+        self._versions[workload_id] = self._versions.get(workload_id, 0) + 1
         return True
 
 
@@ -173,6 +277,7 @@ def _load_workload_assets(workload_id: int, workloads_cfg: dict | None = None):
         )
         model = joblib.load(model_path)
         scaler = joblib.load(scaler_path)
+    _bind_fast_single_row_scoring(model)
     return model, scaler, name
 
 
@@ -254,12 +359,21 @@ def evaluate_anomaly_tick(
     Writes standard {raw, scaled, workload_id, workload_name, focusos_confidence, anomaly_score}
     payloads to alerts.db whenever IsolationForest or kernel guardrails fire.
     """
-    sub_df = raw_df[ML_FEATURES]
-    if all(pd.api.types.is_numeric_dtype(dt) for dt in sub_df.dtypes):
-        raw_array = np.nan_to_num(sub_df.to_numpy(dtype=np.float64, copy=True), nan=0.0)
+    fast_raw = raw_df.attrs.get("_raw_row")
+    if (
+        fast_raw is not None
+        and len(raw_df) == 1
+        and tuple(raw_df.columns) == _ML_FEATURES_TUPLE
+    ):
+        raw_array = np.nan_to_num(fast_raw, nan=0.0)
     else:
-        raw_array = sub_df.apply(pd.to_numeric, errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
-    raw_dict = {ML_FEATURES[i]: float(raw_array[0, i]) for i in range(len(ML_FEATURES))}
+        sub_df = raw_df if tuple(raw_df.columns) == _ML_FEATURES_TUPLE else raw_df[ML_FEATURES]
+        if all(pd.api.types.is_numeric_dtype(dt) for dt in sub_df.dtypes):
+            raw_array = np.nan_to_num(sub_df.to_numpy(dtype=np.float64, copy=True), nan=0.0)
+        else:
+            raw_array = sub_df.apply(pd.to_numeric, errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+    row0 = raw_array[0].tolist()
+    raw_dict = {ML_FEATURES[i]: row0[i] for i in range(len(ML_FEATURES))}
 
     guardrail_result = evaluate_kernel_guardrails(raw_dict)
     guardrail_fired = guardrail_result["triggered"]
@@ -438,7 +552,7 @@ def flag_anomaly(
     *,
     stop_event=None,
     max_ticks: int | None = None,
-    poll_interval: float = 5.0,
+    poll_interval: float = ANOMALY_CHECK_INTERVAL_SEC,
     db_path: str | None = None,
     workloads_cfg: dict | None = None,
     calibrator: RollingIQRCalibrator | None = None,
