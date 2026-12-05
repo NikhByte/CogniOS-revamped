@@ -170,7 +170,18 @@ def get_predictor(models_dir: str = None) -> WorkloadPredictor:
     return _GLOBAL_PREDICTOR
 
 
-def predict_live_workload(window_df: pd.DataFrame = None, db_path: str = None) -> dict:
+MIN_CONTIGUOUS_ROWS = 5
+MAX_STALE_WINDOW_SEC = 15.0
+
+
+def predict_live_workload(
+    window_df: pd.DataFrame = None,
+    db_path: str = None,
+    *,
+    max_stale_sec: float = MAX_STALE_WINDOW_SEC,
+    min_rows: int = MIN_CONTIGUOUS_ROWS,
+    now=None,
+) -> dict:
     """
     Executes live workload inference using XGBoost on the current sliding window.
 
@@ -188,12 +199,20 @@ def predict_live_workload(window_df: pd.DataFrame = None, db_path: str = None) -
         "status": str
     }
     """
+    import time
+    from config import DB_PATH
     from focusos.sliding_window import get_window_from_db
-    from focusos.feature_engineer import extract_features
+    from focusos.feature_engineer import extract_features, truncate_contiguous_window
+    from utils.helpers import to_utc_epoch
 
     try:
         if window_df is None:
-            window_df = get_window_from_db(db_path=db_path) if db_path else get_window_from_db()
+            target_db = db_path if db_path else DB_PATH
+            window_df = get_window_from_db(
+                db_path=target_db,
+                max_stale_sec=max_stale_sec,
+                now=now,
+            )
 
         if window_df is None or window_df.empty:
             return {
@@ -207,6 +226,38 @@ def predict_live_workload(window_df: pd.DataFrame = None, db_path: str = None) -
                 "sample_count": 0,
                 "is_valid": False,
                 "status": "empty_window",
+            }
+
+        if "timestamp" in window_df.columns:
+            ref_now = time.time() if now is None else to_utc_epoch(now)
+            latest_epoch = to_utc_epoch(window_df["timestamp"].iloc[-1])
+            if latest_epoch is None or ref_now is None or (ref_now - latest_epoch) > max_stale_sec:
+                return {
+                    "workload": "IDLE",
+                    "workload_raw": "idle",
+                    "confidence": 0.0,
+                    "confidence_pct": 0.0,
+                    "probabilities": {"browsing": 0.0, "coding": 0.0, "idle": 1.0, "video_call": 0.0},
+                    "features": {},
+                    "model_type": "xgboost",
+                    "sample_count": 0,
+                    "is_valid": False,
+                    "status": "stale_window",
+                }
+
+        window_df = truncate_contiguous_window(window_df)
+        if window_df is None or len(window_df) < min_rows:
+            return {
+                "workload": "IDLE",
+                "workload_raw": "idle",
+                "confidence": 0.0,
+                "confidence_pct": 0.0,
+                "probabilities": {"browsing": 0.0, "coding": 0.0, "idle": 1.0, "video_call": 0.0},
+                "features": {},
+                "model_type": "xgboost",
+                "sample_count": 0 if window_df is None else len(window_df),
+                "is_valid": False,
+                "status": "insufficient_window",
             }
 
         feats_df = extract_features(window_df)

@@ -9,7 +9,7 @@ import os
 #adding path to locate the utils
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import utils
-from utils.helpers import rate_mb_s
+from utils.helpers import format_utc_iso, rate_mb_s
 from collectors.system_cpu import sample_system_cpu
 
 # ---------------------------------------------------------------------------
@@ -171,7 +171,7 @@ def _counter_rate(current, key, elapsed):
 # collects metriics 
 def collect_layer1_metrics():
     now = time.time()
-    timestamp = datetime.now(timezone.utc).isoformat()
+    timestamp = format_utc_iso(datetime.now(timezone.utc))
     # seconds since the previous tick; None on the first tick after start.
     # Computed here because _last["time"] is overwritten in the network section.
     elapsed = (now - _last["time"]) if _last["time"] else None
