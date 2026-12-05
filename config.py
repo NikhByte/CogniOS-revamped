@@ -80,7 +80,7 @@ RULE_SCORE_WEIGHT_PERSISTENCE = 0.10  # weight for temporal persistence
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
-BLACKBOX_DB_PATH = "blackbox/blackbox.db"
+BLACKBOX_DB_PATH = os.path.join(BASE_DIR, "blackbox", "blackbox.db")
 BLACKBOX_WINDOW_SEC = 1800  # 30 minutes
 BLACKBOX_PRUNE_INTERVAL_SEC = 60 # Run database cleanup once every 60 seconds
 BLACKBOX_CRASH_GAP_SEC = 30   # SIGKILL-only fallback, not the primary check
@@ -98,13 +98,20 @@ BLACKBOX_ZOMBIE_LIMIT  = 10   # limit for zombie processes
 BLACKBOX_TEMP_CRITICAL = 85.0 # critical temperature threshold
 BLACKBOX_SWAP_CRITICAL = 80.0 # critical swap usage threshold
 
-TRAINING_DATA_PATH = "blackbox/training_vectors.jsonl"
+TRAINING_DATA_PATH = os.path.join(BASE_DIR, "blackbox", "training_vectors.jsonl")
 COLLECT_INTERVAL_SEC = 30
 ROWS_PER_VECTOR = 120  # ~2 min of telemetry per feature vector
 ANOMALY_CHECK_INTERVAL_SEC = 120  # Isolation Forest check cadence
 
 # User-editable configuration overrides from dashboard UI
 CONFIG_OVERRIDES_PATH = os.path.join(BASE_DIR, "config_overrides.json")
+
+_ANCHORED_PATH_KEYS = ("BLACKBOX_DB_PATH", "TRAINING_DATA_PATH", "DB_PATH", "OS_DOCTOR_DB_PATH", "ALERTS_DB_PATH")
+
+def _normalize_override_value(key: str, val):
+    if key in _ANCHORED_PATH_KEYS and isinstance(val, str) and val and not os.path.isabs(val):
+        return os.path.join(BASE_DIR, val)
+    return val
 
 def load_config_overrides():
     if os.path.exists(CONFIG_OVERRIDES_PATH):
@@ -113,13 +120,14 @@ def load_config_overrides():
             with open(CONFIG_OVERRIDES_PATH, "r") as f:
                 overrides = json.load(f)
             for k, v in overrides.items():
-                globals()[k] = v
+                globals()[k] = _normalize_override_value(k, v)
         except Exception:
             pass
 
 def save_config_overrides(updates: dict):
     """Saves user config changes from UI to config_overrides.json and updates current module globals."""
     import json
+    import sys
     existing = {}
     if os.path.exists(CONFIG_OVERRIDES_PATH):
         try:
@@ -127,20 +135,29 @@ def save_config_overrides(updates: dict):
                 existing = json.load(f)
         except Exception:
             pass
-    existing.update(updates)
+    normalized_updates = {k: _normalize_override_value(k, v) for k, v in updates.items()}
+    existing.update(normalized_updates)
     with open(CONFIG_OVERRIDES_PATH, "w") as f:
         json.dump(existing, f, indent=2)
 
     # Update in-memory globals
     import config
-    for k, v in updates.items():
+    for k, v in normalized_updates.items():
         setattr(config, k, v)
         globals()[k] = v
 
-    if "GROQ_API_KEY" in updates:
-        os.environ["GROQ_API_KEY"] = str(updates["GROQ_API_KEY"])
-    if "GROQ_MODEL" in updates:
-        os.environ["GROQ_MODEL"] = str(updates["GROQ_MODEL"])
+    if "GROQ_API_KEY" in normalized_updates:
+        os.environ["GROQ_API_KEY"] = str(normalized_updates["GROQ_API_KEY"])
+    if "GROQ_MODEL" in normalized_updates:
+        os.environ["GROQ_MODEL"] = str(normalized_updates["GROQ_MODEL"])
+
+    # Invalidate cached dashboard/BlackBox snapshots when thresholds or settings change
+    dp_mod = sys.modules.get("dashboard.data_provider")
+    if dp_mod is not None and hasattr(dp_mod, "clear_dashboard_caches"):
+        try:
+            dp_mod.clear_dashboard_caches()
+        except Exception:
+            pass
 
 # Load overrides on initial module import
 load_config_overrides()

@@ -1,31 +1,90 @@
 """Rolling 30-minute telemetry recorder."""
+import os
 import sqlite3
 import threading
 import time
-from config import BLACKBOX_DB_PATH, BLACKBOX_WINDOW_SEC , BLACKBOX_PRUNE_INTERVAL_SEC
+import weakref
 from pathlib import Path
+import config
+from config import BLACKBOX_DB_PATH, BLACKBOX_WINDOW_SEC, BLACKBOX_PRUNE_INTERVAL_SEC
 
-_conn_locks: dict = {}
+_INIT_BLACKBOX_DB_PATH = BLACKBOX_DB_PATH
+_INIT_BLACKBOX_WINDOW_SEC = BLACKBOX_WINDOW_SEC
+_INIT_BLACKBOX_PRUNE_INTERVAL_SEC = BLACKBOX_PRUNE_INTERVAL_SEC
+
+_locks_guard = threading.Lock()
+_conn_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
-def _get_lock(conn: sqlite3.Connection):
+class _LockedConnection(sqlite3.Connection):
+    """SQLite connection subclass supporting weak references and immediate lock cleanup on close()."""
+
+    def close(self) -> None:
+        with _locks_guard:
+            _conn_locks.pop(self, None)
+        super().close()
+
+
+def _get_lock(conn: sqlite3.Connection) -> threading.Lock | None:
     # Return the Lock registered for this connection, or None
-    return _conn_locks.get(id(conn))
+    try:
+        with _locks_guard:
+            return _conn_locks.get(conn)
+    except TypeError:
+        return None
+
+
+def _resolve_default_db_path() -> Path:
+    raw = (
+        BLACKBOX_DB_PATH
+        if BLACKBOX_DB_PATH != _INIT_BLACKBOX_DB_PATH
+        else getattr(config, "BLACKBOX_DB_PATH", BLACKBOX_DB_PATH)
+    )
+    path = Path(raw)
+    if not path.is_absolute():
+        path = Path(config.BASE_DIR) / path
+    return path
+
+
+def _resolve_window_sec() -> float:
+    val = (
+        BLACKBOX_WINDOW_SEC
+        if BLACKBOX_WINDOW_SEC != _INIT_BLACKBOX_WINDOW_SEC
+        else getattr(config, "BLACKBOX_WINDOW_SEC", BLACKBOX_WINDOW_SEC)
+    )
+    return float(val)
+
+
+def _resolve_prune_interval_sec() -> float:
+    val = (
+        BLACKBOX_PRUNE_INTERVAL_SEC
+        if BLACKBOX_PRUNE_INTERVAL_SEC != _INIT_BLACKBOX_PRUNE_INTERVAL_SEC
+        else getattr(config, "BLACKBOX_PRUNE_INTERVAL_SEC", BLACKBOX_PRUNE_INTERVAL_SEC)
+    )
+    return float(val)
 
 
 def get_blackbox_conn(db_path: str | Path | None = None) -> sqlite3.Connection:
     # Open a Blackbox database connection
-    path = Path(db_path or BLACKBOX_DB_PATH)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, check_same_thread=False)
+    if db_path is not None and str(db_path) == ":memory:":
+        conn = sqlite3.connect(":memory:", check_same_thread=False, factory=_LockedConnection)
+    else:
+        path = Path(db_path) if db_path is not None else _resolve_default_db_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(path, check_same_thread=False, factory=_LockedConnection)
 
-    # WAL mode: crash-safe writes — data survive karta hai daemon crash pe bhi
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA busy_timeout=5000")
+    try:
+        # WAL mode: crash-safe writes — data survive karta hai daemon crash pe bhi
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+    except Exception:
+        conn.close()
+        raise
 
-    # Register a dedicated Lock for this connection
-    _conn_locks[id(conn)] = threading.Lock()
+    # Register a dedicated weak-referenced Lock for this connection
+    with _locks_guard:
+        _conn_locks[conn] = threading.Lock()
     return conn
 
 
@@ -127,7 +186,7 @@ def _prune_old_records(conn: sqlite3.Connection, now: float | None = None) -> No
     current_time = time.time() if now is None else now
 
     # O(1) throttling check using the config constant
-    if current_time - _last_prune_time < BLACKBOX_PRUNE_INTERVAL_SEC:
+    if current_time - _last_prune_time < _resolve_prune_interval_sec():
         return
 
     _last_prune_time = current_time
@@ -144,7 +203,7 @@ def _prune_old_records(conn: sqlite3.Connection, now: float | None = None) -> No
     # Use min() so that during an offline gap, we anchor to the shutdown time 
     # rather than jumping forward to the current live clock and deleting history.
     base_time = min(current_time, latest_timestamp)
-    cutoff = base_time - BLACKBOX_WINDOW_SEC
+    cutoff = base_time - _resolve_window_sec()
 
     conn.execute("DELETE FROM blackbox_telemetry WHERE timestamp < ?", (cutoff,))
 
