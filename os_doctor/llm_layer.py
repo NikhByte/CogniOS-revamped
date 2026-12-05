@@ -18,6 +18,11 @@ except ImportError:
     types = None
 
 from os_doctor.alerts_db import create_connection, ensure_wal_mode, init_alerts_db
+from os_doctor.rule_diagnosis import (
+    diagnose as rule_diagnose,
+    load_all_baselines,
+    select_best_baseline,
+)
 import config
 from config import ALERTS_DB_PATH, ALERTS_TABLE_NAME
 
@@ -400,8 +405,87 @@ def call_llm(user_prompt: str, retries: int = 2) -> Optional[str]:
 
     return None
 
-# Alias for backward compatibility
-call_gemma = call_llm
+# Alias for backward compatibility (delegates dynamically so patching either works)
+def call_gemma(user_prompt: str, retries: int = 2) -> Optional[str]:
+    return call_llm(user_prompt, retries=retries)
+
+
+_rule_baselines: Optional[Dict[int, dict]] = None
+
+
+def _get_rule_baselines() -> Dict[int, dict]:
+    """Lazily load RobustScaler IQR baselines for offline rule-based fallback diagnosis."""
+    global _rule_baselines
+    if not _rule_baselines:
+        _rule_baselines = load_all_baselines()
+    return _rule_baselines
+
+
+def _build_rule_fallback_diagnosis(
+    raw_row: dict,
+    metadata_row: dict,
+    data_payload: dict,
+    *,
+    fallback_issue: str,
+    fallback_confidence: float,
+) -> dict:
+    """Populate issue, cause, suggested_action, and confidence via rule_diagnosis.diagnose."""
+    baselines = _get_rule_baselines()
+    wid = data_payload.get("workload_id")
+    workload_name = str(data_payload.get("workload_name") or "unknown")
+
+    if wid in baselines:
+        baseline = baselines[wid]
+        workload_name = baseline.get("name", workload_name)
+    elif baselines:
+        _, baseline, _ = select_best_baseline(raw_row, baselines)
+        workload_name = baseline.get("name", workload_name)
+    else:
+        baseline = {"name": workload_name, "center": {}, "scale": {}, "threshold": 0.0}
+
+    raw_fc = data_payload.get("focusos_confidence")
+    if raw_fc is None:
+        focusos_conf = 80.0
+    else:
+        try:
+            fc_val = float(raw_fc)
+            focusos_conf = fc_val * 100.0 if 0.0 < fc_val <= 1.0 else fc_val
+        except (TypeError, ValueError):
+            focusos_conf = 80.0
+
+    merged_metadata = {**raw_row, **metadata_row}
+    rule_diag = rule_diagnose(
+        raw=raw_row,
+        baseline=baseline,
+        metadata=merged_metadata,
+        workload_name=workload_name,
+        focusos_confidence=focusos_conf,
+    )
+
+    root_cause = str(rule_diag.get("root_cause") or "").strip()
+    explanation = str(rule_diag.get("explanation") or "").strip()
+    recommendations = rule_diag.get("recommendations") or []
+
+    issue_label = root_cause.split(" — ")[0].strip() if root_cause else fallback_issue
+    cause_parts = [part for part in (root_cause, explanation) if part]
+    cause_text = ". ".join(
+        p[:-1] if p.endswith(".") else p for p in cause_parts
+    )
+    if cause_text and not cause_text.endswith("."):
+        cause_text += "."
+
+    conf_obj = rule_diag.get("confidence")
+    if isinstance(conf_obj, dict) and conf_obj.get("combined") is not None:
+        rule_confidence = float(conf_obj["combined"])
+    else:
+        rule_confidence = float(fallback_confidence)
+
+    return {
+        "issue": issue_label or fallback_issue,
+        "cause": cause_text or fallback_issue,
+        "suggested_action": " ".join(str(r) for r in recommendations if r),
+        "confidence": rule_confidence,
+    }
 
 
 def parse_llm_response(raw_text: Optional[str]) -> dict:
@@ -543,12 +627,24 @@ def process_alert(conn, alert_id, metadata_json, data_json):
     else:
         prompt = build_prompt(top_process, top_metrics)
         raw_response = call_gemma(prompt)
-        llm_fields = parse_llm_response(raw_response)
-        if raw_response is not None:
-            # Only cache genuine successes — a failed call shouldn't be
-            # "remembered" as the explanation for the whole cooldown window;
-            # let the next alert retry instead.
+        if raw_response is not None and raw_response.strip():
+            llm_fields = parse_llm_response(raw_response)
+            # Only cache genuine LLM successes so transient outages retry on next alert.
             _store_explanation(fingerprint, llm_fields)
+        else:
+            fallback_fields = _build_rule_fallback_diagnosis(
+                raw_row,
+                metadata_row,
+                data_payload,
+                fallback_issue=issue,
+                fallback_confidence=confidence,
+            )
+            issue = fallback_fields["issue"]
+            confidence = fallback_fields["confidence"]
+            llm_fields = {
+                "cause": fallback_fields["cause"],
+                "suggested_action": fallback_fields["suggested_action"],
+            }
 
     diagnosis = {
         "issue": issue,

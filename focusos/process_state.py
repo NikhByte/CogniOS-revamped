@@ -15,6 +15,7 @@ except ImportError:
 
 # Global in-memory cache: pid -> original state dict
 _registry = {}
+_registry_loaded = False
 
 
 def _init_db(db_path=DB_PATH):
@@ -112,8 +113,12 @@ def _db_load(db_path=DB_PATH):
         pass
 
 
-# Populate on startup
-_db_load()
+def _ensure_loaded(db_path=DB_PATH):
+    """Lazily populate in-memory registry on first use so importing opens zero SQLite connections."""
+    global _registry_loaded
+    if not _registry_loaded:
+        _registry_loaded = True
+        _db_load(db_path)
 
 
 def save_original(proc_or_pid: int | psutil.Process, policy_name: str = "DEFAULT") -> bool:
@@ -122,6 +127,7 @@ def save_original(proc_or_pid: int | psutil.Process, policy_name: str = "DEFAULT
     Prevents duplicate overwrites (preserves initial state before ANY optimization).
     Uses create_time to protect against PID reuse.
     """
+    _ensure_loaded()
     try:
         proc = proc_or_pid if isinstance(proc_or_pid, psutil.Process) else psutil.Process(proc_or_pid)
         pid = proc.pid
@@ -165,6 +171,7 @@ def save_original(proc_or_pid: int | psutil.Process, policy_name: str = "DEFAULT
 
 def restore_process(pid: int) -> bool:
     """Restores saved scheduling parameters to a specific process."""
+    _ensure_loaded()
     if pid not in _registry:
         return False
 
@@ -224,6 +231,7 @@ def restore_process(pid: int) -> bool:
 
 def restore_all() -> int:
     """Restores all tracked processes to their original scheduling parameters."""
+    _ensure_loaded()
     restored_count = 0
     pids = list(_registry.keys())
 
@@ -236,16 +244,20 @@ def restore_all() -> int:
 
 def is_tracked(pid: int) -> bool:
     """Returns True if the PID is currently tracked in the state registry."""
+    _ensure_loaded()
     return pid in _registry
 
 
 def get_tracked_pids() -> list[int]:
     """Returns a list of all currently tracked PIDs."""
+    _ensure_loaded()
     return list(_registry.keys())
 
 
 def clear_registry():
     """Wipes the state registry (primarily for testing)."""
+    global _registry_loaded
+    _registry_loaded = True
     _registry.clear()
     _db_clear()
 

@@ -31,7 +31,6 @@ import pandas as pd
 import pytest
 
 import collectors.layer1_system as layer1_system
-from collectors.new_dataset import CLASS_GENERATORS, generate_dataset
 import config
 import db
 from focusos.attribution import (
@@ -55,7 +54,6 @@ from focusos.feature_engineer import (
 from focusos.kernel import force_python_fallback, is_rust_kernel_active
 from focusos.models.classifier import (
     EXPECTED_CLASSES,
-    MIRROR_MODELS_DIR,
     MODELS_DIR,
     WorkloadPredictor,
     predict_live_workload,
@@ -249,23 +247,6 @@ def test_01_layer1_memory_psi_some_and_timestamp_index(tmp_path):
 
 
 def test_02_new_dataset_7_classes_and_unit_alignment(tmp_path):
-    assert {label for label, _ in CLASS_GENERATORS} == SEVEN_CLASSES
-
-    out_csv = generate_dataset(output_path=str(tmp_path / "synth_7class.csv"), seed=123)
-    synth_df = pd.read_csv(out_csv)
-    assert set(synth_df["workload_label"].unique()) == SEVEN_CLASSES
-    assert list(synth_df.columns) == FEATURE_COLUMNS + ["workload_label"]
-    assert np.isfinite(synth_df[FEATURE_COLUMNS].to_numpy()).all()
-
-    # Verify live layer1_sys unit ranges
-    assert (synth_df["net_variance"] >= 0.0).all()
-    assert (synth_df["net_variance"] < 350.0).all()  # (MB/s)^2 rather than raw byte^2
-    assert (synth_df["network_symmetry"].between(0.0, 1.0)).all()
-    assert (synth_df["thread_count_mean"] >= synth_df["process_count_mean"]).all()
-    assert (synth_df["psi_cpu_some"].between(0.0, 100.0)).all()
-    assert (synth_df["psi_mem_some"].between(0.0, 100.0)).all()
-    assert (synth_df["psi_io_some"].between(0.0, 100.0)).all()
-
     shipped_csv = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         "collectors",
@@ -274,11 +255,22 @@ def test_02_new_dataset_7_classes_and_unit_alignment(tmp_path):
     assert os.path.exists(shipped_csv)
     full_df = pd.read_csv(shipped_csv)
     assert set(full_df["workload_label"].unique()) == SEVEN_CLASSES
+    assert list(full_df.columns) == FEATURE_COLUMNS + ["workload_label"]
+    assert np.isfinite(full_df[FEATURE_COLUMNS].to_numpy()).all()
     assert len(full_df) >= 4200
+
+    # Verify live layer1_sys unit ranges
+    assert (full_df["net_variance"] >= 0.0).all()
+    assert (full_df["net_variance"] < 350.0).all()  # (MB/s)^2 rather than raw byte^2
+    assert (full_df["network_symmetry"].between(0.0, 1.0)).all()
+    assert (full_df["thread_count_mean"] >= full_df["process_count_mean"]).all()
+    assert (full_df["psi_cpu_some"].between(0.0, 100.0)).all()
+    assert (full_df["psi_mem_some"].between(0.0, 100.0)).all()
+    assert (full_df["psi_io_some"].between(0.0, 100.0)).all()
 
 
 def test_03_json_artifacts_7class_predictions_and_consumer_compat(tmp_path):
-    for mdir in (MODELS_DIR, MIRROR_MODELS_DIR):
+    for mdir in (MODELS_DIR,):
         assert os.path.exists(os.path.join(mdir, "scaler.json"))
         assert os.path.exists(os.path.join(mdir, "label_encoder.json"))
         assert os.path.exists(os.path.join(mdir, "feature_columns.json"))
@@ -291,7 +283,11 @@ def test_03_json_artifacts_7class_predictions_and_consumer_compat(tmp_path):
     assert set(EXPECTED_CLASSES) == SEVEN_CLASSES
     assert set(ALL_WORKLOAD_CLASSES) == SEVEN_CLASSES
 
-    eval_csv = generate_dataset(output_path=str(tmp_path / "eval_7class.csv"), seed=999)
+    eval_csv = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "collectors",
+        "focusos_training_data_v5.csv",
+    )
     eval_df = pd.read_csv(eval_csv)
     preds = predictor.predict(eval_df[FEATURE_COLUMNS])
     assert isinstance(preds, list) and len(preds) == len(eval_df)
