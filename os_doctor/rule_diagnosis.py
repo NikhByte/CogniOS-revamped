@@ -20,9 +20,7 @@ import json
 import os
 import time
 import sqlite3
-import warnings
 
-import joblib
 import numpy as np
 
 from os_doctor.alerts_db import (
@@ -31,7 +29,7 @@ from os_doctor.alerts_db import (
     init_alerts_db,
 )
 from config import ALERTS_DB_PATH, ALERTS_TABLE_NAME, WORKLOADS, OS_DOCTOR_MODELS_DIR
-from os_doctor.featuring import ML_FEATURES
+from os_doctor.featuring import ML_FEATURES, load_scaler
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -186,45 +184,36 @@ CATEGORY_TEMPLATES: dict[str, dict] = {
 # Baseline loader — extracts center_ and scale_ from each workload scaler
 # ---------------------------------------------------------------------------
 
-def load_all_baselines() -> dict[int, dict]:
+def load_all_baselines(workloads_cfg: dict | None = None) -> dict[int, dict]:
     """
-    Load the RobustScaler for each trained workload and extract:
-      - center_  : median of each feature in raw units (the 'normal' vector)
-      - scale_   : IQR of each feature in raw units   (the normalization divisor)
-      - model    : the Isolation Forest (for threshold_)
+    Load the JSON RobustScaler baseline (`scaler_*.json`) for each trained workload
+    without `joblib.load` and extract:
+      - center    : median of each feature in raw units (the 'normal' vector)
+      - scale     : IQR of each feature in raw units   (the normalization divisor)
+      - threshold : Isolation Forest decision threshold persisted in scaler JSON
 
     Returns a dict keyed by workload_id:
     {
-        0: {"name": "idle",    "center": {...}, "scale": {...}, "threshold": float},
+        0: {"name": "idle",     "center": {...}, "scale": {...}, "threshold": float},
         1: {"name": "browsing", ...},
         ...
     }
     Missing workloads are silently skipped.
     """
+    wl_table = workloads_cfg if workloads_cfg is not None else WORKLOADS
     baselines: dict[int, dict] = {}
-    for wid, cfg in WORKLOADS.items():
+    for wid, cfg in wl_table.items():
         scaler_path = cfg["scaler_path"]
-        model_path  = cfg["model_path"]
 
-        if not os.path.exists(scaler_path) or not os.path.exists(model_path):
+        if not os.path.exists(scaler_path):
             continue
 
         try:
-            with warnings.catch_warnings():
-                warnings.filterwarnings(
-                    "ignore",
-                    message="Setting the shape on a NumPy array",
-                    category=DeprecationWarning,
-                )
-                scaler = joblib.load(scaler_path)
-                model  = joblib.load(model_path)
-
-            center = dict(zip(ML_FEATURES, scaler.center_.tolist()))
-            scale  = dict(zip(ML_FEATURES, scaler.scale_.tolist()))
-
-            # In scikit-learn >= 1.2, decision_function(X) = score_samples(X) - offset_,
-            # so points with decision_function < 0.0 are labeled -1 (anomaly).
-            threshold = float(getattr(model, "threshold_", 0.0))
+            scaler = load_scaler(scaler_path)
+            feat_names = [str(f) for f in getattr(scaler, "feature_names_in_", ML_FEATURES)]
+            center = dict(zip(feat_names, scaler.center_.tolist()))
+            scale = dict(zip(feat_names, scaler.scale_.tolist()))
+            threshold = float(getattr(scaler, "threshold_", 0.0))
 
             baselines[wid] = {
                 "name":      cfg["name"],

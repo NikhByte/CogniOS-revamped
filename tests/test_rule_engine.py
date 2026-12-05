@@ -1,5 +1,7 @@
 """Unit tests for CogniOS Deterministic Rule Engine."""
 
+import os
+import tempfile
 import unittest
 import psutil
 
@@ -94,16 +96,19 @@ class TestRuleEngine(unittest.TestCase):
         self.assertEqual(pol_unk["workload"], "UNKNOWN")
 
     def test_06_process_state_rollback(self):
-        """Test process state registry and rollback mechanism."""
-        clear_registry()
-        current_proc = psutil.Process()
-        saved = save_original(current_proc, "TEST_POLICY")
-        self.assertTrue(saved)
-        self.assertTrue(is_tracked(current_proc.pid))
+        """Test process state registry and rollback mechanism in an isolated temp database."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_db = os.path.join(tmpdir, "process_state_test.db")
+            clear_registry(db_path=tmp_db)
+            current_proc = psutil.Process()
+            saved = save_original(current_proc, "TEST_POLICY", db_path=tmp_db)
+            self.assertTrue(saved)
+            self.assertTrue(is_tracked(current_proc.pid, db_path=tmp_db))
 
-        restored = restore_process(current_proc.pid)
-        self.assertTrue(restored)
-        self.assertFalse(is_tracked(current_proc.pid))
+            restored = restore_process(current_proc.pid, db_path=tmp_db)
+            self.assertTrue(restored)
+            self.assertFalse(is_tracked(current_proc.pid, db_path=tmp_db))
+            clear_registry(db_path=tmp_db)
 
     def test_07_apply_policy_prioritization(self):
         """Test apply_policy prioritizes target processes and depresses background processes."""

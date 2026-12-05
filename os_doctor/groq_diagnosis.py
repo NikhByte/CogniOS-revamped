@@ -10,7 +10,6 @@ import json
 import time
 import os
 import sqlite3
-import joblib
 from datetime import datetime
 
 import requests
@@ -20,7 +19,7 @@ from os_doctor.alerts_db import (
     ensure_wal_mode,
     init_alerts_db,
 )
-from os_doctor.featuring import ML_FEATURES
+from os_doctor.featuring import ML_FEATURES, load_scaler
 from config import ALERTS_DB_PATH, ALERTS_TABLE_NAME, GROQ_API_KEY, GROQ_MODEL, WORKLOADS
 
 DIAGNOSES_TABLE_NAME = "diagnoses"
@@ -147,42 +146,48 @@ def fetch_undiagnosed_alerts(conn: sqlite3.Connection) -> list:
 _BASELINES_CACHE = {}
 _LAST_MTIMES = {}
 
-def get_baselines() -> dict[int, dict]:
+def get_baselines(workloads_cfg: dict | None = None) -> dict[int, dict]:
     """
-    Loads or reloads scalers if they have been updated on disk.
+    Loads or reloads JSON scalers (`scaler_*.json`) if they have been updated on disk,
+    without invoking `joblib.load`.
     """
     global _BASELINES_CACHE, _LAST_MTIMES
-    
-    for wid, cfg in WORKLOADS.items():
-        scaler_path = cfg["scaler_path"]
-        model_path  = cfg["model_path"]
 
-        if not os.path.exists(scaler_path) or not os.path.exists(model_path):
+    wl_table = workloads_cfg if workloads_cfg is not None else WORKLOADS
+    cache = {} if workloads_cfg is not None else _BASELINES_CACHE
+    mtimes = {} if workloads_cfg is not None else _LAST_MTIMES
+
+    for wid, cfg in wl_table.items():
+        scaler_path = cfg["scaler_path"]
+
+        if not os.path.exists(scaler_path):
             continue
 
         try:
-            mtime = max(os.path.getmtime(scaler_path), os.path.getmtime(model_path))
-            
+            mtime = os.path.getmtime(scaler_path)
+
             # Skip if already loaded and mtime hasn't changed
-            if wid in _BASELINES_CACHE and _LAST_MTIMES.get(wid) == mtime:
+            if wid in cache and mtimes.get(wid) == mtime:
                 continue
-                
-            scaler = joblib.load(scaler_path)
-            model  = joblib.load(model_path)
 
-            center = dict(zip(ML_FEATURES, scaler.center_.tolist()))
+            scaler = load_scaler(scaler_path)
+            feat_names = [str(f) for f in getattr(scaler, "feature_names_in_", ML_FEATURES)]
+            center = dict(zip(feat_names, scaler.center_.tolist()))
+            scale = dict(zip(feat_names, scaler.scale_.tolist()))
+            threshold = float(getattr(scaler, "threshold_", 0.0))
 
-            _BASELINES_CACHE[wid] = {
+            cache[wid] = {
                 "name":      cfg["name"],
                 "center":    center,
-                "threshold": 0.0,
+                "scale":     scale,
+                "threshold": threshold,
             }
-            _LAST_MTIMES[wid] = mtime
+            mtimes[wid] = mtime
             print(f"[diagnosis] Loaded baseline for workload '{cfg['name']}'")
         except Exception as exc:
             print(f"[diagnosis] Could not load workload {cfg['name']}: {exc}")
 
-    return _BASELINES_CACHE
+    return cache
 
 # ---------------------------------------------------------------------------
 # Engine Logic (Deviation, Top Processes, Best Baseline)
