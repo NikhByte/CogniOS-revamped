@@ -1,5 +1,6 @@
 """Deterministic rule engine for process-level resource attribution and evaluation."""
 
+from collections import deque
 import sys
 import os
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -17,27 +18,44 @@ from focusos.attribution import (
     compute_workload_score,
 )
 
+# Module-level rolling bucket history (default 8-cycle window)
+_BUCKET_HISTORY: deque[set[str]] = deque(maxlen=int(getattr(config, "RULE_HISTORY_LEN", 8)))
 
-def evaluate(processes: list[dict], system_metrics: dict) -> dict:
+
+def reset_history() -> None:
+    """Clears the module-level rolling bucket history (useful for isolated tests)."""
+    _BUCKET_HISTORY.clear()
+
+
+def evaluate(
+    processes: list[dict],
+    system_metrics: dict,
+    *,
+    bucket_history: deque | None = None,
+) -> dict:
     """Evaluates process snapshot and system metrics against deterministic rules.
     
     Args:
         processes: List of process dicts containing 'name', 'pid', 'cpu_percent', 'memory_rss_mb' (or 'memory_info').
         system_metrics: Dict with system-level metrics like 'cpu_usage_percent', 'memory_used'.
+        bucket_history: Optional caller-owned deque tracking active bucket sets over RULE_HISTORY_LEN cycles.
         
     Returns:
-        Dict mapping workload bucket names to evaluation results:
-        {
-            "COMPILATION": {
-                "cpu_attribution": float,
-                "ram_attribution": float,
-                "evidence_score": float,
-                "score": float,
-                "process_count": int,
-                "matched_processes": list[dict]
-            }, ...
-        }
+        Dict mapping workload bucket names to evaluation results.
     """
+    if hasattr(config, "reload_config_overrides_if_changed"):
+        config.reload_config_overrides_if_changed()
+
+    history_len = max(1, int(getattr(config, "RULE_HISTORY_LEN", 8)))
+    if bucket_history is None:
+        if _BUCKET_HISTORY.maxlen != history_len:
+            old_items = list(_BUCKET_HISTORY)[-history_len:]
+            _BUCKET_HISTORY.clear()
+            globals()["_BUCKET_HISTORY"] = deque(old_items, maxlen=history_len)
+        history = _BUCKET_HISTORY
+    else:
+        history = bucket_history
+
     system_cpu = max(0.1, float(system_metrics.get("cpu_usage_percent", 0.0)))
     try:
         import psutil
@@ -55,14 +73,17 @@ def evaluate(processes: list[dict], system_metrics: dict) -> dict:
 
     # Initialize bucket metrics accumulator
     buckets = {
-        b: {"cpu_sum": 0.0, "ram_sum": 0.0, "procs": []}
+        b: {"cpu_sum": 0.0, "ram_sum": 0.0, "max_cpu": 0.0, "procs": []}
         for b in WORKLOAD_BUCKETS.keys()
     }
     
     unknown_procs = []
 
-    cpu_threshold = getattr(config, "RULE_CPU_ACTIVE_THRESHOLD", 2.0)
-    ram_threshold = getattr(config, "RULE_RAM_ACTIVE_THRESHOLD", 150.0)
+    cpu_threshold = float(getattr(config, "RULE_CPU_ACTIVE_THRESHOLD", 2.0))
+    ram_threshold = float(getattr(config, "RULE_RAM_ACTIVE_THRESHOLD", 150.0))
+    attr_threshold = float(getattr(config, "RULE_ATTRIBUTION_THRESHOLD", 0.40))
+    min_evidence = float(getattr(config, "RULE_MIN_EVIDENCE_SCORE", 1.5))
+
     if ram_threshold <= 1.0 and system_ram_mb > 1.0:
         # Backward-compatibility: if configured as percentage/ratio <= 1.0, scale to system MB
         ram_threshold = (ram_threshold / 100.0) * system_ram_mb if ram_threshold > 0.05 else ram_threshold * system_ram_mb
@@ -88,11 +109,13 @@ def evaluate(processes: list[dict], system_metrics: dict) -> dict:
         
         matched_bucket = match_process_to_bucket(name)
 
-        # Relevance filter: process must meet CPU/RAM threshold or be an explicit vocab match
-        if cpu >= cpu_threshold or ram_mb >= ram_threshold or matched_bucket is not None:
+        # Relevance filter: process must actively consume CPU or RAM above configured thresholds
+        if cpu >= cpu_threshold or ram_mb >= ram_threshold:
             if matched_bucket:
                 buckets[matched_bucket]["cpu_sum"] += cpu
                 buckets[matched_bucket]["ram_sum"] += ram_mb
+                if cpu > buckets[matched_bucket]["max_cpu"]:
+                    buckets[matched_bucket]["max_cpu"] = cpu
                 buckets[matched_bucket]["procs"].append({
                     "pid": proc.get("pid"),
                     "name": name,
@@ -107,19 +130,50 @@ def evaluate(processes: list[dict], system_metrics: dict) -> dict:
                     "memory_rss_mb": ram_mb,
                 })
 
+    active_buckets_this_cycle: set[str] = {
+        b for b, data in buckets.items() if len(data["procs"]) > 0
+    }
+    if unknown_procs:
+        active_buckets_this_cycle.add("UNKNOWN")
+    history.append(active_buckets_this_cycle)
+
+    window_cap = max(1, history.maxlen or history_len)
     results = {}
 
     for bucket, data in buckets.items():
         count = len(data["procs"])
-        cpu_attr = compute_cpu_attribution(data["cpu_sum"], system_cpu, total_cores=total_cores)
+        if count > 0:
+            active_cycles = sum(1 for snap in history if bucket in snap)
+            persistence_ratio = round(min(1.0, active_cycles / float(window_cap)), 4)
+        else:
+            persistence_ratio = 0.0
+
+        cpu_attr = compute_cpu_attribution(
+            data["cpu_sum"],
+            system_cpu,
+            total_cores=total_cores,
+            per_core_floor=True,
+            max_proc_cpu=data["max_cpu"],
+            matched_proc_count=max(1, count),
+        )
         ram_attr = compute_ram_attribution(data["ram_sum"], system_ram_mb)
         evidence = compute_evidence_score(count, bucket)
-        score = compute_workload_score(cpu_attr, ram_attr, evidence)
+        combined_evidence = round(evidence + (cpu_attr * 2.0), 2) if count > 0 else 0.0
+        qualifies = bool(count > 0 and cpu_attr >= attr_threshold and combined_evidence >= min_evidence)
+        score = compute_workload_score(
+            cpu_attr,
+            ram_attr,
+            evidence,
+            persistence_ratio=persistence_ratio,
+        )
 
         results[bucket] = {
             "cpu_attribution": cpu_attr,
             "ram_attribution": ram_attr,
             "evidence_score": evidence,
+            "combined_evidence": combined_evidence,
+            "persistence_ratio": persistence_ratio,
+            "qualifies": qualifies,
             "score": score,
             "process_count": count,
             "matched_processes": data["procs"],
@@ -129,15 +183,35 @@ def evaluate(processes: list[dict], system_metrics: dict) -> dict:
     if unknown_procs:
         unk_cpu_sum = sum(p["cpu_percent"] for p in unknown_procs)
         unk_ram_sum = sum(p["memory_rss_mb"] for p in unknown_procs)
-        cpu_attr = compute_cpu_attribution(unk_cpu_sum, system_cpu, total_cores=total_cores)
+        unk_max_cpu = max((p["cpu_percent"] for p in unknown_procs), default=0.0)
+        active_cycles = sum(1 for snap in history if "UNKNOWN" in snap)
+        persistence_ratio = round(min(1.0, active_cycles / float(window_cap)), 4)
+        cpu_attr = compute_cpu_attribution(
+            unk_cpu_sum,
+            system_cpu,
+            total_cores=total_cores,
+            per_core_floor=True,
+            max_proc_cpu=unk_max_cpu,
+            matched_proc_count=len(unknown_procs),
+        )
         ram_attr = compute_ram_attribution(unk_ram_sum, system_ram_mb)
         evidence = compute_evidence_score(len(unknown_procs), "UNKNOWN")
-        score = compute_workload_score(cpu_attr, ram_attr, evidence)
+        combined_evidence = round(evidence + (cpu_attr * 2.0), 2)
+        qualifies = bool(cpu_attr >= attr_threshold and combined_evidence >= min_evidence)
+        score = compute_workload_score(
+            cpu_attr,
+            ram_attr,
+            evidence,
+            persistence_ratio=persistence_ratio,
+        )
 
         results["UNKNOWN"] = {
             "cpu_attribution": cpu_attr,
             "ram_attribution": ram_attr,
             "evidence_score": evidence,
+            "combined_evidence": combined_evidence,
+            "persistence_ratio": persistence_ratio,
+            "qualifies": qualifies,
             "score": score,
             "process_count": len(unknown_procs),
             "matched_processes": unknown_procs,
@@ -147,6 +221,7 @@ def evaluate(processes: list[dict], system_metrics: dict) -> dict:
 
 
 if __name__ == "__main__":
+    reset_history()
     sample_procs = [
         {"pid": 101, "name": "gcc", "cpu_percent": 45.0, "memory_rss_mb": 200.0},
         {"pid": 102, "name": "cc1plus", "cpu_percent": 30.0, "memory_rss_mb": 150.0},
@@ -157,11 +232,14 @@ if __name__ == "__main__":
     assert "COMPILATION" in eval_res_1
     comp_1 = eval_res_1["COMPILATION"]
     assert comp_1["process_count"] == 2
+    assert comp_1["persistence_ratio"] == 0.125
     assert comp_1["cpu_attribution"] == round(75.0 / 85.0, 4)
 
+    reset_history()
     sample_sys_16 = {"cpu_usage_percent": 85.0, "memory_used": 4000.0, "core_count": 16}
     eval_res_16 = evaluate(sample_procs, sample_sys_16)
     comp_16 = eval_res_16["COMPILATION"]
-    assert comp_16["cpu_attribution"] == round((75.0 / 16.0) / 85.0, 4)
+    assert comp_16["qualifies"] is True
+    assert comp_16["score"] > eval_res_16["BROWSING"]["score"]
 
     print(f"[✔] rule_engine evaluation passed successfully. COMPILATION score: {comp_1['score']}")

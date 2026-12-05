@@ -1,11 +1,11 @@
 """Daemon entry point for CogniOS — runs Layer 1 and Layer 2 collection concurrently."""
+from collections import deque
 import ctypes
 import os
 import sys
 import time
 import json
 import signal
-import sys
 import threading
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -42,10 +42,8 @@ from focusos.rules.rule_engine import evaluate
 from focusos.state_manager import WorkloadStateManager, WorkloadState
 from focusos.policy import get_policy
 from focusos.optimisation import apply_policy, restore_workload_state
-from focusos.llm_explainer import generate_explanation
-from focusos.models.classifier import predict_live_workload
 
-_current_doctor_workload = {"id": 2, "confidence": 0.85}
+_current_doctor_workload = {"id": 2, "confidence": 85.0}
 
 def _get_workload_for_doctor():
     return _current_doctor_workload["id"], _current_doctor_workload["confidence"]
@@ -230,10 +228,14 @@ def run_rule_engine_loop(stop_event):
         db.init_optimization_events_table(conn)
 
         baselines = {}
-        contention_threshold = getattr(config, "RULE_SYSTEM_CPU_CONTENTION", 35.0)
+        bucket_history = deque(maxlen=int(getattr(config, "RULE_HISTORY_LEN", 8)))
 
         while not stop_event.is_set():
             try:
+                if hasattr(config, "reload_config_overrides_if_changed"):
+                    config.reload_config_overrides_if_changed()
+                contention_threshold = float(getattr(config, "RULE_SYSTEM_CPU_CONTENTION", 35.0))
+
                 # If synthetic simulation mode is active, do not overwrite simulated workload state
                 sim_file = os.path.join(BASE_DIR, "simulation_state.json")
                 if os.path.exists(sim_file):
@@ -272,22 +274,19 @@ def run_rule_engine_loop(stop_event):
                 mem_bytes = sys_metrics_norm.get("memory_used", 0)
                 sys_metrics_norm["memory_used"] = float(mem_bytes) / (1024 * 1024) if mem_bytes > 1024 else float(mem_bytes)
 
-                # Get ML Inference for current window
-                ml_result = predict_live_workload()
+                # Evaluate against deterministic workload rules (no live ML runtime)
+                scores = evaluate(active_processes, sys_metrics_norm, bucket_history=bucket_history)
+                state = state_manager.update(scores, sys_metrics_norm)
 
-                # Evaluate against deterministic workload rules
-                scores = evaluate(active_processes, sys_metrics_norm)
-                state = state_manager.update(scores, sys_metrics_norm, ml_inference=ml_result)
-
-                # Dynamically sync FocusOS detected workload to OS Doctor anomaly baseline
+                # Dynamically sync FocusOS detected workload and 0-100 confidence to OS Doctor anomaly baseline
                 wl_map = {
                     "IDLE": 0, "BROWSING": 1, "CODING": 2, "COMPILATION": 2,
                     "MEDIA_PROCESSING": 2, "GAMING": 3, "VIDEO_CALL": 1,
                 }
                 _current_doctor_workload["id"] = wl_map.get(state.get("workload", "").upper(), 2)
-                _current_doctor_workload["confidence"] = float(state.get("ml_confidence", 0.85) or 0.85)
+                _current_doctor_workload["confidence"] = float(state.get("confidence", 85.0))
 
-                # Persist telemetry event snapshot
+                # Persist telemetry event snapshot (preserving all 14 workload_events columns)
                 db.write_workload_event(
                     conn,
                     now,
@@ -301,8 +300,8 @@ def run_rule_engine_loop(stop_event):
                     state["top_process"],
                     json.dumps(state["evidence"]),
                     state["consecutive_cycles"],
-                    state.get("ml_confidence", 0.0),
-                    state.get("ml_workload", "IDLE"),
+                    state.get("confidence", 0.0),
+                    state.get("workload", "IDLE"),
                     json.dumps(state.get("ml_probabilities", {}))
                 )
 

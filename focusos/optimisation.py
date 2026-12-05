@@ -123,9 +123,10 @@ def apply_policy(policy_dict: dict, state: dict, conn=None) -> list[dict]:
 
             # Check if this process belongs to the active workload evidence
             target_pids = set(state.get("target_pids", []))
+            proc_bucket = match_process_to_bucket(p_name)
             is_target = (
-                pid in target_pids
-                or match_process_to_bucket(p_name) == workload
+                proc_bucket == workload
+                or (pid in target_pids and proc_bucket in (workload, None))
             )
 
             if is_target and target_nice != 0:

@@ -589,10 +589,11 @@ def process_alert(conn: sqlite3.Connection, alert_id: int, metadata_json: str, d
     # Cap at -5.0 anomaly score (diff = 5.0) and apply min-max scaling [0, 5] -> [0, 1]
     capped_diff = min(5.0, diff)
     score_conf = capped_diff / 5.0
-    combined_conf = round(((focusos_conf * 0.5) + (score_conf * 0.5)) * 100, 1)
+    fc_unit = min(1.0, max(0.0, (focusos_conf / 100.0) if focusos_conf > 1.0 else focusos_conf))
+    combined_conf = round(((fc_unit * 0.5) + (score_conf * 0.5)) * 100, 1)
     diagnosis["confidence"] = {
         "combined": combined_conf,
-        "focusos_confidence": round(focusos_conf * 100, 1),
+        "focusos_confidence": round(fc_unit * 100, 1),
         "score_component": round(score_conf * 100, 1),
         "anomaly_score": round(score, 4),
         "threshold": threshold,

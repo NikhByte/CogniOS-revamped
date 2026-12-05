@@ -83,9 +83,9 @@ def _reference_legacy_focusos_features(df: pd.DataFrame) -> pd.DataFrame:
     s_delta = float(max(0, df["cpu_system_time"].iloc[-1] - df["cpu_system_time"].iloc[0]))
     cpu_user_system_ratio = float(u_delta / (s_delta + 1e-5)) if (u_delta > 0 or s_delta > 0) else 10.0
 
-    psi_cpu_some = 0.0
-    psi_mem_some = 0.0
-    psi_io_some = 0.0
+    psi_cpu_some = float(df["cpu_psi_some_avg10"].mean()) if "cpu_psi_some_avg10" in df.columns and not df["cpu_psi_some_avg10"].isna().all() else 0.0
+    psi_mem_some = float(df["memory_psi_some_avg10"].mean()) if "memory_psi_some_avg10" in df.columns and not df["memory_psi_some_avg10"].isna().all() else 0.0
+    psi_io_some = float(df["io_psi_some_avg10"].mean()) if "io_psi_some_avg10" in df.columns and not df["io_psi_some_avg10"].isna().all() else 0.0
     udp_tcp = float(df["udp_tcp_ratio"].mean())
 
     process_col = df["process_data"].fillna("").astype(str).str.lower()

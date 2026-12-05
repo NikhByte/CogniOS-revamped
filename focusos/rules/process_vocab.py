@@ -47,18 +47,30 @@ PROTECTED_NAMES = {
 }
 
 
+def _compile_word_boundary_pattern(tokens: set[str]) -> re.Pattern:
+    """Compiles a word-boundary alternation regex sorted longest-token-first."""
+    ordered = sorted((re.escape(tok) for tok in tokens), key=len, reverse=True)
+    return re.compile(rf"(?:^|[^a-z0-9])(?:{'|'.join(ordered)})(?:[^a-z0-9]|$)")
+
+
+_COMPILED_BUCKET_PATTERNS: dict[str, re.Pattern] = {
+    bucket: _compile_word_boundary_pattern(tokens)
+    for bucket, tokens in WORKLOAD_BUCKETS.items()
+}
+
+_COMPILED_PROTECTED_PATTERN: re.Pattern = _compile_word_boundary_pattern(PROTECTED_NAMES)
+
+
 def match_process_to_bucket(proc_name: str) -> str | None:
-    """Matches a process name to a workload bucket using delimited token / word-boundary matching."""
+    """Matches a process name to a workload bucket using pre-compiled word-boundary regexes."""
     if not proc_name or not isinstance(proc_name, str):
         return None
 
     name_lower = os.path.basename(proc_name.strip().lower())
 
-    for bucket, tokens in WORKLOAD_BUCKETS.items():
-        for token in tokens:
-            pattern = rf"(^|[^a-z0-9]){re.escape(token)}([^a-z0-9]|$)"
-            if re.search(pattern, name_lower):
-                return bucket
+    for bucket, pattern in _COMPILED_BUCKET_PATTERNS.items():
+        if pattern.search(name_lower):
+            return bucket
 
     return None
 
@@ -69,15 +81,10 @@ def is_protected_process(proc_name: str) -> bool:
         return True
 
     name_lower = os.path.basename(proc_name.strip().lower())
-    if name_lower.startswith("kworker") or name_lower.startswith("rcu") or name_lower.startswith("mt76"):
+    if name_lower.startswith(("kworker", "rcu", "mt76")):
         return True
 
-    for prot in PROTECTED_NAMES:
-        pattern = rf"(^|[^a-z0-9]){re.escape(prot)}([^a-z0-9]|$)"
-        if re.search(pattern, name_lower):
-            return True
-
-    return False
+    return bool(_COMPILED_PROTECTED_PATTERN.search(name_lower))
 
 
 if __name__ == "__main__":

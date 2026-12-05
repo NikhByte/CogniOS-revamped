@@ -105,20 +105,45 @@ ANOMALY_CHECK_INTERVAL_SEC = 120  # Isolation Forest check cadence
 
 # User-editable configuration overrides from dashboard UI
 CONFIG_OVERRIDES_PATH = os.path.join(BASE_DIR, "config_overrides.json")
+_LAST_OVERRIDES_MTIME = None
+
 
 def load_config_overrides():
+    global _LAST_OVERRIDES_MTIME
     if os.path.exists(CONFIG_OVERRIDES_PATH):
         try:
             import json
+            mtime = os.path.getmtime(CONFIG_OVERRIDES_PATH)
             with open(CONFIG_OVERRIDES_PATH, "r") as f:
                 overrides = json.load(f)
             for k, v in overrides.items():
                 globals()[k] = v
+            _LAST_OVERRIDES_MTIME = mtime
         except Exception:
             pass
+    else:
+        _LAST_OVERRIDES_MTIME = None
+
+
+def reload_config_overrides_if_changed() -> bool:
+    """Reloads config_overrides.json if it was created or modified on disk."""
+    global _LAST_OVERRIDES_MTIME
+    if os.path.exists(CONFIG_OVERRIDES_PATH):
+        try:
+            mtime = os.path.getmtime(CONFIG_OVERRIDES_PATH)
+        except OSError:
+            return False
+        if _LAST_OVERRIDES_MTIME != mtime:
+            load_config_overrides()
+            return True
+    elif _LAST_OVERRIDES_MTIME is not None:
+        _LAST_OVERRIDES_MTIME = None
+    return False
+
 
 def save_config_overrides(updates: dict):
     """Saves user config changes from UI to config_overrides.json and updates current module globals."""
+    global _LAST_OVERRIDES_MTIME
     import json
     existing = {}
     if os.path.exists(CONFIG_OVERRIDES_PATH):
@@ -130,6 +155,10 @@ def save_config_overrides(updates: dict):
     existing.update(updates)
     with open(CONFIG_OVERRIDES_PATH, "w") as f:
         json.dump(existing, f, indent=2)
+    try:
+        _LAST_OVERRIDES_MTIME = os.path.getmtime(CONFIG_OVERRIDES_PATH)
+    except OSError:
+        pass
 
     # Update in-memory globals
     import config
