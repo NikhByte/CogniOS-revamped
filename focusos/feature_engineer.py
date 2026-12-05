@@ -7,6 +7,7 @@ for 7-class XGBoost Workload Classifier inference, accelerated via Rust PyO3
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import math
 import os
@@ -187,6 +188,21 @@ def _raw_col_to_float_list(df: pd.DataFrame, idx: int) -> list[float]:
     )
 
 
+def _parse_ts_epoch(ts) -> float | None:
+    """Fast UTC epoch parser using datetime.fromisoformat with fallback to shared to_utc_epoch."""
+    if isinstance(ts, str):
+        s = ts.strip()
+        if s:
+            try:
+                dt_obj = datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s)
+                if dt_obj.tzinfo is None:
+                    dt_obj = dt_obj.replace(tzinfo=timezone.utc)
+                return dt_obj.timestamp()
+            except ValueError:
+                pass
+    return to_utc_epoch(ts)
+
+
 def _compute_contiguous_cut(
     df: pd.DataFrame,
     col_map: dict[str, int],
@@ -200,8 +216,12 @@ def _compute_contiguous_cut(
 
     ts_col_idx = col_map.get("timestamp")
     if ts_col_idx is not None and n_rows > 1:
-        ts_vals = df._get_column_array(ts_col_idx).tolist()
-        epochs = [to_utc_epoch(ts) for ts in ts_vals]
+        cached_epochs = df.attrs.get("_utc_epochs")
+        if isinstance(cached_epochs, list) and len(cached_epochs) == n_rows:
+            epochs = cached_epochs
+        else:
+            ts_vals = df._get_column_array(ts_col_idx).tolist()
+            epochs = [_parse_ts_epoch(ts) for ts in ts_vals]
         n_ep = len(epochs)
         last_ep = epochs[-1]
         if last_ep is not None and math.isfinite(last_ep):
@@ -321,11 +341,13 @@ def _scan_process_flags_py(process_strings: list[str]) -> tuple[float, float, fl
     vscode_active = False
     browser_active = False
     compiler_active = False
+    seen_strings: set[str] = set()
 
     for raw in process_strings:
         trimmed = raw.strip()
-        if not trimmed:
+        if not trimmed or trimmed in seen_strings:
             continue
+        seen_strings.add(trimmed)
         parsed = None
         if trimmed.startswith("["):
             try:
@@ -542,11 +564,14 @@ def _prepare_window_columns(df: pd.DataFrame, cpu_cores: int | None = None):
 
 
 def _values_to_dataframe(values: list[float]) -> pd.DataFrame:
-    return pd.DataFrame(
-        np.asarray([values], dtype=np.float64),
+    arr = np.ascontiguousarray([values], dtype=np.float64)
+    df = pd.DataFrame(
+        arr,
         columns=_FEATURE_INDEX,
         copy=False,
     )
+    df.attrs["_raw_row"] = arr
+    return df
 
 
 def extract_features_py(df: pd.DataFrame, cpu_cores: int | None = None) -> pd.DataFrame | None:

@@ -112,10 +112,16 @@ def is_protected_process_py(proc_name: str) -> bool:
     if not proc_name or not isinstance(proc_name, str):
         return True
 
-    name_lower = os.path.basename(proc_name.strip().lower())
+    raw_lower = proc_name.strip().lower()
+    if not raw_lower:
+        return True
+    if raw_lower.startswith(("kworker", "rcu", "mt76")):
+        return True
+
+    name_lower = os.path.basename(raw_lower)
     if not name_lower:
         return True
-    if name_lower.startswith("kworker") or name_lower.startswith("rcu") or name_lower.startswith("mt76"):
+    if name_lower.startswith(("kworker", "rcu", "mt76")):
         return True
 
     return bool(_COMPILED_PROTECTED_PATTERN.search(name_lower))

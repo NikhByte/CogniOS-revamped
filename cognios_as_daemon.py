@@ -161,7 +161,7 @@ def run_layer1_loop(stop_event):
             except Exception as e:
                 logger.error(f"Error collecting or writing metrics: {e}")
 
-            time.sleep(1)
+            stop_event.wait(timeout=1)
 
     finally:
         logger.info("Stopping Layer 1 collection. Shutting down gracefully...")
@@ -380,7 +380,15 @@ def run_daemon():
     t1 = threading.Thread(target=run_layer1_loop, args=(stop_event,), daemon=True)
     t2 = threading.Thread(target=run_layer2_loop, args=(stop_event,), daemon=True)
     t3 = threading.Thread(target=run_rule_engine_loop, args=(stop_event,), daemon=True)
-    t4 = threading.Thread(target=flag_anomaly, args=(_get_workload_for_doctor,), daemon=True)
+    t4 = threading.Thread(
+        target=flag_anomaly,
+        args=(_get_workload_for_doctor,),
+        kwargs={
+            "stop_event": stop_event,
+            "poll_interval": getattr(config, "ANOMALY_CHECK_INTERVAL_SEC", 120),
+        },
+        daemon=True,
+    )
     t5 = threading.Thread(target=run_llm_daemon, daemon=True)
     t6 = threading.Thread(target=run_notifier, args=(stop_event,), daemon=True)
     
@@ -392,14 +400,16 @@ def run_daemon():
     t6.start()
 
     try:
-        while t1.is_alive() or t2.is_alive() or t3.is_alive():
-            time.sleep(1)
+        while not stop_event.is_set() and (t1.is_alive() or t2.is_alive() or t3.is_alive()):
+            stop_event.wait(timeout=1.0)
     except KeyboardInterrupt:
+        pass
+    finally:
         stop_event.set()
         t1.join(timeout=2)
         t2.join(timeout=2)
         t3.join(timeout=2)
-    finally:
+        t4.join(timeout=2)
         if os.path.exists(pid_file):
             try:
                 os.remove(pid_file)

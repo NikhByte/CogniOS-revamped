@@ -224,6 +224,18 @@ class WorkloadPredictor:
         self.xgb = xgb.XGBClassifier()
         self.xgb.load_model(os.path.join(self.models_dir, "xgboost_model.json"))
 
+        # Pre-cache scaler arrays, normalized class labels, and native XGBoost Booster
+        # to avoid single-row sklearn/DataFrame wrapper overhead on every live cycle.
+        self._scaler_mean = np.asarray(self.scaler.mean_, dtype=np.float64)
+        raw_scale = np.asarray(self.scaler.scale_, dtype=np.float64)
+        self._scaler_scale = np.where(raw_scale == 0.0, 1.0, raw_scale)
+        self._classes: tuple[str, ...] = tuple(
+            normalize_workload_label(c) for c in self.label_encoder.classes_
+        )
+        self._feature_columns_tuple: tuple[str, ...] = tuple(self.feature_columns)
+        self._booster: xgb.Booster = self.xgb.get_booster()
+        self._booster.set_param({"nthread": 1})
+
     def predict(self, features_df: pd.DataFrame) -> dict | list[dict] | None:
         """
         Predict workload for one or more feature rows across all 7 classes.
@@ -235,43 +247,74 @@ class WorkloadPredictor:
         if features_df is None or features_df.empty:
             return None
 
-        work_df = features_df
-        if any(alias in work_df.columns and canon not in work_df.columns for alias, canon in _COLUMN_ALIASES.items()):
-            work_df = work_df.rename(columns=_COLUMN_ALIASES)
+        raw_row = features_df.attrs.get("_raw_row")
+        if (
+            raw_row is not None
+            and len(features_df) == 1
+            and tuple(features_df.columns) == self._feature_columns_tuple
+        ):
+            X_arr = raw_row
+        elif tuple(features_df.columns) == self._feature_columns_tuple:
+            X_arr = np.ascontiguousarray(features_df.to_numpy(dtype=np.float64, copy=False))
+        else:
+            work_df = features_df
+            if any(
+                alias in work_df.columns and canon not in work_df.columns
+                for alias, canon in _COLUMN_ALIASES.items()
+            ):
+                work_df = work_df.rename(columns=_COLUMN_ALIASES)
 
-        missing = sorted(set(FEATURE_COLUMNS) - set(work_df.columns))
-        if missing:
-            raise ValueError(f"Input is missing required features: {missing}")
+            missing = sorted(set(self._feature_columns_tuple) - set(work_df.columns))
+            if missing:
+                raise ValueError(f"Input is missing required features: {missing}")
 
-        X_arr = work_df[FEATURE_COLUMNS].to_numpy(dtype=np.float64)
+            X_arr = np.ascontiguousarray(
+                work_df[list(self._feature_columns_tuple)].to_numpy(dtype=np.float64)
+            )
+
+        if X_arr.ndim == 1:
+            X_arr = X_arr.reshape(1, -1)
         if not np.isfinite(X_arr).all():
             raise ValueError("Input contains NaN or non-finite feature values.")
 
-        scaled = self.scaler.transform(X_arr)
-        probs = self.xgb.predict_proba(scaled)
-        classes = [normalize_workload_label(c) for c in self.label_encoder.classes_]
+        scaled = np.ascontiguousarray((X_arr - self._scaler_mean) / self._scaler_scale, dtype=np.float64)
+        classes = self._classes
+        n_rows = len(scaled)
+        n_classes = len(classes)
+        probs = np.asarray(self._booster.inplace_predict(scaled), dtype=np.float64).reshape(
+            n_rows, n_classes
+        )
 
-        results = []
-        for i in range(len(scaled)):
-            row_probs = probs[i]
+        if n_rows == 1:
+            row_probs = probs[0]
             pred_idx = int(np.argmax(row_probs))
-            workload_name = classes[pred_idx]
-            confidence = float(row_probs[pred_idx] * 100.0)
-
-            class_probs = {
-                classes[j]: round(float(row_probs[j]) * 100.0, 2)
-                for j in range(len(row_probs))
+            prob_list = row_probs.tolist()
+            return {
+                "workload": classes[pred_idx],
+                "confidence": round(prob_list[pred_idx] * 100.0, 2),
+                "probabilities": {
+                    classes[j]: round(prob_list[j] * 100.0, 2)
+                    for j in range(n_classes)
+                },
             }
 
+        results = []
+        for i in range(n_rows):
+            row_probs = probs[i]
+            pred_idx = int(np.argmax(row_probs))
+            prob_list = row_probs.tolist()
             results.append(
                 {
-                    "workload": workload_name,
-                    "confidence": round(confidence, 2),
-                    "probabilities": class_probs,
+                    "workload": classes[pred_idx],
+                    "confidence": round(prob_list[pred_idx] * 100.0, 2),
+                    "probabilities": {
+                        classes[j]: round(prob_list[j] * 100.0, 2)
+                        for j in range(n_classes)
+                    },
                 }
             )
 
-        return results[0] if len(results) == 1 else results
+        return results
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -402,7 +445,8 @@ def predict_live_workload(
 
         probs_pct = pred.get("probabilities", {})
         probs_ratio = {normalize_workload_label(k): round(float(v) / 100.0, 4) for k, v in probs_pct.items()}
-        features_dict = feats_df.iloc[0].to_dict()
+        feat_vals = feats_df.to_numpy(dtype=np.float64, copy=False)[0].tolist()
+        features_dict = dict(zip(feats_df.columns, feat_vals))
 
         return {
             "workload": norm_wl,

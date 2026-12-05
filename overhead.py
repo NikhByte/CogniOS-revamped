@@ -105,15 +105,190 @@ class ResourceProfiler:
         }
 
 
-def run_osd(num_ticks: int = 40) -> dict:
+def _populate_benchmark_sqlite_db(db_path: str, total_sys_rows: int = 2_000, n_proc_rows: int = 30) -> None:
+    """Create a realistic SQLite WAL benchmark DB with layer1_sys + layer2_proc telemetry."""
+    from datetime import datetime, timedelta, timezone
+    import json
+    import db
+
+    conn = db.create_connection(db_path)
+    db.init_layer2_db(conn)
+    now_dt = datetime.now(timezone.utc)
+    proc_json = json.dumps([
+        ["code", 18.5, 5.2],
+        ["google-chrome", 9.4, 7.1],
+        ["gcc", 42.0, 3.8],
+    ])
+
+    active_rows = min(max(total_sys_rows, 130), 200)
+    archive_rows = max(0, total_sys_rows - active_rows)
+    if archive_rows > 0:
+        archive_ts = (now_dt - timedelta(days=7)).isoformat(timespec="microseconds")
+        conn.execute(
+            """
+            WITH RECURSIVE cnt(x) AS (
+                SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < ?
+            )
+            INSERT INTO layer1_sys (
+                timestamp, cpu_usage_percent, cpu_freq, cpu_user_time, cpu_system_time,
+                cpu_idle_time, cpu_iowait_time, cpu_busy_time, cpu_ctx_switches,
+                memory_percent, memory_used, memory_available, memory_cached, memory_buffers,
+                swap_percent, swap_sin, swap_sout, disk_usage_percent, disk_read_mb_s,
+                disk_write_mb_s, disk_read_time, disk_write_time, net_rate_mb_s,
+                net_bytes_sent, net_bytes_recv, net_packets_sent, net_packets_recv,
+                net_errs, net_drops, load_avg_1, load_avg_5, load_avg_15,
+                total_processes, running_processes, sleeping_processes, zombie_processes,
+                avg_temp, max_temp, battery_percent, process_data, num_threads,
+                nr_running_per_core, involuntary_context_switch_rate,
+                uninterruptible_d_state_count, cpu_iowait_percent, cpu_psi_some_avg10,
+                memory_psi_some_avg10, memory_psi_full_avg10, io_psi_some_avg10,
+                io_psi_full_avg10, direct_reclaim_rate, major_page_fault_rate,
+                swap_out_rate, io_latency, system_open_fds, thermal_throttling_events,
+                tcp_retrans_rate, udp_tcp_ratio
+            )
+            SELECT
+                ?, 26.0, 2900.0, 200.0, 40.0, 600.0, 0.5, 240.0, 12000.0,
+                46.0, 8589934592, 8589934592, 2147483648, 536870912,
+                2.0, 0, 0, 48.0, 1.2, 1.8, 100, 150, 0.4,
+                1048576, 2097152, 200, 300, 0, 0, 1.4, 1.2, 1.0,
+                320, 3, 317, 0, 52.0, 58.0, 90.0, ?, 980,
+                0.35, 320.0, 0, 0.5, 2.5, 0.4, 0.0, 1.1, 0.0,
+                0.0, 0.2, 0.0, 1.1, 1400, 0.0, 0.05, 0.12
+            FROM cnt
+            """,
+            (archive_rows, archive_ts, proc_json),
+        )
+
+    fresh_rows = []
+    for i in range(active_rows):
+        ts = (now_dt - timedelta(seconds=(active_rows - 1 - i))).isoformat(timespec="microseconds")
+        fresh_rows.append((
+            ts,
+            24.0 + (i % 8) * 1.5,
+            2900.0 + (i % 5) * 20.0,
+            200.0 + i * 0.65,
+            40.0 + i * 0.12,
+            600.0 + i * 0.8,
+            0.5,
+            240.0 + i * 0.77,
+            12000.0 + i * 380.0,
+            46.0 + (i % 4) * 0.2,
+            8589934592,
+            8589934592,
+            2147483648,
+            536870912,
+            2.0,
+            0,
+            0,
+            48.0,
+            1.2,
+            1.8,
+            100 + i,
+            150 + i,
+            0.4 + (i % 3) * 0.05,
+            1048576 + i * 163840,
+            2097152 + i * 262144,
+            200 + i * 10,
+            300 + i * 14,
+            0,
+            0,
+            1.4,
+            1.2,
+            1.0,
+            320,
+            3,
+            317,
+            0,
+            52.0,
+            58.0,
+            90.0,
+            proc_json,
+            980 + (i % 4),
+            0.35,
+            320.0,
+            0,
+            0.5,
+            2.5,
+            0.4,
+            0.0,
+            1.1,
+            0.0,
+            0.0,
+            0.2,
+            0.0,
+            1.1,
+            1400 + (i % 3),
+            0.0,
+            0.05,
+            0.12,
+        ))
+
+    cols = [
+        "timestamp", "cpu_usage_percent", "cpu_freq", "cpu_user_time", "cpu_system_time",
+        "cpu_idle_time", "cpu_iowait_time", "cpu_busy_time", "cpu_ctx_switches",
+        "memory_percent", "memory_used", "memory_available", "memory_cached", "memory_buffers",
+        "swap_percent", "swap_sin", "swap_sout", "disk_usage_percent", "disk_read_mb_s",
+        "disk_write_mb_s", "disk_read_time", "disk_write_time", "net_rate_mb_s",
+        "net_bytes_sent", "net_bytes_recv", "net_packets_sent", "net_packets_recv",
+        "net_errs", "net_drops", "load_avg_1", "load_avg_5", "load_avg_15",
+        "total_processes", "running_processes", "sleeping_processes", "zombie_processes",
+        "avg_temp", "max_temp", "battery_percent", "process_data", "num_threads",
+        "nr_running_per_core", "involuntary_context_switch_rate", "uninterruptible_d_state_count",
+        "cpu_iowait_percent", "cpu_psi_some_avg10", "memory_psi_some_avg10",
+        "memory_psi_full_avg10", "io_psi_some_avg10", "io_psi_full_avg10",
+        "direct_reclaim_rate", "major_page_fault_rate", "swap_out_rate", "io_latency",
+        "system_open_fds", "thermal_throttling_events", "tcp_retrans_rate", "udp_tcp_ratio",
+    ]
+    placeholders = ", ".join("?" for _ in cols)
+    conn.executemany(
+        f"INSERT INTO layer1_sys ({', '.join(cols)}) VALUES ({placeholders})",
+        fresh_rows,
+    )
+
+    now_ep = time.time()
+    proc_rows = []
+    for j in range(max(n_proc_rows, 26)):
+        proc_rows.append((
+            now_ep - (max(n_proc_rows, 26) - 1 - j) * 5.0,
+            1001, 1, "code", "running", 18.5,
+            1002, 1, "google-chrome", "sleeping", 9.4,
+            1003, 1, "gcc", "running", 42.0,
+            0, 0, "", "", None,
+            0, 0, "", "", None,
+            1001, 1, "code", "running", 620.0, 84.0,
+            1002, 1, "google-chrome", "sleeping", 940.0, 140.0,
+            1003, 1, "gcc", "running", 310.0, 32.0,
+            0, 0, "", "", None, None,
+            0, 0, "", "", None, None,
+        ))
+    conn.executemany(
+        f"INSERT INTO layer2_proc VALUES (NULL, {', '.join('?' for _ in range(56))})",
+        proc_rows,
+    )
+    conn.commit()
+    conn.close()
+
+
+def run_osd(num_ticks: int = 40, sqlite_rows: int = 2_000) -> dict:
     """
-    Profile OS Doctor startup warning count and per-tick inference latency
-    across all four workloads (idle, browsing, coding, gaming).
+    Profile end-to-end SQLite window reads, FocusOS workload classification,
+    and OS Doctor SQLite payload extraction + anomaly scoring latency across
+    all four workloads (idle, browsing, coding, gaming).
     """
+    import tempfile
+    from focusos.feature_engineer import extract_features_from_db
+    from focusos.models.classifier import WorkloadPredictor, get_predictor
+    from focusos.sliding_window import close_cached_read_connections, get_window_from_db
+    from os_doctor.featuring import (
+        close_cached_os_doctor_connections,
+        get_inference_payload_predict,
+    )
+
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("default")
         t_load_start = time.perf_counter()
         models = load_available_models()
+        predictor: WorkloadPredictor = get_predictor()
         startup_ms = (time.perf_counter() - t_load_start) * 1000.0
 
     sklearn_warnings = [
@@ -129,59 +304,126 @@ def run_osd(num_ticks: int = 40) -> dict:
         df, ts = generate_linux_workload_dataframe(wid, n_rows=256, seed=100 + wid)
         sample_frames[wid] = (df, ts)
 
+    window_read_ms_list = []
+    focusos_classify_ms_list = []
+    osd_payload_ms_list = []
     tick_latencies_ms = []
-    metadata = {"timestamp": "2026-12-05T00:00:00+00:00", "cpu_1_name": "python3", "cpu_1_pid": 1001}
+    combined_cycle_ms_list = []
 
     wids = sorted(models)
-    for i in range(num_ticks):
-        wid = wids[i % len(wids)]
-        df_pool, ts_pool = sample_frames[wid]
-        row_df = df_pool.iloc[[i % len(df_pool)]][ML_FEATURES]
-        metadata["timestamp"] = ts_pool[i % len(ts_pool)]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        bench_db = os.path.join(tmpdir, "osd_profile.db")
+        _populate_benchmark_sqlite_db(bench_db, total_sys_rows=sqlite_rows)
 
-        t0 = time.perf_counter()
-        evaluate_anomaly_tick(
-            raw_df=row_df,
-            metadata=metadata,
-            workload_id=wid,
-            focusos_confidence=0.90,
-            models=models,
-            calibrator=calibrator,
-            persist_alert=False,
-        )
-        tick_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+        # Warm up SQLite connection caches and predictor once before timed loop
+        get_window_from_db(db_path=bench_db, limit=30)
+        warm_feats, _ = extract_features_from_db(db_path=bench_db, limit=30)
+        if warm_feats is not None:
+            predictor.predict(warm_feats)
+        get_inference_payload_predict(bench_db)
 
-    mean_ms = sum(tick_latencies_ms) / len(tick_latencies_ms) if tick_latencies_ms else 0.0
+        for i in range(num_ticks):
+            wid = wids[i % len(wids)]
+
+            # 1. SQLite sliding-window DataFrame read (focusos/sliding_window.py)
+            t_win0 = time.perf_counter()
+            get_window_from_db(db_path=bench_db, limit=30)
+            win_ms = (time.perf_counter() - t_win0) * 1000.0
+            window_read_ms_list.append(win_ms)
+
+            # 2. Live FocusOS SQLite feature engineering + XGBoost Booster.inplace_predict
+            t_fo0 = time.perf_counter()
+            feats_df, _ = extract_features_from_db(db_path=bench_db, limit=30)
+            fo_pred = predictor.predict(feats_df)
+            fo_ms = (time.perf_counter() - t_fo0) * 1000.0
+            focusos_classify_ms_list.append(fo_ms)
+            fo_conf = round(float(fo_pred["confidence"]) / 100.0, 4) if fo_pred else 0.90
+
+            # 3. OS Doctor SQLite payload extraction + IsolationForest/guardrail tick
+            t_osd0 = time.perf_counter()
+            raw_df, _, metadata = get_inference_payload_predict(bench_db)
+            t_payload_end = time.perf_counter()
+            payload_ms = (t_payload_end - t_osd0) * 1000.0
+            osd_payload_ms_list.append(payload_ms)
+
+            if raw_df is not None and not raw_df.empty:
+                scoring_df = raw_df
+                scoring_meta = metadata
+            else:
+                df_pool, ts_pool = sample_frames[wid]
+                scoring_df = df_pool.iloc[[i % len(df_pool)]][ML_FEATURES]
+                scoring_meta = {"timestamp": ts_pool[i % len(ts_pool)]}
+            evaluate_anomaly_tick(
+                raw_df=scoring_df,
+                metadata=scoring_meta,
+                workload_id=wid,
+                focusos_confidence=fo_conf,
+                models=models,
+                calibrator=calibrator,
+                persist_alert=False,
+            )
+            osd_tick_ms = (time.perf_counter() - t_osd0) * 1000.0
+            tick_latencies_ms.append(osd_tick_ms)
+            combined_cycle_ms_list.append(fo_ms + osd_tick_ms)
+
+        close_cached_read_connections()
+        close_cached_os_doctor_connections()
+
+    def _mean(vals: list[float]) -> float:
+        return (sum(vals) / len(vals)) if vals else 0.0
+
+    mean_ms = _mean(tick_latencies_ms)
     max_ms = max(tick_latencies_ms) if tick_latencies_ms else 0.0
     sorted_ms = sorted(tick_latencies_ms)
     p95_ms = sorted_ms[int(0.95 * (len(sorted_ms) - 1))] if sorted_ms else 0.0
+
+    mean_win_ms = _mean(window_read_ms_list)
+    mean_fo_ms = _mean(focusos_classify_ms_list)
+    mean_payload_ms = _mean(osd_payload_ms_list)
+    mean_combined_ms = _mean(combined_cycle_ms_list)
+    sorted_comb = sorted(combined_cycle_ms_list)
+    p95_combined_ms = sorted_comb[int(0.95 * (len(sorted_comb) - 1))] if sorted_comb else 0.0
 
     summary = {
         "models_loaded": len(models),
         "startup_ms": round(startup_ms, 3),
         "sklearn_warning_count": len(sklearn_warnings),
         "sklearn_warnings": sklearn_warnings,
+        "sqlite_rows": sqlite_rows,
         "ticks": num_ticks,
+        "mean_window_read_ms": round(mean_win_ms, 3),
+        "mean_focusos_classify_ms": round(mean_fo_ms, 3),
+        "mean_osd_payload_ms": round(mean_payload_ms, 3),
         "mean_tick_ms": round(mean_ms, 3),
         "p95_tick_ms": round(p95_ms, 3),
         "max_tick_ms": round(max_ms, 3),
+        "mean_combined_inference_ms": round(mean_combined_ms, 3),
+        "p95_combined_inference_ms": round(p95_combined_ms, 3),
     }
     print(
         f"[overhead] Models loaded: {summary['models_loaded']} | "
         f"Startup: {summary['startup_ms']:.2f} ms | "
         f"sklearn warnings: {summary['sklearn_warning_count']} | "
-        f"Tick latency mean={summary['mean_tick_ms']:.2f} ms, "
-        f"p95={summary['p95_tick_ms']:.2f} ms, max={summary['max_tick_ms']:.2f} ms"
+        f"SQLite window={summary['mean_window_read_ms']:.2f} ms | "
+        f"FocusOS={summary['mean_focusos_classify_ms']:.2f} ms | "
+        f"OS Doctor tick mean={summary['mean_tick_ms']:.2f} ms "
+        f"(payload={summary['mean_osd_payload_ms']:.2f} ms, p95={summary['p95_tick_ms']:.2f} ms) | "
+        f"Combined={summary['mean_combined_inference_ms']:.2f} ms"
     )
     return summary
 
 
-def calculate_overhead(num_ticks: int = 40) -> dict:
+def calculate_overhead(num_ticks: int = 40, sqlite_rows: int = 2_000) -> dict:
+    # 1. Measure accurate wall-clock latency without cProfile tracing overhead
+    summary = run_osd(num_ticks=num_ticks, sqlite_rows=sqlite_rows)
+
+    # 2. Collect cProfile call-graph statistics on a lightweight sample pass
     pr = cProfile.Profile()
     pr.enable()
-
-    summary = run_osd(num_ticks=num_ticks)
-
+    with io.StringIO() as quiet_buf:
+        import contextlib
+        with contextlib.redirect_stdout(quiet_buf):
+            run_osd(num_ticks=max(8, num_ticks // 4), sqlite_rows=min(sqlite_rows, 2_000))
     pr.disable()
     s = io.StringIO()
     sortby = "cumulative"
