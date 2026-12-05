@@ -677,7 +677,7 @@ def get_process_drilldown(pid):
                 
             sockets = []
             try:
-                conns = p.connections(kind='inet')
+                conns = p.net_connections(kind='inet')
                 for c in conns[:4]:
                     laddr = f"{c.laddr.ip}:{c.laddr.port}" if c.laddr else "*:*"
                     raddr = f"{c.raddr.ip}:{c.raddr.port}" if c.raddr else "*:*"
