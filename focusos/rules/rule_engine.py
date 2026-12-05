@@ -1,42 +1,56 @@
 """Deterministic rule engine for process-level resource attribution and evaluation."""
 
-import sys
+from __future__ import annotations
+
 import os
+import sys
+
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 import config
-from focusos.rules.process_vocab import (
-    match_process_to_bucket,
-    WORKLOAD_BUCKETS,
-    is_protected_process,
-)
 from focusos.attribution import (
     compute_cpu_attribution,
-    compute_ram_attribution,
     compute_evidence_score,
+    compute_ram_attribution,
     compute_workload_score,
+)
+from focusos.kernel import get_rust_kernel
+from focusos.rules.process_vocab import (
+    WORKLOAD_BUCKETS,
+    is_protected_process,
+    match_process_to_bucket,
 )
 
 
-def evaluate(processes: list[dict], system_metrics: dict) -> dict:
-    """Evaluates process snapshot and system metrics against deterministic rules.
-    
+def _extract_proc_ram_mb(proc: dict) -> float:
+    ram_mb = float(
+        proc.get("memory_rss_mb")
+        if proc.get("memory_rss_mb") is not None
+        else (proc.get("rss_mb") or 0.0)
+    )
+    if ram_mb <= 0.0:
+        mem_info = proc.get("memory_info")
+        if isinstance(mem_info, dict):
+            ram_mb = float(mem_info.get("rss", 0.0)) / (1024 * 1024)
+        elif hasattr(mem_info, "rss"):
+            ram_mb = float(mem_info.rss) / (1024 * 1024)
+    return ram_mb
+
+
+def evaluate(
+    processes: list[dict],
+    system_metrics: dict,
+    persistence_ratios: dict[str, float] | None = None,
+) -> dict:
+    """Evaluates process snapshot and system metrics against deterministic rules across all buckets.
+
     Args:
-        processes: List of process dicts containing 'name', 'pid', 'cpu_percent', 'memory_rss_mb' (or 'memory_info').
-        system_metrics: Dict with system-level metrics like 'cpu_usage_percent', 'memory_used'.
-        
+        processes: List of process dicts containing 'name', 'pid', 'cpu_percent', 'memory_rss_mb'.
+        system_metrics: Dict with system-level metrics like 'cpu_usage_percent', 'memory_used', 'core_count'.
+        persistence_ratios: Optional per-bucket 8-cycle temporal persistence ratios in [0.0, 1.0].
+
     Returns:
-        Dict mapping workload bucket names to evaluation results:
-        {
-            "COMPILATION": {
-                "cpu_attribution": float,
-                "ram_attribution": float,
-                "evidence_score": float,
-                "score": float,
-                "process_count": int,
-                "matched_processes": list[dict]
-            }, ...
-        }
+        Dict mapping workload bucket names to evaluation results.
     """
     system_cpu = max(0.1, float(system_metrics.get("cpu_usage_percent", 0.0)))
     try:
@@ -44,102 +58,159 @@ def evaluate(processes: list[dict], system_metrics: dict) -> dict:
         total_cores = int(system_metrics.get("core_count") or psutil.cpu_count() or 1)
     except Exception:
         total_cores = int(system_metrics.get("core_count") or 1)
-    
-    # System RAM used in MB
+
     system_ram_mb = float(system_metrics.get("memory_used", 0.0))
     if system_ram_mb <= 0.0 and "memory_percent" in system_metrics:
-        # Fallback approximation if MB not present
         system_ram_mb = float(system_metrics.get("memory_percent", 0.0)) * 100.0
-
     system_ram_mb = max(1.0, system_ram_mb)
 
-    # Initialize bucket metrics accumulator
     buckets = {
         b: {"cpu_sum": 0.0, "ram_sum": 0.0, "procs": []}
         for b in WORKLOAD_BUCKETS.keys()
     }
-    
     unknown_procs = []
 
-    cpu_threshold = getattr(config, "RULE_CPU_ACTIVE_THRESHOLD", 2.0)
-    ram_threshold = getattr(config, "RULE_RAM_ACTIVE_THRESHOLD", 150.0)
+    cpu_threshold = float(getattr(config, "RULE_CPU_ACTIVE_THRESHOLD", 2.0))
+    ram_threshold = float(getattr(config, "RULE_RAM_ACTIVE_THRESHOLD", 150.0))
     if ram_threshold <= 1.0 and system_ram_mb > 1.0:
-        # Backward-compatibility: if configured as percentage/ratio <= 1.0, scale to system MB
-        ram_threshold = (ram_threshold / 100.0) * system_ram_mb if ram_threshold > 0.05 else ram_threshold * system_ram_mb
+        ram_threshold = (
+            (ram_threshold / 100.0) * system_ram_mb
+            if ram_threshold > 0.05
+            else ram_threshold * system_ram_mb
+        )
 
-    for proc in processes:
-        if not isinstance(proc, dict):
-            continue
+    attribution_threshold = float(getattr(config, "RULE_ATTRIBUTION_THRESHOLD", 0.40))
+    min_evidence_score = float(getattr(config, "RULE_MIN_EVIDENCE_SCORE", 1.5))
+    history_len = max(1, int(getattr(config, "RULE_HISTORY_LEN", 8)))
 
-        name = proc.get("name", "")
-        if is_protected_process(name):
-            continue
+    valid_procs = [p for p in processes if isinstance(p, dict)]
+    rk = get_rust_kernel()
 
-        cpu = float(proc.get("cpu_percent") if proc.get("cpu_percent") is not None else (proc.get("cpu") or 0.0))
-        
-        # Handle RAM info formats (MB float, rss_mb, or psutil struct/dict)
-        ram_mb = float(proc.get("memory_rss_mb") if proc.get("memory_rss_mb") is not None else (proc.get("rss_mb") or 0.0))
-        if ram_mb <= 0.0:
-            mem_info = proc.get("memory_info")
-            if isinstance(mem_info, dict):
-                ram_mb = float(mem_info.get("rss", 0.0)) / (1024 * 1024)
-            elif hasattr(mem_info, "rss"):
-                ram_mb = float(mem_info.rss) / (1024 * 1024)
-        
-        matched_bucket = match_process_to_bucket(name)
-
-        # Relevance filter: process must meet CPU/RAM threshold or be an explicit vocab match
-        if cpu >= cpu_threshold or ram_mb >= ram_threshold or matched_bucket is not None:
+    if rk is not None and valid_procs:
+        names = [str(p.get("name") or "") for p in valid_procs]
+        cpus = [
+            float(p.get("cpu_percent") if p.get("cpu_percent") is not None else (p.get("cpu") or 0.0))
+            for p in valid_procs
+        ]
+        rams = [_extract_proc_ram_mb(p) for p in valid_procs]
+        classifications = rk.classify_process_snapshot_rs(
+            names, cpus, rams, cpu_threshold, ram_threshold
+        )
+        for proc, name, cpu, ram_mb, (is_prot, matched_bucket, is_rel) in zip(
+            valid_procs, names, cpus, rams, classifications
+        ):
+            if is_prot or not is_rel:
+                continue
+            entry = {
+                "pid": proc.get("pid"),
+                "name": name,
+                "cpu_percent": cpu,
+                "memory_rss_mb": ram_mb,
+            }
             if matched_bucket:
                 buckets[matched_bucket]["cpu_sum"] += cpu
                 buckets[matched_bucket]["ram_sum"] += ram_mb
-                buckets[matched_bucket]["procs"].append({
-                    "pid": proc.get("pid"),
-                    "name": name,
-                    "cpu_percent": cpu,
-                    "memory_rss_mb": ram_mb,
-                })
+                buckets[matched_bucket]["procs"].append(entry)
             elif cpu >= cpu_threshold:
-                unknown_procs.append({
+                unknown_procs.append(entry)
+    else:
+        for proc in valid_procs:
+            name = str(proc.get("name") or "")
+            if is_protected_process(name):
+                continue
+
+            cpu = float(
+                proc.get("cpu_percent")
+                if proc.get("cpu_percent") is not None
+                else (proc.get("cpu") or 0.0)
+            )
+            ram_mb = _extract_proc_ram_mb(proc)
+            matched_bucket = match_process_to_bucket(name)
+
+            if cpu >= cpu_threshold or ram_mb >= ram_threshold or matched_bucket is not None:
+                entry = {
                     "pid": proc.get("pid"),
                     "name": name,
                     "cpu_percent": cpu,
                     "memory_rss_mb": ram_mb,
-                })
+                }
+                if matched_bucket:
+                    buckets[matched_bucket]["cpu_sum"] += cpu
+                    buckets[matched_bucket]["ram_sum"] += ram_mb
+                    buckets[matched_bucket]["procs"].append(entry)
+                elif cpu >= cpu_threshold:
+                    unknown_procs.append(entry)
+
+    w_cpu = float(getattr(config, "RULE_SCORE_WEIGHT_CPU", 0.55))
+    w_ram = float(getattr(config, "RULE_SCORE_WEIGHT_RAM", 0.20))
+    w_ev = float(getattr(config, "RULE_SCORE_WEIGHT_EVIDENCE", 0.15))
+    w_pers = float(getattr(config, "RULE_SCORE_WEIGHT_PERSISTENCE", 0.10))
+    weights = {"cpu": w_cpu, "ram": w_ram, "evidence": w_ev, "persistence": w_pers}
 
     results = {}
 
+    def _resolve_persistence(bucket_name: str, proc_count: int) -> float:
+        if persistence_ratios is not None:
+            return min(1.0, max(0.0, float(persistence_ratios.get(bucket_name, 0.0))))
+        # Single-snapshot default: 1 active cycle in an 8-cycle rolling window (0.0 if inactive)
+        return (1.0 / history_len) if proc_count > 0 else 0.0
+
     for bucket, data in buckets.items():
         count = len(data["procs"])
-        cpu_attr = compute_cpu_attribution(data["cpu_sum"], system_cpu, total_cores=total_cores)
-        ram_attr = compute_ram_attribution(data["ram_sum"], system_ram_mb)
-        evidence = compute_evidence_score(count, bucket)
-        score = compute_workload_score(cpu_attr, ram_attr, evidence)
+        p_ratio = _resolve_persistence(bucket, count)
+        if rk is not None:
+            metrics = rk.evaluate_bucket_metrics_rs(
+                bucket,
+                float(data["cpu_sum"]),
+                float(data["ram_sum"]),
+                int(count),
+                system_cpu,
+                system_ram_mb,
+                int(total_cores),
+                p_ratio,
+                w_cpu,
+                w_ram,
+                w_ev,
+                w_pers,
+                attribution_threshold,
+                min_evidence_score,
+            )
+            metrics["matched_processes"] = data["procs"]
+            results[bucket] = metrics
+        else:
+            cpu_attr = compute_cpu_attribution(data["cpu_sum"], system_cpu, total_cores=total_cores)
+            ram_attr = compute_ram_attribution(data["ram_sum"], system_ram_mb)
+            evidence = compute_evidence_score(count, bucket)
+            score = compute_workload_score(cpu_attr, ram_attr, evidence, persistence_ratio=p_ratio, weights=weights)
+            results[bucket] = {
+                "cpu_attribution": cpu_attr,
+                "ram_attribution": ram_attr,
+                "evidence_score": evidence,
+                "persistence_ratio": round(p_ratio, 4),
+                "score": score,
+                "qualified": bool(cpu_attr >= attribution_threshold or evidence >= min_evidence_score),
+                "process_count": count,
+                "matched_processes": data["procs"],
+            }
 
-        results[bucket] = {
-            "cpu_attribution": cpu_attr,
-            "ram_attribution": ram_attr,
-            "evidence_score": evidence,
-            "score": score,
-            "process_count": count,
-            "matched_processes": data["procs"],
-        }
-
-    # Handle UNKNOWN workload category if unknown active processes exist
     if unknown_procs:
+        unk_count = len(unknown_procs)
         unk_cpu_sum = sum(p["cpu_percent"] for p in unknown_procs)
         unk_ram_sum = sum(p["memory_rss_mb"] for p in unknown_procs)
+        p_ratio = _resolve_persistence("UNKNOWN", unk_count)
         cpu_attr = compute_cpu_attribution(unk_cpu_sum, system_cpu, total_cores=total_cores)
         ram_attr = compute_ram_attribution(unk_ram_sum, system_ram_mb)
-        evidence = compute_evidence_score(len(unknown_procs), "UNKNOWN")
-        score = compute_workload_score(cpu_attr, ram_attr, evidence)
+        evidence = compute_evidence_score(unk_count, "UNKNOWN")
+        score = compute_workload_score(cpu_attr, ram_attr, evidence, persistence_ratio=p_ratio, weights=weights)
 
         results["UNKNOWN"] = {
             "cpu_attribution": cpu_attr,
             "ram_attribution": ram_attr,
             "evidence_score": evidence,
+            "persistence_ratio": round(p_ratio, 4),
             "score": score,
-            "process_count": len(unknown_procs),
+            "qualified": bool(cpu_attr >= attribution_threshold or evidence >= min_evidence_score),
+            "process_count": unk_count,
             "matched_processes": unknown_procs,
         }
 

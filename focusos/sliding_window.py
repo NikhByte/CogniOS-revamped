@@ -1,45 +1,98 @@
+import atexit
 import os
-import sys
 import sqlite3
+import sys
+import threading
+
 import pandas as pd
-from collections import deque
+
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from config import DB_PATH
-from config import SLIDING_WIND_N
-#commenting some part of the sliding window file
-#other modules will suffer because as buffer implementation will cause other modules to work on the stale 
-# class SlidingWindowBuffer:
-#     def __init__(self, maxlen: int = SLIDING_WIND_N):
-#        # it initialises the deque with a maxlen=SLIDING_WIND_N
-#         self.buffer = deque(maxlen=maxlen)
+from config import DB_PATH, SLIDING_WIND_N
 
-#     def add(self, snapshot: dict) -> None:
-#         # this checks the deque  if full then drops the oldest adds newest
-#         self.buffer.append(snapshot)
+_TLS = threading.local()
+_ALL_CONNS_LOCK = threading.Lock()
+_ALL_CONNS: set[sqlite3.Connection] = set()
 
-#     def is_ready(self) -> bool:
-#         # keeps check if maxlen is achieved or not
-#         return len(self.buffer) == self.buffer.maxlen
 
-#     def get_window(self) -> list[dict]:
-#         # Returns a copy of the current buffer as a standard Python list.
-#         return list(self.buffer)
-def get_window_from_db(db_path=DB_PATH, limit=SLIDING_WIND_N):
-    conn = None
+def close_cached_read_connections() -> None:
+    """Close all cached thread-local SQLite read connections cleanly."""
+    cache: dict | None = getattr(_TLS, "conn_cache", None)
+    if cache is not None:
+        cache.clear()
+    with _ALL_CONNS_LOCK:
+        conns = list(_ALL_CONNS)
+        _ALL_CONNS.clear()
+    for c in conns:
+        try:
+            c.close()
+        except Exception:
+            pass
+
+
+atexit.register(close_cached_read_connections)
+
+
+def get_cached_read_connection(db_path: str) -> sqlite3.Connection:
+    """Return a thread-local SQLite connection keyed by (path, dev, ino) with bounded cache."""
+    cache: dict = getattr(_TLS, "conn_cache", None)
+    if cache is None:
+        cache = {}
+        _TLS.conn_cache = cache
+
+    abs_path = os.path.abspath(db_path)
     try:
-        conn = sqlite3.connect(db_path, timeout=10.0)
-        # it will fetch last nth rows n=limit from the db
-        query = f"select * from layer1_sys order by timestamp desc limit {limit}"
-        df = pd.read_sql(query, conn)
-        if df.empty:
+        st = os.stat(abs_path)
+        key = (abs_path, st.st_dev, st.st_ino)
+    except OSError:
+        key = (abs_path, 0, 0)
+
+    conn = cache.get(key)
+    if conn is not None:
+        return conn
+
+    # Evict stale entries for the same path or if cache exceeds 4 handles
+    stale_keys = [k for k in cache if k[0] == abs_path]
+    for sk in stale_keys:
+        old = cache.pop(sk)
+        with _ALL_CONNS_LOCK:
+            _ALL_CONNS.discard(old)
+        try:
+            old.close()
+        except Exception:
+            pass
+    while len(cache) >= 4:
+        oldest_key = next(iter(cache))
+        old = cache.pop(oldest_key)
+        with _ALL_CONNS_LOCK:
+            _ALL_CONNS.discard(old)
+        try:
+            old.close()
+        except Exception:
+            pass
+
+    conn = sqlite3.connect(abs_path, timeout=10.0)
+    cache[key] = conn
+    with _ALL_CONNS_LOCK:
+        _ALL_CONNS.add(conn)
+    return conn
+
+
+def get_window_from_db(db_path=DB_PATH, limit=SLIDING_WIND_N):
+    """Fetch the latest `limit` telemetry rows from `layer1_sys` ordered chronologically."""
+    try:
+        conn = get_cached_read_connection(db_path)
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT * FROM layer1_sys ORDER BY timestamp DESC LIMIT ?",
+            (int(limit),),
+        )
+        rows = cursor.fetchall()
+        if not rows:
             return None
-        
-        # Reverses the dataframe so the oldest data is first, newest is last
-        df = df[::-1].reset_index(drop=True)
-        return df
+        columns = [desc[0] for desc in cursor.description]
+        rows.reverse()
+        col_lists = list(zip(*rows))
+        return pd.DataFrame(dict(zip(columns, col_lists)), copy=False)
     except Exception as e:
         print(f"Window Extraction Error: {e}")
         return None
-    finally:
-        if conn is not None:
-            conn.close()

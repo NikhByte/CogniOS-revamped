@@ -209,10 +209,10 @@ def run_rule_engine_loop(stop_event):
         db.init_optimization_events_table(conn)
 
         baselines = {}
-        contention_threshold = getattr(config, "RULE_SYSTEM_CPU_CONTENTION", 35.0)
 
         while not stop_event.is_set():
             try:
+                contention_threshold = float(getattr(config, "RULE_SYSTEM_CPU_CONTENTION", 35.0))
                 # If synthetic simulation mode is active, do not overwrite simulated workload state
                 sim_file = os.path.join(BASE_DIR, "simulation_state.json")
                 if os.path.exists(sim_file):
@@ -254,8 +254,12 @@ def run_rule_engine_loop(stop_event):
                 # Get ML Inference for current window
                 ml_result = predict_live_workload()
 
-                # Evaluate against deterministic workload rules
-                scores = evaluate(active_processes, sys_metrics_norm)
+                # Evaluate against deterministic workload rules with 8-cycle persistence ratios
+                scores = evaluate(
+                    active_processes,
+                    sys_metrics_norm,
+                    persistence_ratios=state_manager.get_persistence_ratios(),
+                )
                 state = state_manager.update(scores, sys_metrics_norm, ml_inference=ml_result)
 
                 # Dynamically sync FocusOS detected workload to OS Doctor anomaly baseline

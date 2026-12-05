@@ -1,12 +1,22 @@
-"""Workload State Manager implementing state machine, temporal persistence, and cooldown hysteresis."""
+"""Workload State Manager implementing state machine, 8-cycle temporal persistence,
+hybrid 7-class ML + rule fusion, config threshold gating, and strict per-bucket target_pids isolation."""
 
-import time
+from __future__ import annotations
+
 from collections import deque
-import sys
 import os
+import sys
+import time
+
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
+from focusos.attribution import compute_workload_score
+from focusos.rules.process_vocab import (
+    ALL_WORKLOAD_CLASSES,
+    WORKLOAD_BUCKETS,
+    match_process_to_bucket,
+)
 
 
 class WorkloadState:
@@ -17,25 +27,37 @@ class WorkloadState:
     RESTORING = "RESTORING"
 
 
+def _normalize_wl(name: str | None) -> str:
+    cleaned = str(name or "IDLE").strip().upper().replace(" ", "_").replace("-", "_")
+    if cleaned == "COMPILING":
+        return "COMPILATION"
+    return cleaned
+
+
 class WorkloadStateManager:
-    """Manages workload transitions using temporal history, hysteresis, and cooldown rules."""
+    """Manages workload transitions using 8-cycle temporal history, config thresholds, and hybrid ML+Rule fusion."""
 
     def __init__(self, history_len: int = None, persistence_count: int = None, cooldown_sec: int = None):
-        self.history_len = history_len or getattr(config, "RULE_HISTORY_LEN", 8)
-        self.persistence_count = persistence_count or getattr(config, "RULE_PERSISTENCE_COUNT", 3)
-        self.cooldown_sec = cooldown_sec or getattr(config, "RULE_COOLDOWN_SEC", 45)
+        self._explicit_history_len = history_len
+        self._explicit_persistence_count = persistence_count
+        self._explicit_cooldown_sec = cooldown_sec
+
+        self.history_len = max(1, int(history_len or getattr(config, "RULE_HISTORY_LEN", 8)))
+        self.persistence_count = max(1, int(persistence_count or getattr(config, "RULE_PERSISTENCE_COUNT", 3)))
+        self.cooldown_sec = max(1, int(cooldown_sec or getattr(config, "RULE_COOLDOWN_SEC", 45)))
 
         self.history = deque(maxlen=self.history_len)
+        self.bucket_history: deque[set[str]] = deque(maxlen=self.history_len)
         self.current_state = WorkloadState.IDLE
         self.current_workload = "IDLE"
         self.consecutive_count = 0
         self.last_state_change = time.time()
         self.last_optimized_time = 0.0
-        
-        # Last confirmed workload snapshot details
+
         self.latest_metrics = {
             "cpu_attribution": 0.0,
             "ram_attribution": 0.0,
+            "persistence_ratio": 0.0,
             "score": 0.0,
             "top_process": "N/A",
             "evidence": [],
@@ -43,32 +65,107 @@ class WorkloadStateManager:
             "ml_confidence": 0.0,
             "ml_workload": "IDLE",
             "ml_probabilities": {},
-            "score_source": "RULE_ENGINE",
+            "score_source": "Rule Engine",
         }
 
+    def _sync_live_config(self) -> None:
+        if self._explicit_persistence_count is None:
+            self.persistence_count = max(1, int(getattr(config, "RULE_PERSISTENCE_COUNT", 3)))
+        if self._explicit_cooldown_sec is None:
+            self.cooldown_sec = max(1, int(getattr(config, "RULE_COOLDOWN_SEC", 45)))
+        if self._explicit_history_len is None:
+            cfg_len = max(1, int(getattr(config, "RULE_HISTORY_LEN", 8)))
+            if cfg_len != self.history_len:
+                self.history_len = cfg_len
+                self.history = deque(self.history, maxlen=self.history_len)
+                self.bucket_history = deque(self.bucket_history, maxlen=self.history_len)
+
+    def get_persistence_ratios(self, extra_active: set[str] | None = None) -> dict[str, float]:
+        """Compute 8-cycle rolling persistence_ratio = active_cycles / RULE_HISTORY_LEN per bucket."""
+        window = max(1, self.history_len)
+        snapshots = list(self.bucket_history)
+        if extra_active is not None:
+            snapshots = (snapshots + [extra_active])[-window:]
+        ratios: dict[str, float] = {}
+        tracked = set(ALL_WORKLOAD_CLASSES) | {"UNKNOWN"}
+        for b in tracked:
+            active_cycles = sum(1 for snap in snapshots if b in snap)
+            ratios[b] = round(min(1.0, max(0.0, active_cycles / float(window))), 4)
+        return ratios
+
+    @staticmethod
+    def _filter_bucket_pids(bucket_name: str, bucket_data: dict | None) -> list[int]:
+        """Strictly restrict target_pids to processes matching the winning 7-class bucket."""
+        if bucket_name not in WORKLOAD_BUCKETS or not bucket_data:
+            return []
+        pids: list[int] = []
+        for p in bucket_data.get("matched_processes", []):
+            if not isinstance(p, dict):
+                continue
+            pid = p.get("pid")
+            if pid is None:
+                continue
+            p_name = str(p.get("name") or "")
+            if match_process_to_bucket(p_name) == bucket_name:
+                pids.append(pid)
+        return pids
+
     def update(self, evaluation_scores: dict, system_metrics: dict, ml_inference: dict = None) -> dict:
-        """Updates temporal state with the latest rule engine and ML model evaluation snapshot."""
+        """Updates temporal state with the latest rule engine and 7-class ML evaluation snapshot."""
+        self._sync_live_config()
         now = time.time()
         system_cpu = float(system_metrics.get("cpu_usage_percent", 0.0))
-        idle_threshold = getattr(config, "RULE_IDLE_CPU_THRESHOLD", 10.0)
+        idle_threshold = float(getattr(config, "RULE_IDLE_CPU_THRESHOLD", 10.0))
+        attribution_threshold = float(getattr(config, "RULE_ATTRIBUTION_THRESHOLD", 0.40))
+        min_evidence_score = float(getattr(config, "RULE_MIN_EVIDENCE_SCORE", 1.5))
+        contention_threshold = float(getattr(config, "RULE_SYSTEM_CPU_CONTENTION", 35.0))
 
-        # Parse ML inference if provided
+        # Parse 7-class ML inference if provided
         ml_workload = None
         ml_conf = 0.0
         ml_valid = False
         if ml_inference and ml_inference.get("is_valid"):
-            ml_workload = str(ml_inference.get("workload", "IDLE")).upper()
+            ml_workload = _normalize_wl(ml_inference.get("workload", "IDLE"))
             ml_conf = float(ml_inference.get("confidence", 0.0))
             ml_valid = True
             self.latest_metrics["ml_confidence"] = ml_conf
             self.latest_metrics["ml_workload"] = ml_workload
             self.latest_metrics["ml_probabilities"] = ml_inference.get("probabilities", {})
 
-        # Check system IDLE: only go IDLE if CPU is very low AND no workload process matches anything
+        # Record active buckets in 8-cycle rolling window and compute persistence_ratio
+        active_now: set[str] = {
+            bucket
+            for bucket, res in evaluation_scores.items()
+            if res.get("process_count", 0) > 0 or float(res.get("cpu_attribution", 0.0)) > 0.0
+        }
+        if ml_valid and ml_conf >= 0.60 and ml_workload and ml_workload != "IDLE":
+            active_now.add(ml_workload)
+        self.bucket_history.append(active_now)
+        persistence_map = self.get_persistence_ratios()
+
+        # Enrich bucket scores with 8-cycle persistence_ratio
+        scored_buckets: dict[str, dict] = {}
+        for bucket, raw_data in evaluation_scores.items():
+            data = dict(raw_data)
+            p_ratio = persistence_map.get(bucket, 0.0)
+            data["persistence_ratio"] = p_ratio
+            cpu_attr = float(data.get("cpu_attribution", 0.0))
+            ram_attr = float(data.get("ram_attribution", 0.0))
+            ev_score = float(data.get("evidence_score", 0.0))
+            if cpu_attr > 0.0 or ram_attr > 0.0 or ev_score > 0.0:
+                recomputed = compute_workload_score(cpu_attr, ram_attr, ev_score, persistence_ratio=p_ratio)
+                # Preserve caller-supplied score when higher only if raw_data omitted attribution components
+                data["score"] = recomputed
+            data["qualified"] = bool(
+                cpu_attr >= attribution_threshold or ev_score >= min_evidence_score
+            )
+            scored_buckets[bucket] = data
+
+        # Check system IDLE: go IDLE if CPU is below idle threshold and neither rules nor ML show an active workload
         has_active_workload = any(
-            res["process_count"] > 0 and res["score"] > 0.05
-            for res in evaluation_scores.values()
-        )
+            res.get("qualified") and (res.get("process_count", 0) > 0 or res.get("score", 0.0) > 0.05)
+            for res in scored_buckets.values()
+        ) or bool(ml_valid and ml_conf >= 0.70 and ml_workload not in (None, "IDLE", "UNKNOWN"))
 
         if system_cpu < idle_threshold and not has_active_workload:
             if self.current_workload != "IDLE":
@@ -78,39 +175,69 @@ class WorkloadStateManager:
                 self.last_state_change = now
             else:
                 self.current_state = WorkloadState.IDLE
-            
+
             idle_score = ml_conf if (ml_valid and ml_workload == "IDLE") else 0.0
-            self.latest_metrics["score"] = idle_score
-            self.latest_metrics["score_source"] = "XGBoost ML Model" if (ml_valid and ml_workload == "IDLE") else "Rule Engine"
+            self.latest_metrics.update({
+                "cpu_attribution": 0.0,
+                "ram_attribution": 0.0,
+                "persistence_ratio": persistence_map.get("IDLE", 0.0),
+                "score": idle_score,
+                "score_source": "XGBoost ML Model" if (ml_valid and ml_workload == "IDLE") else "Rule Engine",
+                "top_process": "N/A",
+                "evidence": [],
+                "target_pids": [],
+            })
             self.history.append({"workload": "IDLE", "score": idle_score})
             return self.get_current_state()
 
-        # Determine highest scoring candidate bucket from rule engine
+        # Select highest-scoring bucket that satisfies RULE_ATTRIBUTION_THRESHOLD or RULE_MIN_EVIDENCE_SCORE
         candidate_workload = "UNKNOWN"
         top_res = None
         top_score = -1.0
 
-        for bucket, data in evaluation_scores.items():
-            if data["score"] > top_score and (data["process_count"] > 0 or data["score"] > 0.2):
+        for bucket, data in scored_buckets.items():
+            if not data.get("qualified"):
+                continue
+            if data["score"] > top_score and (data.get("process_count", 0) > 0 or data["score"] > 0.2):
                 top_score = data["score"]
                 candidate_workload = bucket
                 top_res = data
 
-        # ML-assisted candidate selection:
-        # 1. If rule engine has no strong process match and ML is confident
-        if (candidate_workload == "UNKNOWN" or top_score < 0.3) and ml_valid and ml_conf >= 0.60 and ml_workload != "IDLE":
+        # Hybrid 7-class ML + Rule Engine fusion:
+        # 1. If no rule bucket met RULE_ATTRIBUTION_THRESHOLD / RULE_MIN_EVIDENCE_SCORE (or score < 0.30)
+        #    and the 7-class XGBoost model is confident, adopt ML's predicted 7-class workload.
+        # 2. If Rule Engine only matched BROWSING via browser tabs while 7-class ML confidently detects
+        #    WebRTC VIDEO_CALL (symmetric UDP stream inside browser), disambiguate to VIDEO_CALL.
+        # 3. If both Rule Engine and 7-class ML agree on the same workload, fuse confidence.
+        if (
+            (candidate_workload == "UNKNOWN" or top_score < 0.30)
+            and ml_valid
+            and ml_conf >= 0.60
+            and ml_workload not in (None, "IDLE", "UNKNOWN")
+        ):
             candidate_workload = ml_workload
             score_to_use = ml_conf
             score_source = "XGBoost ML Model"
+        elif (
+            candidate_workload == "BROWSING"
+            and ml_valid
+            and ml_workload == "VIDEO_CALL"
+            and ml_conf >= 0.75
+            and (top_res is None or float(top_res.get("cpu_attribution", 0.0)) < attribution_threshold)
+        ):
+            candidate_workload = "VIDEO_CALL"
+            score_to_use = ml_conf
+            score_source = "XGBoost ML Model"
         elif ml_valid and ml_workload == candidate_workload:
-            # Both Rule Engine and ML agree on the exact same workload!
             score_to_use = max(top_score, ml_conf)
             score_source = "XGBoost ML Model" if ml_conf >= top_score else "Rule Engine"
         else:
-            # Rule Engine has clear process evidence which defines the workload
             score_to_use = max(0.0, top_score)
             score_source = "Rule Engine"
 
+        # Resolve bucket metrics strictly for the winning candidate_workload (never leak another bucket's PIDs!)
+        winning_res = scored_buckets.get(candidate_workload) if candidate_workload in scored_buckets else None
+        winning_pers = persistence_map.get(candidate_workload, 0.0)
         self.history.append({"workload": candidate_workload, "score": score_to_use})
 
         evidence_items = []
@@ -124,31 +251,34 @@ class WorkloadStateManager:
                     f"XGBoost Network Signature: {ml_workload} ({ml_conf * 100:.1f}%) — overridden by active {candidate_workload} process load"
                 )
 
-        if top_res:
-            top_proc_name = top_res["matched_processes"][0]["name"] if top_res["matched_processes"] else "N/A"
-            for p in top_res["matched_processes"][:5]:
-                cpu_pct = p.get('cpu_percent', 0.0)
-                ram_mb = p.get('memory_rss_mb', 0.0)
+        target_pids = self._filter_bucket_pids(candidate_workload, winning_res)
+
+        if winning_res and winning_res.get("matched_processes"):
+            matched_procs = [
+                p for p in winning_res["matched_processes"]
+                if candidate_workload not in WORKLOAD_BUCKETS
+                or match_process_to_bucket(str(p.get("name") or "")) == candidate_workload
+            ]
+            top_proc_name = matched_procs[0]["name"] if matched_procs else "system"
+            for p in matched_procs[:5]:
+                cpu_pct = float(p.get("cpu_percent", 0.0))
+                ram_mb = float(p.get("memory_rss_mb", 0.0))
                 evidence_items.append(
                     f"{p['name']} (PID {p['pid']}) — CPU: {cpu_pct:.1f}%, RAM: {ram_mb:.0f} MB"
                 )
-            # Add aggregate evidence lines
             evidence_items.append(
-                f"{top_res['process_count']} {candidate_workload} process(es) attributed — "
-                f"CPU: {top_res['cpu_attribution']:.0%}, RAM: {top_res['ram_attribution']:.0%}"
+                f"{len(matched_procs)} {candidate_workload} process(es) attributed — "
+                f"CPU: {winning_res['cpu_attribution']:.0%}, RAM: {winning_res['ram_attribution']:.0%}"
             )
             if self.consecutive_count >= 1:
-                evidence_items.append(f"Sustained for {self.consecutive_count} consecutive cycles")
-            if system_cpu >= getattr(config, "RULE_SYSTEM_CPU_CONTENTION", 35.0):
+                evidence_items.append(f"Sustained for {self.consecutive_count} consecutive cycles (8-cycle persistence: {winning_pers:.0%})")
+            if system_cpu >= contention_threshold:
                 evidence_items.append(f"System CPU contention active: {system_cpu:.1f}%")
 
-            target_pids = [
-                p["pid"] for p in top_res.get("matched_processes", [])
-                if isinstance(p, dict) and p.get("pid") is not None
-            ]
             self.latest_metrics = {
-                "cpu_attribution": top_res["cpu_attribution"],
-                "ram_attribution": top_res["ram_attribution"],
+                "cpu_attribution": winning_res["cpu_attribution"],
+                "ram_attribution": winning_res["ram_attribution"],
+                "persistence_ratio": winning_pers,
                 "score": score_to_use,
                 "score_source": score_source,
                 "top_process": top_proc_name,
@@ -160,13 +290,14 @@ class WorkloadStateManager:
             }
         else:
             self.latest_metrics = {
-                "cpu_attribution": 0.0,
-                "ram_attribution": 0.0,
+                "cpu_attribution": float(winning_res["cpu_attribution"]) if winning_res else 0.0,
+                "ram_attribution": float(winning_res["ram_attribution"]) if winning_res else 0.0,
+                "persistence_ratio": winning_pers,
                 "score": score_to_use,
                 "score_source": score_source,
                 "top_process": "system",
                 "evidence": evidence_items,
-                "target_pids": [],
+                "target_pids": target_pids,
                 "ml_confidence": ml_conf,
                 "ml_workload": ml_workload or "IDLE",
                 "ml_probabilities": ml_inference.get("probabilities", {}) if ml_inference else {},
@@ -192,12 +323,11 @@ class WorkloadStateManager:
                 self.last_state_change = now
 
         elif self.current_state == WorkloadState.OBSERVING:
-            if self.consecutive_count >= self.persistence_count:
+            if candidate_workload != "UNKNOWN" and self.consecutive_count >= self.persistence_count:
                 self.current_state = WorkloadState.CONFIRMED
                 self.last_state_change = now
 
         elif self.current_state == WorkloadState.OPTIMIZED:
-            # Cooldown check: preserve optimization state unless cooldown expired or workload changed
             time_in_opt = now - self.last_optimized_time
             if time_in_opt >= self.cooldown_sec and self.consecutive_count >= self.persistence_count:
                 pass
@@ -219,6 +349,7 @@ class WorkloadStateManager:
             "consecutive_cycles": self.consecutive_count,
             "cpu_attribution": self.latest_metrics.get("cpu_attribution", 0.0),
             "ram_attribution": self.latest_metrics.get("ram_attribution", 0.0),
+            "persistence_ratio": self.latest_metrics.get("persistence_ratio", 0.0),
             "score": self.latest_metrics.get("score", 0.0),
             "score_source": self.latest_metrics.get("score_source", "Rule Engine"),
             "top_process": self.latest_metrics.get("top_process", "N/A"),
@@ -239,22 +370,19 @@ if __name__ == "__main__":
             "evidence_score": 2.0,
             "score": 0.75,
             "process_count": 2,
-            "matched_processes": [{"pid": 123, "name": "gcc", "cpu_percent": 60.0, "memory_rss_mb": 100.0}]
+            "matched_processes": [{"pid": 123, "name": "gcc", "cpu_percent": 60.0, "memory_rss_mb": 100.0}],
         }
     }
     dummy_sys = {"cpu_usage_percent": 85.0}
 
-    # Cycle 1 -> OBSERVING
     st1 = sm.update(dummy_eval, dummy_sys)
     assert st1["state"] == WorkloadState.OBSERVING
     assert st1["consecutive_cycles"] == 1
 
-    # Cycle 2 -> OBSERVING
     st2 = sm.update(dummy_eval, dummy_sys)
     assert st2["state"] == WorkloadState.OBSERVING
     assert st2["consecutive_cycles"] == 2
 
-    # Cycle 3 -> CONFIRMED
     st3 = sm.update(dummy_eval, dummy_sys)
     assert st3["state"] == WorkloadState.CONFIRMED
     assert st3["consecutive_cycles"] == 3
