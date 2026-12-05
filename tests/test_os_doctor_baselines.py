@@ -69,7 +69,7 @@ def _populate_telemetry_db(db_path: str, workload_row: dict, n_sys: int = 125, n
     """Populate a minimal SQLite telemetry DB (layer1_sys + layer2_proc) for end-to-end flag_anomaly tests."""
     conn = db.create_connection(db_path)
     db.init_layer2_db(conn)
-    base_ts = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc)
+    base_ts = datetime.now(timezone.utc) - timedelta(seconds=n_sys)
 
     for i in range(n_sys):
         ts = (base_ts + timedelta(seconds=i)).isoformat()

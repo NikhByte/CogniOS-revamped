@@ -70,6 +70,7 @@ except Exception:
 
 from collectors.system_cpu import sample_system_cpu, get_cpu_monitor
 from collectors.process_monitor import sample_top_processes, get_process_monitor
+from utils.helpers import contiguous_suffix_start_index, format_local_hms, to_utc_epoch
 
 
 # =====================================================================
@@ -77,33 +78,15 @@ from collectors.process_monitor import sample_top_processes, get_process_monitor
 # =====================================================================
 
 def _parse_timestamp(raw_ts):
-    """Converts ISO, epoch float/int, or raw timestamp string into local HH:MM:SS format."""
-    if not raw_ts:
-        return time.strftime("%H:%M:%S")
-    
-    if isinstance(raw_ts, (int, float)):
-        try:
-            return time.strftime("%H:%M:%S", time.localtime(float(raw_ts)))
-        except Exception:
-            pass
+    """Converts ISO, epoch float/int, or SQLite UTC timestamp string into local HH:MM:SS format."""
+    if raw_ts is None or (isinstance(raw_ts, str) and not raw_ts.strip()):
+        return format_local_hms(time.time()) or time.strftime("%H:%M:%S")
 
-    ts_str = str(raw_ts).strip()
-    try:
-        f_ts = float(ts_str)
-        if f_ts > 100000000:
-            return time.strftime("%H:%M:%S", time.localtime(f_ts))
-    except (ValueError, TypeError):
-        pass
+    formatted = format_local_hms(raw_ts)
+    if formatted is not None:
+        return formatted
 
-    if "T" in ts_str:
-        try:
-            dt = datetime.fromisoformat(ts_str)
-            return dt.astimezone().strftime("%H:%M:%S")
-        except Exception:
-            return ts_str.split("T")[-1].split(".")[0].split("+")[0]
-    elif " " in ts_str:
-        return ts_str.split()[-1].split(".")[0]
-    return ts_str
+    return str(raw_ts).strip()
 
 
 _last_io_counters = {
@@ -521,18 +504,18 @@ def get_telemetry_history(limit=60):
             conn.close()
             if not df.empty:
                 latest_ts = df.iloc[0]['timestamp']
-                is_fresh = False
-                try:
-                    ts_val = pd.to_datetime(latest_ts).timestamp()
-                    if time.time() - ts_val < 15:
-                        is_fresh = True
-                except Exception:
-                    pass
+                ts_val = to_utc_epoch(latest_ts)
+                is_fresh = ts_val is not None and (time.time() - ts_val) <= 15.0
 
                 if is_fresh:
-                    df = df[::-1].reset_index(drop=True)
-                    df['timestamp'] = df['timestamp'].apply(_parse_timestamp)
-                    return df
+                    df = df.iloc[::-1].reset_index(drop=True)
+                    epochs = [to_utc_epoch(ts) for ts in df['timestamp']]
+                    cut_idx = contiguous_suffix_start_index(epochs, max_gap_sec=5.0)
+                    if cut_idx < len(df):
+                        if cut_idx > 0:
+                            df = df.iloc[cut_idx:].reset_index(drop=True)
+                        df['timestamp'] = df['timestamp'].apply(_parse_timestamp)
+                        return df
     except Exception:
         pass
 
@@ -932,12 +915,8 @@ def get_latest_focusos_state():
             if row:
                 row_dict = dict(row)
                 ts = row_dict.get("timestamp")
-                is_fresh = False
-                try:
-                    if ts and (time.time() - float(ts) < 15.0):
-                        is_fresh = True
-                except Exception:
-                    pass
+                ts_epoch = to_utc_epoch(ts)
+                is_fresh = ts_epoch is not None and (time.time() - ts_epoch) <= 15.0
 
                 if is_fresh:
                     ev_raw = row_dict.get("evidence_json")
@@ -969,7 +948,7 @@ def get_latest_focusos_state():
         from focusos.state_manager import WorkloadStateManager
         from collectors.layer1_system import collect_layer1_metrics
 
-        ml_result = predict_live_workload()
+        ml_result = predict_live_workload(db_path=DB_PATH)
         sys_metrics = collect_layer1_metrics()
         
         sys_metrics_norm = dict(sys_metrics)
@@ -1192,7 +1171,7 @@ def get_blackbox_heartbeat_status():
                 gap = round(time.time() - last_beat, 1)
                 is_crash = (graceful == 0 and gap > 15.0)
                 return {
-                    "last_beat": time.strftime("%H:%M:%S", time.localtime(last_beat)),
+                    "last_beat": _parse_timestamp(last_beat),
                     "graceful_shutdown": bool(graceful),
                     "is_crash": is_crash,
                     "gap_sec": max(0.0, gap),
