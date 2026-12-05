@@ -45,6 +45,7 @@ class ProcessMonitor:
         self.total_cores = total_cores or multiprocessing.cpu_count() or 1
         self._tracked: Dict[Tuple[int, float], ProcessTracker] = {}
         self._last_sample_time: float = 0.0
+        self._last_results: List[dict] = []
         self._total_system_ram: int = 1
 
         try:
@@ -72,6 +73,8 @@ class ProcessMonitor:
                 time.sleep(min_interval_sec)
                 now = time.time()
                 iso_now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+            elif 0.0 <= dt_since_last < min_interval_sec and self._last_results:
+                return self._last_results[:top_n] if top_n else list(self._last_results)
 
             self._last_sample_time = now
             current_pids_alive = set()
@@ -181,7 +184,8 @@ class ProcessMonitor:
 
             # Sort descending primarily by CPU usage, secondarily by RSS memory
             results.sort(key=lambda x: (x["cpu"], x["ram"]), reverse=True)
-            return results[:top_n] if top_n else results
+            self._last_results = results
+            return results[:top_n] if top_n else list(results)
 
     def _prime_trackers(self, psutil):
         """Discovers current running processes and establishes initial CPU time baselines."""
