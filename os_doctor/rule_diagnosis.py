@@ -20,6 +20,7 @@ import json
 import os
 import time
 import sqlite3
+import warnings
 
 import joblib
 import numpy as np
@@ -89,10 +90,10 @@ CATEGORY_TEMPLATES: dict[str, dict] = {
             "Process '{top_cpu_proc}' is the top CPU consumer at this moment."
         ),
         "recommendations_fmt": [
-            "Open Activity Monitor → CPU tab. Sort by '% CPU'.",
+            "Inspect per-process CPU usage with 'htop' or 'ps -eo pid,ppid,comm,%cpu --sort=-%cpu | head'.",
             "Check if '{top_cpu_proc}' is the expected foreground process.",
-            "Kill or lower the priority of any unexpected high-CPU process.",
-            "Check for background compilers, indexers, or antivirus scans.",
+            "Lower priority ('renice +10 -p <PID>') or stop any unexpected high-CPU process.",
+            "Check for background compilers, indexers, or package builds.",
         ],
     },
     "MEMORY": {
@@ -106,10 +107,10 @@ CATEGORY_TEMPLATES: dict[str, dict] = {
             "Process '{top_ram_proc}' holds the most RAM."
         ),
         "recommendations_fmt": [
-            "Open Activity Monitor → Memory tab. Sort by 'Memory'.",
+            "Inspect memory and swap pressure with 'free -h', 'htop', or 'ps -eo pid,ppid,comm,%mem,rss --sort=-rss | head'.",
             "Check if '{top_ram_proc}' has a memory leak (growing RSS over time).",
-            "Close unused browser tabs, documents, or applications.",
-            "Restart '{top_ram_proc}' if its memory use keeps growing.",
+            "Close unused browser tabs, containers, or heavy background applications.",
+            "Restart '{top_ram_proc}' if its resident memory keeps growing.",
         ],
     },
     "IO": {
@@ -123,10 +124,10 @@ CATEGORY_TEMPLATES: dict[str, dict] = {
             "Process '{top_cpu_proc}' is the top CPU consumer; it may also drive the I/O."
         ),
         "recommendations_fmt": [
-            "Open Activity Monitor → Disk tab. Sort by 'Bytes Written' or 'Bytes Read'.",
-            "Check if a backup, sync, or index job (Time Machine, Spotlight) is running.",
-            "Stop cloud sync (iCloud, Dropbox) temporarily during critical work.",
-            "Run Disk Utility → First Aid to check disk health.",
+            "Inspect per-process block I/O with 'iotop -o', 'pidstat -d 1', or 'iostat -xz 1'.",
+            "Check if a backup, sync, or file indexer (rsync, borg, tracker-miner-fs, updatedb) is running.",
+            "Pause heavy background sync or container image pulls during latency-sensitive work.",
+            "Check storage health and kernel block errors via 'smartctl -a' or 'journalctl -k -p err'.",
         ],
     },
     "THERMAL": {
@@ -144,7 +145,7 @@ CATEGORY_TEMPLATES: dict[str, dict] = {
             "Place the laptop on a hard flat surface — never on a bed or lap.",
             "Clean dust from vents and fans.",
             "Stop any heavy background task to let the CPU cool.",
-            "Check CPU temperature with a monitor tool (e.g. iStatMenus).",
+            "Check CPU thermal zones with 'sensors' (lm-sensors) or '/sys/class/thermal/thermal_zone*/temp'.",
         ],
     },
     "RESOURCE_LEAK": {
@@ -209,15 +210,21 @@ def load_all_baselines() -> dict[int, dict]:
             continue
 
         try:
-            scaler = joblib.load(scaler_path)
-            model  = joblib.load(model_path)
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message="Setting the shape on a NumPy array",
+                    category=DeprecationWarning,
+                )
+                scaler = joblib.load(scaler_path)
+                model  = joblib.load(model_path)
 
             center = dict(zip(ML_FEATURES, scaler.center_.tolist()))
             scale  = dict(zip(ML_FEATURES, scaler.scale_.tolist()))
 
-            # model.threshold_ is set by contamination during fit().
-            # Points below this are labeled -1 (anomaly).
-            threshold = float(model.threshold_)
+            # In scikit-learn >= 1.2, decision_function(X) = score_samples(X) - offset_,
+            # so points with decision_function < 0.0 are labeled -1 (anomaly).
+            threshold = float(getattr(model, "threshold_", 0.0))
 
             baselines[wid] = {
                 "name":      cfg["name"],
@@ -675,7 +682,7 @@ def write_diagnosis(conn: sqlite3.Connection, alert_id: int, diagnosis: dict) ->
 
         now = time.monotonic()
         global _last_rule_notif_time
-        if "last_rule_notif_time" not in globals():
+        if "_last_rule_notif_time" not in globals():
             _last_rule_notif_time = 0.0
         cooldown = 60 if severity == "Critical" else 300
         if now - _last_rule_notif_time < cooldown:
@@ -791,8 +798,7 @@ def run_diagnosis_daemon(poll_interval: int = POLL_INTERVAL_S) -> None:
     init_alerts_db(conn)
     init_diagnoses_table(conn)
 
-    print
-    ("[diagnosis] Listening for alerts (baseline-deviation engine)...")
+    print("[diagnosis] Listening for alerts (baseline-deviation engine)...")
     try:
         while True:
             try:
