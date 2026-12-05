@@ -42,13 +42,14 @@ def parse_utc_timestamp(value) -> Optional[datetime]:
         return None
 
     # Numeric Unix epoch strings (e.g. "1764236700" or "1764236700.123456")
-    try:
-        f_val = float(ts_str)
-        if math.isfinite(f_val) and (f_val == 0.0 or abs(f_val) >= 1e8 or "." in ts_str):
-            # Reject time-like or date-like tokens that aren't pure numbers (float() already rejects ":" / "-")
-            return datetime.fromtimestamp(f_val, tz=timezone.utc)
-    except (OSError, OverflowError, ValueError):
-        pass
+    if ":" not in ts_str and not (len(ts_str) >= 10 and ts_str[4] == "-" and ts_str[7] == "-"):
+        try:
+            f_val = float(ts_str)
+            if math.isfinite(f_val) and (f_val == 0.0 or abs(f_val) >= 1e8 or "." in ts_str):
+                # Reject time-like or date-like tokens that aren't pure numbers (float() already rejects ":" / "-")
+                return datetime.fromtimestamp(f_val, tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            pass
 
     # Normalize trailing Z/z for Python 3.10+ compatibility
     iso_candidate = ts_str[:-1] + "+00:00" if ts_str.endswith(("Z", "z")) else ts_str
@@ -89,6 +90,13 @@ def parse_utc_timestamp(value) -> Optional[datetime]:
 
 def to_utc_epoch(value) -> Optional[float]:
     """Convert any supported timestamp representation to UTC Unix epoch seconds, or None if invalid."""
+    if type(value) is str and len(value) >= 25 and value[4] == "-" and value[7] == "-" and value[-6] in ("+", "-"):
+        try:
+            dt_fast = datetime.fromisoformat(value)
+            if dt_fast.tzinfo is not None:
+                return dt_fast.timestamp()
+        except ValueError:
+            pass
     dt = parse_utc_timestamp(value)
     return dt.timestamp() if dt is not None else None
 

@@ -76,3 +76,9 @@ blackbox.db-shm
 blackbox.db-wal
 /Evolution of Blackbox
 .streamlit
+
+# Rust / PyO3 build artifacts
+target/
+rust/**/target/
+*.so
+

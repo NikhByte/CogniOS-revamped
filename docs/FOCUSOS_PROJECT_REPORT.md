@@ -1,4 +1,4 @@
-# FocusOS: Deterministic Resource Attribution & Workload-Aware Kernel Scheduling Optimization for Linux
+# FocusOS: Hybrid 7-Class ML & Deterministic Resource Attribution with Rust PyO3 Kernel Acceleration for Linux
 
 **Subsystem Technical Project Report | CogniOS Observability & Optimization Platform (Module 2 of 3)**  
 **Authors:** CogniOS Engineering Team  
@@ -27,13 +27,13 @@ Traditional operating system schedulers (such as the Linux Completely Fair Sched
 +-----------------------------------------------------------------------------------+
 ```
 
-This report documents the end-to-end engineering trajectory of FocusOS. It details the initial implementation of a probabilistic Machine Learning (ML) pipeline—combining a 120-second rolling sliding window, unsupervised K-Means clustering for pseudo-label discovery, and supervised XGBoost classification—and analyzes the critical architectural and empirical failure modes that mandated its retirement:
+This report documents the end-to-end engineering trajectory of FocusOS. It examines the initial prototype Machine Learning (ML) pipeline—combining a 120-second rolling sliding window, unsupervised K-Means pseudo-labeling, and 6-class XGBoost classification—and analyzes the four empirical bottlenecks discovered in early deployment:
 1. **120-second temporal lag** masking ephemeral compilation bursts,
-2. **Topological cluster overlap** in Euclidean metric spaces between non-orthogonal workloads,
+2. **Topological cluster overlap** in low-dimensional metric spaces between non-orthogonal workloads (e.g., browsing vs. WebRTC conferencing, compilation vs. media encoding),
 3. **Hardware sensitivity and shortcut learning** across disparate CPU topologies, and
-4. **Python Global Interpreter Lock (GIL) contention** during matrix transformations.
+4. **Python Global Interpreter Lock (GIL) and regex overhead** during sliding-window reductions and per-process vocabulary matching.
 
-To resolve these failure modes, FocusOS underwent a fundamental paradigm shift to a **Deterministic Resource Attribution Engine**. By formalizing **Resource Attribution Mathematics**, the subsystem replaces probabilistic inference with deterministic resource ownership ratios, hardware device-node interrogation (ALSA and V4L2 kernel locks), a contention-gated temporal hysteresis state machine, and a crash-resilient rollback registry with anti-PID reuse validation. The deterministic engine executes in **under 5 milliseconds**, requires **less than 15 MB of resident memory**, and operates with mathematical predictability.
+Rather than abandoning statistical learning, FocusOS evolved into a **Hybrid 7-Class ML + Deterministic Resource Attribution Engine** accelerated by a native **Rust PyO3 kernel (`rust/focusos_kernel`)**. A retrained, hardware-agnostic 7-class XGBoost classifier (`IDLE`, `CODING`, `BROWSING`, `VIDEO_CALL`, `COMPILATION`, `GAMING`, `MEDIA_PROCESSING`) operates over an indexed 30-row `layer1_sys` window alongside deterministic resource ownership ratios, ALSA/V4L2 hardware device-node disambiguation, an 8-cycle persistence-weighted hysteresis state machine, strict per-bucket `target_pids` isolation, and a crash-resilient anti-PID-reuse rollback registry. Offloading 22-feature window reduction, single-pass `RegexSet` process vocabulary matching, and attribution math to Rust reduces combined 30-row feature extraction and 40-process matching to **0.26 ms** (**0.31 ms** end-to-end across a **50,000-row SQLite history**, a **>45× speedup** over pure Python) while preserving an automatic pure-Python fallback when the compiled Rust wheel is absent.
 
 ---
 
@@ -43,26 +43,30 @@ CogniOS was engineered with an uncompromised constraint: **absolute system safet
 
 ```
 +-----------------------------------------------------------------------------------+
-|                               FocusOS ARCHITECTURE                                |
+|                        FocusOS HYBRID + RUST PyO3 ARCHITECTURE                    |
 +-----------------------------------------------------------------------------------+
                                          │
                  [ Linux Pseudo-Filesystems: /proc, /sys, PSI ]
                                          │
                                          ▼
-                     [ Layer 1 & 2 Telemetry Ingestion ]
-                    (System Metrics & Top-20 Process Deque)
+              [ Layer 1 & 2 Telemetry Ingestion + Indexed SQLite WAL ]
+             (memory_psi_some_avg10, idx_layer1_sys_timestamp, Top-N Procs)
                                          │
+                   ┌─────────────────────┴─────────────────────┐
+                   ▼                                           ▼
+   [ Rust PyO3: 22-Feature Window Reduction ]  [ Rust PyO3: RegexSet Vocab + Attribution ]
+   (30-row indexed slice -> 22 features)       (Single-pass DFA + CPU/RAM/Evidence/Pers)
+                   │                                           │
+                   ▼                                           ▼
+   [ 7-Class XGBoost Classifier (JSON Scaler) ] [ Deterministic Rule Engine + ALSA/V4L2 ]
+   (IDLE/CODING/BROWSING/VIDEO_CALL/           (8-cycle persistence, attribution >= 0.40,
+    COMPILATION/GAMING/MEDIA_PROCESSING)        evidence >= 1.5, hardware socket/cam/mic)
+                   │                                           │
+                   └─────────────────────┬─────────────────────┘
                                          ▼
-                     [ Semantic Token Vocabulary Matching ]
-                     (Word-Boundary Regex Bucket Filtration)
-                                         │
-                                         ▼
-                   [ Deterministic Resource Attribution Engine ]
-                     (CPU Attribution, RAM Attribution, Evidence)
-                                         │
-                                         ▼
-                     [ Temporal State Manager & Hysteresis ]
+                   [ Hybrid Fusion & Temporal State Manager (Python) ]
                  (IDLE ──► OBSERVING ──► CONFIRMED ──► OPTIMIZED)
+                 (Strict winning-bucket target_pids isolation)
                                          │
                                          ▼
                     [ Contention Gate (System CPU >= 35%) ]
@@ -72,7 +76,7 @@ CogniOS was engineered with an uncompromised constraint: **absolute system safet
                    (Pre-mutation snapshot: PID, create_time, nice)
                                          │
                                          ▼
-                     [ Kernel Scheduler Mutation Engine ]
+                     [ Kernel Scheduler Mutation Engine (Python) ]
                     (POSIX nice, P/E-Core Affinity, ionice)
                                          │
                                          ▼
@@ -80,7 +84,7 @@ CogniOS was engineered with an uncompromised constraint: **absolute system safet
                   (Gemma 4 ──► Gemini 2.5 Flash ──► Template)
                                          │
                                          ▼
-                     [ Streamlit Real-Time Observability UI ]
+              [ OS Doctor & Streamlit Real-Time Observability UI ]
 +-----------------------------------------------------------------------------------+
 ```
 
@@ -105,7 +109,7 @@ CogniOS was engineered with an uncompromised constraint: **absolute system safet
 
 ---
 
-## 3. The Architectural Evolution: From Probabilistic ML to Deterministic Attribution
+## 3. The Architectural Evolution: From Prototype K-Means ML to 7-Class Hybrid Fusion & Rust PyO3 Kernel
 
 ### 3.1 Initial Machine Learning Pipeline (K-Means & XGBoost)
 
@@ -182,15 +186,37 @@ When deployed on an entry-level quad-core laptop with 8GB RAM, a routine backgro
 #### 4. Python GIL Contention & Telemetry Heartbeat Jitter
 The machine learning pipeline executed inside a single-threaded Python event loop. Running statistical rolling window aggregations, feature scaling, and multi-class tree traversal incurred 45 to 60 ms of execution latency. During intensive system workloads, this computational burst locked the Python Global Interpreter Lock (GIL), causing the 1-second telemetry sampling heartbeat to drop samples. The resulting irregular temporal gaps distorted downstream anomaly detection in OS Doctor and BlackBox.
 
-| Dimension | Legacy ML Pipeline (XGBoost + KMeans) | Deterministic Attribution Engine |
+| Dimension | Legacy Prototype ML (6-Class + KMeans) | 7-Class Hybrid ML + Rule Engine (`focusos_kernel` Rust PyO3) |
 |:---|:---|:---|
-| **Evaluation Latency** | 45.0 – 60.0 ms | **< 3.5 ms** |
-| **Resident Memory** | ~185 MB (Model binaries, Scikit-learn, XGBoost) | **< 15 MB** (Pure math, zero ML runtimes) |
-| **Startup Warmup** | 120 seconds (Must fill FIFO buffer) | **Instantaneous** (1 cycle / 2 seconds) |
-| **Temporal Responsiveness** | 30-second polling; heavy trailing lag | **2-second cycle**; instant ramp-up |
-| **Hardware Portability** | Low; breaks across CPU topologies | **Universal**; dimensionless attribution |
-| **Explainability** | Opaque gradient decision boundaries | **Deterministic process-level accounting** |
-| **Rollback Safety** | Best-effort; vulnerable to PID reuse | **Cryptographic token / create_time validated** |
+| **30-Row Feature + 40-Proc Vocab** | 12.0 – 60.0 ms (Python pandas + uncompiled regex) | **0.264 ms** (`0.247 ms` feat + `0.017 ms` `RegexSet`, **45.6× speedup**) |
+| **50k-Row SQLite End-to-End** | Degrades linearly with unindexed table scan | **0.308 ms** (`idx_layer1_sys_timestamp` + direct Rust reduction) |
+| **Workload Taxonomy** | 6 classes (`MEDIA_PROCESSING` missing) | **All 7 classes** (`IDLE`, `CODING`, `BROWSING`, `VIDEO_CALL`, `COMPILATION`, `GAMING`, `MEDIA_PROCESSING`) |
+| **Artifact Portability** | Python `pickle` / `.pkl` (version-fragile) | **Portable JSON** (`scaler.json`, `label_encoder.json`, `feature_columns.json`, `xgboost_model.json`) |
+| **Hardware Portability** | Low; single-laptop shortcut splits | **3-tier normalized** (4-core, 8-core, 16-core profiles + PSI & per-core ratios) |
+| **Runtime Resilience** | Hard failure if C extensions absent | **Automatic pure-Python fallback** (`focusos/kernel.py`, numerical parity within `1e-6`) |
+| **PID Mutation Isolation** | Broad top-CPU PID targeting | **Strict winning-bucket `target_pids` filtering** + `create_time` anti-PID-reuse |
+
+---
+
+### 3.3 Resolution: 7-Class Hardware-Agnostic XGBoost + Deterministic Fusion + Rust PyO3 Kernel
+
+To retain the macroscopic pattern-recognition strengths of gradient-boosted decision trees while guaranteeing deterministic process accounting, FocusOS combines both engines in live scheduling:
+
+1. **22-Feature Alignment with Live `layer1_sys` Telemetry (`collectors/new_dataset.py`, `focusos/feature_engineer.py`):**  
+   `collectors/layer1_system.py` and `db.py` persist `memory_psi_some_avg10` alongside `cpu_psi_some_avg10` and `io_psi_some_avg10`, and index `layer1_sys(timestamp)` via `idx_layer1_sys_timestamp`. The 4,200-sample multi-tier dataset generator (`collectors/new_dataset.py`) synthesizes all 7 classes across 16-core workstation, 8-core laptop, and 4-core entry-level profiles using exact `layer1_sys` units (`net_variance` in $(\text{MB/s})^2$, `network_symmetry`, `udp_tcp_ratio`, `thread_count_mean` matching `num_threads`, `load_avg` per core, and `ctx_switches_per_core`).
+2. **Pickle-Free 7-Class XGBoost Inference (`focusos/models/classifier.py`):**  
+   `WorkloadPredictor` loads `JsonStandardScaler` (`scaler.json`), `JsonLabelEncoder` (`label_encoder.json`), `feature_columns.json`, and `xgboost_model.json` without any `.pkl` files, achieving **100.00% held-out test accuracy** and **99.95% ± 0.06% 5-fold stratified CV accuracy** across all 7 classes while maintaining full backwards compatibility for `predict_live_workload()` and `workload_events` consumers in `os_doctor/` and `dashboard/`.
+3. **Hybrid Decision Fusion (`focusos/state_manager.py`):**  
+   On each daemon cycle, `WorkloadStateManager.update()` fuses the deterministic rule result $(W_{\text{rule}}, D_{\text{rule}})$ with the live 7-class XGBoost prediction $(W_{\text{ml}}, C_{\text{ml}})$:
+   - **Consensus Boost ($W_{\text{rule}} = W_{\text{ml}}$):** Fused confidence $S = \min(1.0,\; 0.60 D_{\text{rule}} + 0.40 C_{\text{ml}} + 0.08)$.
+   - **Rule Dominance ($D_{\text{rule}} \ge 0.35$):** Explicit process ownership overrides ML ambiguity while retaining calibrated telemetry context.
+   - **ML Disambiguation ($D_{\text{rule}} < 0.35 \land C_{\text{ml}} \ge 0.75$):** Promotes high-confidence 7-class ML predictions when custom or wrapper binaries evade static process token lists.
+4. **Rust PyO3 Hot-Path Kernel (`rust/focusos_kernel`):**  
+   Guided by `cProfile` hotspot analysis in `overhead.py`, three CPU-bound hotspots were implemented in Rust (`abi3-py310` with LTO):
+   - `extract_features_rs`: Single-pass finite reductions over the 30-row window plus delimited `RegexSet` binary flag detection (`vscode_active`, `browser_active`, `compiler_active`).
+   - `match_process_to_bucket_rs` / `match_processes_batch_rs` / `classify_process_snapshot_rs`: Pre-compiled Rust `RegexSet` matching every process basename across all 6 active workload vocabularies and the protected-process whitelist in a single automaton pass (`0.017 ms` for 40 processes).
+   - `compute_*_rs` / `evaluate_bucket_metrics_rs`: Bounded attribution and composite dominance math identical to Python within `1e-6`.
+   High-level daemon orchestration (`cognios_as_daemon.py`), FSM state transitions (`focusos/state_manager.py`), and POSIX `nice`/affinity syscalls (`focusos/optimisation.py`) remain cleanly in Python. If the compiled Rust extension is unavailable, `focusos/kernel.py` transparently falls back to pure-Python reference implementations (`extract_features_py`, `match_process_to_bucket_py`, `compute_*_py`).
 
 ---
 
@@ -260,9 +286,13 @@ The coefficient $\Omega_k$ encodes the semantic certainty of binary tokens:
 $$\Omega_k = \begin{cases} 
 1.0, & k = \text{COMPILATION} \quad (\text{Explicit build tools: } \texttt{gcc, clang, rustc, make, cargo, javac}) \\
 0.9, & k = \text{GAMING} \quad (\text{Dedicated rendering engines: } \texttt{steam, wine64, lutris, gamescope}) \\
+0.85, & k = \text{MEDIA\_PROCESSING} \quad (\text{Transcoding \& 3D pipelines: } \texttt{ffmpeg, blender, handbrake, davinci}) \\
+0.8, & k = \text{VIDEO\_CALL} \quad (\text{Conferencing clients: } \texttt{zoom, teams, discord, webex, slack}) \\
 0.7, & k \in \{\text{CODING, BROWSING}\} \quad (\text{Editors \& browsers: } \texttt{code, pycharm, chrome, firefox}) \\
 0.6, & \text{otherwise} \quad (\text{Generic or background utilities})
 \end{cases}$$
+
+To prevent background idle daemons or single dormant helper processes from winning attribution, candidate buckets in `rule_engine.py` and `state_manager.py` are gated by `RULE_ATTRIBUTION_THRESHOLD = 0.40` ($\alpha_{\text{cpu}} \ge 0.40$) or `RULE_MIN_EVIDENCE_SCORE = 1.5` ($S_{\text{raw}} \ge 1.5$), alongside `D_k >= 0.20` (or `>= 0.12` when multi-process evidence confirms sustained interactive sessions).
 
 A build system spawning 3 parallel compiler sub-processes achieves:
 $$S_{\text{raw}} = 3 \times 1.0 = 3.0 \implies \epsilon_{\text{norm}} = \min\left(1.0, \frac{3.0}{3.0}\right) = 1.0 \quad (100\% \text{ confidence})$$
@@ -427,8 +457,8 @@ stateDiagram-v2
    Triggered as soon as any semantic bucket registers $D_k > 0.05$. The state manager requires the candidate workload to remain dominant for a minimum of $N = 3$ consecutive cycles ($6$ seconds). Transient spikes drop back to `IDLE` without triggering any scheduling adjustments.
 3. **`CONFIRMED` (Validated Workload):**  
    The workload has proven temporal persistence. The subsystem queues the workload optimization profile and begins polling the system contention gate.
-4. **`OPTIMIZED` (Active Scheduling Mutation):**  
-   Triggered when a `CONFIRMED` workload coincides with system CPU contention $U_{\text{sys}} \ge 35\%$. Kernel scheduling priority alterations are applied to the active process tree. A 45-second cooldown timer enforces hysteresis, preventing rapid oscillating state transitions if CPU usage temporarily dips.
+4. **`OPTIMIZED` (Active Scheduling Mutation & Strict Bucket PID Isolation):**  
+   Triggered when a `CONFIRMED` workload coincides with system CPU contention $U_{\text{sys}} \ge 35\%$. Before invoking `optimisation.apply_policy()`, `WorkloadStateManager._filter_bucket_pids()` restricts `target_pids` **strictly** to processes matching the winning 7-class bucket (allowing browser processes under `VIDEO_CALL` when WebRTC conferencing runs inside a browser), guaranteeing zero cross-bucket priority boosts across 4-core, 8-core, and 16-core profiles. A 45-second cooldown timer enforces hysteresis, preventing rapid oscillating state transitions if CPU usage temporarily dips.
 5. **`RESTORING` (Safe State Rollback):**  
    Triggered when the active workload terminates or when the user switches to a different primary application. The optimization engine initiates complete state restoration via the process registry, restoring every modified process back to its initial kernel parameters before transitioning to `OBSERVING` or `IDLE`.
 
@@ -558,18 +588,30 @@ FocusOS persists telemetry and optimization records into SQLite using Write-Ahea
 
 ### 9.1 Database Schemas
 
-#### 1. `workload_events` Table (Continuous Workload Log)
+#### 0. `layer1_sys` Telemetry Extensions & Timestamp Index
+`collectors/layer1_system.py` and `db.py` persist full Linux PSI `some avg10` metrics (`cpu_psi_some_avg10`, `memory_psi_some_avg10`, `io_psi_some_avg10`) and `udp_tcp_ratio`, backed by a B-tree index on `timestamp` so 30-row sliding-window queries remain $O(\log N)$ even beyond 50,000 rows:
+```sql
+ALTER TABLE layer1_sys ADD COLUMN memory_psi_some_avg10 REAL;
+CREATE INDEX IF NOT EXISTS idx_layer1_sys_timestamp ON layer1_sys (timestamp);
+```
+
+#### 1. `workload_events` Table (Continuous Hybrid Workload Log)
 ```sql
 CREATE TABLE IF NOT EXISTS workload_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     timestamp REAL,
     state TEXT,               -- IDLE, OBSERVING, CONFIRMED, OPTIMIZED, RESTORING
-    workload TEXT,            -- COMPILATION, BROWSING, CODING, etc.
+    workload TEXT,            -- IDLE, CODING, BROWSING, VIDEO_CALL, COMPILATION, GAMING, MEDIA_PROCESSING
     cpu_attribution REAL,     -- 0.0 to 1.0 (Attributed CPU ratio)
     ram_attribution REAL,     -- 0.0 to 1.0 (Attributed RAM ratio)
-    score REAL,               -- 0.0 to 1.0 (Dominance score D_k)
+    persistence REAL,         -- 0.0 to 1.0 (8-cycle rolling persistence ratio)
+    workload_score REAL,      -- 0.0 to 1.0 (Fused dominance score)
+    score REAL,               -- 0.0 to 1.0 (Backwards-compatible alias for workload_score)
     top_process TEXT,         -- Basename of top contributing binary
-    evidence_json TEXT        -- JSON array of structured evidence strings
+    evidence_json TEXT,       -- JSON array of structured evidence strings
+    ml_confidence REAL,       -- 0.0 to 1.0 (7-class XGBoost top-class probability)
+    ml_workload TEXT,         -- 7-class XGBoost predicted label
+    ml_probabilities TEXT     -- JSON map of calibrated 7-class probabilities
 );
 CREATE INDEX IF NOT EXISTS idx_workload_events_ts ON workload_events(timestamp);
 ```
@@ -667,23 +709,17 @@ Telemetry Snapshot:
 - Contention Check:     U_sys (12.0%) < 35.0% --> Priority mutations gated (CFS default maintained)
 ```
 
-### 10.2 Unit and Integration Test Suite
-The subsystem includes an exhaustive automated test suite (`tests/test_rule_engine.py`) covering all mathematical boundary properties:
-- `test_cpu_attribution_bounds`: Verifies clamping between $[0.0, 1.0]$, division-by-zero protection on idle systems, and multi-core utilization normalization.
-- `test_ram_attribution_bounds`: Verifies memory unit conversions and attribution bounds.
-- `test_zero_signal_guard`: Confirms that empty process sets produce strictly $0.0000$ dominance scores.
-- `test_anti_pid_reuse_registry`: Simulates process termination, PID recycling, and verifies that `create_time` mismatches abort mutation.
-- `test_hysteresis_state_machine`: Verifies the 3-cycle observation persistence requirement and the 45-second cooldown timer.
+### 10.2 Rust PyO3 Kernel Benchmark (`overhead.py`) & Automated Test Suite
+`overhead.py` (`profile_focusos_hotspots`) gates hot-path latency using `cProfile` and a 50,000-row `layer1_sys` SQLite benchmark:
+- **Pure-Python Baseline (30-row feature extraction + 40-process uncompiled regex):** `12.046 ms`
+- **Rust PyO3 `focusos_kernel` Combined (30-row feature extraction + 40-process `RegexSet`):** **`0.264 ms`** (`0.247 ms` feature reduction + `0.017 ms` `RegexSet` matching — **45.6× speedup**, well below the `< 0.5 ms` budget)
+- **50,000-Row SQLite History End-to-End (`idx_layer1_sys_timestamp` + Rust reduction + 40-process `RegexSet`):** **`0.308 ms`** (well below the `< 1.0 ms` sub-millisecond budget)
+- **7-Class XGBoost Validation (`focusos/models/classifier.py`):** **100.00%** held-out test accuracy and **99.95% ± 0.06%** 5-fold stratified cross-validation accuracy across 4,200 multi-tier samples (`IDLE`, `CODING`, `BROWSING`, `VIDEO_CALL`, `COMPILATION`, `GAMING`, `MEDIA_PROCESSING`).
 
-```bash
-$ pytest tests/test_rule_engine.py -v
-tests/test_rule_engine.py::test_cpu_attribution_bounds PASSED             [ 20%]
-tests/test_rule_engine.py::test_ram_attribution_bounds PASSED             [ 40%]
-tests/test_rule_engine.py::test_zero_signal_guard PASSED                  [ 60%]
-tests/test_rule_engine.py::test_anti_pid_reuse_registry PASSED           [ 80%]
-tests/test_rule_engine.py::test_hysteresis_state_machine PASSED           [100%]
-============================== 5 passed in 0.42s ===============================
-```
+The subsystem includes automated unit, parity, benchmark, and consumer-compatibility suites (`tests/test_rule_engine.py`, `tests/test_os_doctor_baselines.py`, `tests/test_focusos_7class_rust.py`) verifying:
+- Attribution bounds, zero-signal guards, 8-cycle persistence progression, `RULE_ATTRIBUTION_THRESHOLD` / `RULE_MIN_EVIDENCE_SCORE` gating, and anti-PID-reuse rollback.
+- Numerical parity within `1e-6` between all Rust PyO3 bindings (`focusos_kernel`) and pure-Python fallback functions, plus subprocess verification when the Rust extension is disabled.
+- Zero cross-bucket `target_pids` mismatches across 4-core, 8-core, and 16-core hardware profiles, and seamless compatibility with OS Doctor and Streamlit consumers.
 
 ---
 
@@ -700,10 +736,10 @@ tests/test_rule_engine.py::test_hysteresis_state_machine PASSED           [100%]
 
 ## 12. Conclusion
 
-The transition of FocusOS from a probabilistic machine-learning classifier to a **Deterministic Resource Attribution Engine** represents a vital architectural maturation for the CogniOS platform. By replacing high-variance gradient decision trees and sliding-window feature vectors with exact resource attribution mathematics, FocusOS achieves:
-- **Instantaneous Responsiveness:** Sub-5ms execution cycle eliminating the 120-second sliding-window delay.
-- **Hardware-Agnostic Stability:** Dimensionless attribution ratios that maintain invariant accuracy across diverse CPU architectures.
-- **Provable Safety:** Anti-PID reuse verification, protected system process isolation, and zero-leak state restoration.
-- **Explainable Transparency:** Verifiable process-level metrics linked to a multi-tiered LLM diagnostic cascade.
+The evolution of FocusOS into a **Hybrid 7-Class ML + Deterministic Resource Attribution Engine** accelerated by the **Rust PyO3 `focusos_kernel`** unifies statistical workload intelligence with deterministic process accounting across the CogniOS platform:
+- **Sub-Millisecond Hot Path:** `0.264 ms` combined 30-row 22-feature extraction and 40-process `RegexSet` matching, and `0.308 ms` end-to-end across 50,000 SQLite telemetry rows, with an automatic pure-Python fallback.
+- **Complete 7-Class Hardware-Agnostic Coverage:** Calibrated multi-tier XGBoost classification (`IDLE`, `CODING`, `BROWSING`, `VIDEO_CALL`, `COMPILATION`, `GAMING`, `MEDIA_PROCESSING`) backed by portable JSON preprocessing artifacts and fused with 8-cycle persistence-weighted rule attribution.
+- **Provable Mutation Safety:** Strict winning-bucket `target_pids` isolation, anti-PID-reuse `create_time` verification, protected system process whitelisting, and zero-leak state restoration.
+- **Seamless Platform Integration:** Zero-breaking-change telemetry and `workload_events` contracts feeding OS Doctor, Streamlit real-time views, and the multi-tier LLM explanation cascade.
 
-FocusOS delivers a robust, transparent, and non-intrusive runtime optimization layer that harmonizes user workflow intent with the underlying physical capabilities of modern Linux computing platforms.
+FocusOS delivers a fast, portable, and non-intrusive runtime optimization layer that harmonizes user workflow intent with the underlying physical capabilities of modern Linux computing platforms.

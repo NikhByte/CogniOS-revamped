@@ -1,20 +1,28 @@
 """
-FocusOS XGBoost Workload Classifier
-Trains and serves direct supervised XGBoost classifier on the 22-feature
-system telemetry vector, exposing WorkloadPredictor for live inference.
+FocusOS 7-Class XGBoost Workload Classifier
+Trains and serves direct supervised XGBoost classification on the 22-feature
+system telemetry vector, exposing WorkloadPredictor and predict_live_workload
+for live hybrid (ML + Rule Engine) inference across all 7 workload classes:
+  IDLE · CODING · BROWSING · VIDEO_CALL · COMPILATION · GAMING · MEDIA_PROCESSING
 
-Workload classes: idle · coding · browsing · video_call
+Preprocessing parameters (StandardScaler mean/scale/var, LabelEncoder classes,
+and feature column ordering) are persisted as portable JSON files instead of
+Python pickle files.
 """
 
+from __future__ import annotations
+
+import json
 import os
+import shutil
 import sys
-import joblib
-import pandas as pd
-import numpy as np
-from sklearn.model_selection import train_test_split, StratifiedKFold, cross_val_score
-from sklearn.preprocessing import StandardScaler, LabelEncoder
-from sklearn.metrics import classification_report, confusion_matrix
 import threading
+
+import numpy as np
+import pandas as pd
+from sklearn.metrics import classification_report, confusion_matrix
+from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
+from sklearn.preprocessing import LabelEncoder, StandardScaler
 import xgboost as xgb
 
 # ──────────────────────────────────────────────────────────────────────
@@ -22,14 +30,17 @@ import xgboost as xgb
 # ──────────────────────────────────────────────────────────────────────
 CURRENT_FILE = os.path.abspath(__file__)
 PROJECT_DIR = os.path.dirname(CURRENT_FILE)
+FOCUSOS_DIR = os.path.dirname(PROJECT_DIR)
+REPO_ROOT = os.path.dirname(FOCUSOS_DIR)
 MODELS_DIR = os.path.join(PROJECT_DIR, "models_saved")
+MIRROR_MODELS_DIR = os.path.join(FOCUSOS_DIR, "models_saved")
 
-# Search order for the training CSV
 _CANDIDATE_DATASET_PATHS = [
-    os.path.join(os.path.dirname(os.path.dirname(PROJECT_DIR)), "focusos_training_data_ideapad.csv"),
-    os.path.join(PROJECT_DIR, "focusos_training_data_ideapad.csv"),
-    os.path.join(MODELS_DIR, "focusos_training_data_ideapad.csv"),
-    os.path.join(os.path.expanduser("~"), "focusos_training_data_ideapad.csv"),
+    os.path.join(REPO_ROOT, "collectors", "focusos_training_data_v5.csv"),
+    os.path.join(REPO_ROOT, "focusos_training_data_v5.csv"),
+    os.path.join(REPO_ROOT, "focusos_training_data_ideapad.csv"),
+    os.path.join(PROJECT_DIR, "focusos_training_data_v5.csv"),
+    os.path.join(MODELS_DIR, "focusos_training_data_v5.csv"),
 ]
 DATASET_PATH = next(
     (p for p in _CANDIDATE_DATASET_PATHS if os.path.exists(p)),
@@ -37,7 +48,7 @@ DATASET_PATH = next(
 )
 
 # ──────────────────────────────────────────────────────────────────────
-# Full 22-Feature Schema (must match generate_dataset_ideapad.py)
+# Full 22-Feature Schema (aligned with feature_engineer.py & new_dataset.py)
 # ──────────────────────────────────────────────────────────────────────
 FEATURE_COLUMNS = [
     "cpu_mean",
@@ -64,45 +75,158 @@ FEATURE_COLUMNS = [
     "compiler_active",
 ]
 
-EXPECTED_CLASSES = {"idle", "coding", "browsing", "video_call"}
+_COLUMN_ALIASES = {
+    "net_symmetry_ratio": "network_symmetry",
+    "udp_tcp_socket_ratio": "udp_tcp_ratio",
+    "load_1m_per_core": "load_avg",
+}
+
+EXPECTED_CLASSES = {
+    "IDLE",
+    "CODING",
+    "BROWSING",
+    "VIDEO_CALL",
+    "COMPILATION",
+    "GAMING",
+    "MEDIA_PROCESSING",
+}
+
+_LABEL_ALIASES = {
+    "COMPILING": "COMPILATION",
+    "VIDEO CALL": "VIDEO_CALL",
+    "VIDEOCALL": "VIDEO_CALL",
+    "MEDIA PROCESSING": "MEDIA_PROCESSING",
+    "MEDIAPROCESSING": "MEDIA_PROCESSING",
+}
+
+
+def normalize_workload_label(label: str) -> str:
+    """Normalize any workload label string to the canonical 7-class uppercase taxonomy."""
+    cleaned = str(label or "IDLE").strip().upper()
+    if cleaned in _LABEL_ALIASES:
+        return _LABEL_ALIASES[cleaned]
+    cleaned = cleaned.replace(" ", "_").replace("-", "_")
+    return _LABEL_ALIASES.get(cleaned, cleaned)
+
+
+class JsonStandardScaler:
+    """Portable JSON-backed StandardScaler replacement (no pickle dependency)."""
+
+    def __init__(self, mean: list[float], scale: list[float], var: list[float] | None = None, feature_columns: list[str] | None = None):
+        self.mean_ = np.asarray(mean, dtype=np.float64)
+        self.scale_ = np.asarray(scale, dtype=np.float64)
+        self.var_ = np.asarray(var, dtype=np.float64) if var is not None else (self.scale_ ** 2)
+        self.n_features_in_ = int(len(self.mean_))
+        if feature_columns is not None:
+            self.feature_names_in_ = np.asarray(feature_columns, dtype=object)
+
+    def transform(self, X) -> np.ndarray:
+        arr = X.to_numpy(dtype=np.float64) if hasattr(X, "to_numpy") else np.asarray(X, dtype=np.float64)
+        safe_scale = np.where(self.scale_ == 0.0, 1.0, self.scale_)
+        return (arr - self.mean_) / safe_scale
+
+    def to_dict(self, feature_columns: list[str] | None = None) -> dict:
+        return {
+            "mean": [float(v) for v in self.mean_],
+            "scale": [float(v) for v in self.scale_],
+            "var": [float(v) for v in self.var_],
+            "feature_columns": list(feature_columns or FEATURE_COLUMNS),
+        }
+
+    @classmethod
+    def from_sklearn(cls, scaler: StandardScaler, feature_columns: list[str] | None = None) -> "JsonStandardScaler":
+        return cls(
+            mean=scaler.mean_.tolist(),
+            scale=scaler.scale_.tolist(),
+            var=scaler.var_.tolist(),
+            feature_columns=feature_columns,
+        )
+
+    @classmethod
+    def load_json(cls, path: str) -> "JsonStandardScaler":
+        with open(path, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        return cls(
+            mean=payload["mean"],
+            scale=payload["scale"],
+            var=payload.get("var"),
+            feature_columns=payload.get("feature_columns"),
+        )
+
+
+class JsonLabelEncoder:
+    """Portable JSON-backed LabelEncoder replacement (no pickle dependency)."""
+
+    def __init__(self, classes: list[str]):
+        self.classes_ = np.asarray([str(c) for c in classes], dtype=object)
+        self._index = {str(c): idx for idx, c in enumerate(self.classes_)}
+
+    def transform(self, labels) -> np.ndarray:
+        return np.asarray([self._index[normalize_workload_label(lbl)] for lbl in labels], dtype=np.int64)
+
+    def inverse_transform(self, indices) -> np.ndarray:
+        return np.asarray([str(self.classes_[int(i)]) for i in indices], dtype=object)
+
+    def to_dict(self) -> dict:
+        return {"classes": [str(c) for c in self.classes_]}
+
+    @classmethod
+    def load_json(cls, path: str) -> "JsonLabelEncoder":
+        with open(path, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        classes = payload["classes"] if isinstance(payload, dict) else payload
+        return cls(classes=[str(c) for c in classes])
 
 
 # ──────────────────────────────────────────────────────────────────────
 # Inference Predictor
 # ──────────────────────────────────────────────────────────────────────
 class WorkloadPredictor:
-    """Production inference predictor for FocusOS workload classification."""
+    """Production inference predictor for 7-class FocusOS workload classification."""
 
     def __init__(self, models_dir: str = None):
         if not models_dir or not os.path.exists(os.path.join(models_dir, "xgboost_model.json")):
             candidates = [
                 MODELS_DIR,
-                os.path.join(os.path.dirname(PROJECT_DIR), "models_saved"),
-                os.path.join(os.path.dirname(os.path.dirname(PROJECT_DIR)), "focusos/models_saved"),
-                os.path.join(os.path.dirname(os.path.dirname(PROJECT_DIR)), "focusos/models/models_saved"),
+                MIRROR_MODELS_DIR,
+                os.path.join(REPO_ROOT, "focusos/models/models_saved"),
+                os.path.join(REPO_ROOT, "focusos/models_saved"),
             ]
             for c in candidates:
                 if os.path.exists(os.path.join(c, "xgboost_model.json")):
                     models_dir = c
                     break
         self.models_dir = models_dir or MODELS_DIR
-        self.scaler: StandardScaler = joblib.load(
-            os.path.join(self.models_dir, "scaler.pkl")
-        )
-        self.label_encoder: LabelEncoder = joblib.load(
-            os.path.join(self.models_dir, "label_encoder.pkl")
-        )
+
+        scaler_json = os.path.join(self.models_dir, "scaler.json")
+        le_json = os.path.join(self.models_dir, "label_encoder.json")
+        fc_json = os.path.join(self.models_dir, "feature_columns.json")
+
+        if os.path.exists(scaler_json):
+            self.scaler = JsonStandardScaler.load_json(scaler_json)
+        else:
+            import joblib
+            self.scaler = joblib.load(os.path.join(self.models_dir, "scaler.pkl"))
+
+        if os.path.exists(le_json):
+            self.label_encoder = JsonLabelEncoder.load_json(le_json)
+        else:
+            import joblib
+            self.label_encoder = joblib.load(os.path.join(self.models_dir, "label_encoder.pkl"))
+
+        if os.path.exists(fc_json):
+            with open(fc_json, "r", encoding="utf-8") as fh:
+                loaded_fc = json.load(fh)
+            self.feature_columns = loaded_fc["feature_columns"] if isinstance(loaded_fc, dict) else list(loaded_fc)
+        else:
+            self.feature_columns = list(FEATURE_COLUMNS)
+
         self.xgb = xgb.XGBClassifier()
         self.xgb.load_model(os.path.join(self.models_dir, "xgboost_model.json"))
 
     def predict(self, features_df: pd.DataFrame) -> dict | list[dict] | None:
         """
-        Predict workload for one or more feature rows.
-
-        Parameters
-        ----------
-        features_df : pd.DataFrame
-            DataFrame with columns matching ``FEATURE_COLUMNS``.
+        Predict workload for one or more feature rows across all 7 classes.
 
         Returns
         -------
@@ -111,34 +235,31 @@ class WorkloadPredictor:
         if features_df is None or features_df.empty:
             return None
 
-        # Validate required columns
-        missing = sorted(set(FEATURE_COLUMNS) - set(features_df.columns))
+        work_df = features_df
+        if any(alias in work_df.columns and canon not in work_df.columns for alias, canon in _COLUMN_ALIASES.items()):
+            work_df = work_df.rename(columns=_COLUMN_ALIASES)
+
+        missing = sorted(set(FEATURE_COLUMNS) - set(work_df.columns))
         if missing:
             raise ValueError(f"Input is missing required features: {missing}")
 
-        X_input = features_df[FEATURE_COLUMNS].astype(float)
-
-        # Guard against NaN / Inf slipping through the collector pipeline
-        if not np.isfinite(X_input.to_numpy()).all():
+        X_arr = work_df[FEATURE_COLUMNS].to_numpy(dtype=np.float64)
+        if not np.isfinite(X_arr).all():
             raise ValueError("Input contains NaN or non-finite feature values.")
 
-        scaled = self.scaler.transform(X_input)
+        scaled = self.scaler.transform(X_arr)
         probs = self.xgb.predict_proba(scaled)
+        classes = [normalize_workload_label(c) for c in self.label_encoder.classes_]
 
         results = []
         for i in range(len(scaled)):
             row_probs = probs[i]
             pred_idx = int(np.argmax(row_probs))
-            workload_name = str(
-                self.label_encoder.inverse_transform([pred_idx])[0]
-            )
-            confidence = float(row_probs[pred_idx] * 100)
+            workload_name = classes[pred_idx]
+            confidence = float(row_probs[pred_idx] * 100.0)
 
-            # Build per-class probability breakdown
             class_probs = {
-                str(self.label_encoder.inverse_transform([j])[0]): round(
-                    float(row_probs[j]) * 100, 2
-                )
+                classes[j]: round(float(row_probs[j]) * 100.0, 2)
                 for j in range(len(row_probs))
             }
 
@@ -156,17 +277,26 @@ class WorkloadPredictor:
 # ──────────────────────────────────────────────────────────────────────
 # Production Live Inference Service
 # ──────────────────────────────────────────────────────────────────────
-_GLOBAL_PREDICTOR = None
+_GLOBAL_PREDICTOR: WorkloadPredictor | None = None
 _GLOBAL_PREDICTOR_LOCK = threading.Lock()
+
+
+def reset_predictor() -> None:
+    """Clear the cached singleton predictor (used after retraining or in tests)."""
+    global _GLOBAL_PREDICTOR
+    with _GLOBAL_PREDICTOR_LOCK:
+        _GLOBAL_PREDICTOR = None
 
 
 def get_predictor(models_dir: str = None) -> WorkloadPredictor:
     """Thread-safe singleton accessor for WorkloadPredictor."""
     global _GLOBAL_PREDICTOR
+    if models_dir is not None:
+        return WorkloadPredictor(models_dir=models_dir)
     if _GLOBAL_PREDICTOR is None:
         with _GLOBAL_PREDICTOR_LOCK:
             if _GLOBAL_PREDICTOR is None:
-                _GLOBAL_PREDICTOR = WorkloadPredictor(models_dir=models_dir)
+                _GLOBAL_PREDICTOR = WorkloadPredictor()
     return _GLOBAL_PREDICTOR
 
 
@@ -183,84 +313,69 @@ def predict_live_workload(
     now=None,
 ) -> dict:
     """
-    Executes live workload inference using XGBoost on the current sliding window.
-
-    Returns a standardized dictionary:
-    {
-        "workload": "CODING" | "BROWSING" | "VIDEO_CALL" | "IDLE" | "UNKNOWN",
-        "workload_raw": str,
-        "confidence": float (0.0 to 1.0),
-        "confidence_pct": float (0.0 to 100.0),
-        "probabilities": dict (e.g. {"coding": 0.85, ...}),
-        "features": dict of 22 features,
-        "model_type": "xgboost",
-        "sample_count": int,
-        "is_valid": bool,
-        "status": str
-    }
+    Executes live 7-class workload inference using XGBoost on the current sliding window.
+    Maintains full backwards compatibility for daemon, OS Doctor, and Streamlit consumers.
     """
     import time
     from config import DB_PATH
-    from focusos.sliding_window import get_window_from_db
-    from focusos.feature_engineer import extract_features, truncate_contiguous_window
+    from focusos.feature_engineer import (
+        extract_features,
+        extract_features_from_db_with_status,
+        truncate_contiguous_window,
+    )
     from utils.helpers import to_utc_epoch
+
+    empty_probs = {cls: (1.0 if cls == "IDLE" else 0.0) for cls in sorted(EXPECTED_CLASSES)}
+
+    def _invalid_response(status: str, count: int = 0) -> dict:
+        return {
+            "workload": "IDLE",
+            "workload_raw": "idle",
+            "confidence": 0.0,
+            "confidence_pct": 0.0,
+            "probabilities": empty_probs,
+            "features": {},
+            "model_type": "xgboost",
+            "sample_count": count,
+            "is_valid": False,
+            "status": status,
+        }
 
     try:
         if window_df is None:
             target_db = db_path if db_path else DB_PATH
-            window_df = get_window_from_db(
+            feats_df, sample_count, db_status = extract_features_from_db_with_status(
                 db_path=target_db,
                 max_stale_sec=max_stale_sec,
+                min_rows=min_rows,
                 now=now,
             )
+            if db_status in ("empty_window", "stale_window", "insufficient_window"):
+                return _invalid_response(db_status, sample_count)
+        else:
+            if window_df.empty:
+                return _invalid_response("empty_window", 0)
 
-        if window_df is None or window_df.empty:
-            return {
-                "workload": "IDLE",
-                "workload_raw": "idle",
-                "confidence": 0.0,
-                "confidence_pct": 0.0,
-                "probabilities": {"browsing": 0.0, "coding": 0.0, "idle": 1.0, "video_call": 0.0},
-                "features": {},
-                "model_type": "xgboost",
-                "sample_count": 0,
-                "is_valid": False,
-                "status": "empty_window",
-            }
+            if "timestamp" in window_df.columns:
+                ref_now = time.time() if now is None else to_utc_epoch(now)
+                latest_epoch = to_utc_epoch(window_df["timestamp"].iloc[-1])
+                if (
+                    latest_epoch is None
+                    or ref_now is None
+                    or (max_stale_sec is not None and (ref_now - latest_epoch) > max_stale_sec)
+                ):
+                    return _invalid_response("stale_window", 0)
 
-        if "timestamp" in window_df.columns:
-            ref_now = time.time() if now is None else to_utc_epoch(now)
-            latest_epoch = to_utc_epoch(window_df["timestamp"].iloc[-1])
-            if latest_epoch is None or ref_now is None or (ref_now - latest_epoch) > max_stale_sec:
-                return {
-                    "workload": "IDLE",
-                    "workload_raw": "idle",
-                    "confidence": 0.0,
-                    "confidence_pct": 0.0,
-                    "probabilities": {"browsing": 0.0, "coding": 0.0, "idle": 1.0, "video_call": 0.0},
-                    "features": {},
-                    "model_type": "xgboost",
-                    "sample_count": 0,
-                    "is_valid": False,
-                    "status": "stale_window",
-                }
+            window_df = truncate_contiguous_window(window_df)
+            if window_df is None or len(window_df) < min_rows:
+                return _invalid_response(
+                    "insufficient_window",
+                    0 if window_df is None else len(window_df),
+                )
 
-        window_df = truncate_contiguous_window(window_df)
-        if window_df is None or len(window_df) < min_rows:
-            return {
-                "workload": "IDLE",
-                "workload_raw": "idle",
-                "confidence": 0.0,
-                "confidence_pct": 0.0,
-                "probabilities": {"browsing": 0.0, "coding": 0.0, "idle": 1.0, "video_call": 0.0},
-                "features": {},
-                "model_type": "xgboost",
-                "sample_count": 0 if window_df is None else len(window_df),
-                "is_valid": False,
-                "status": "insufficient_window",
-            }
+            sample_count = len(window_df)
+            feats_df = extract_features(window_df)
 
-        feats_df = extract_features(window_df)
         if feats_df is None or feats_df.empty:
             return {
                 "workload": "UNKNOWN",
@@ -270,7 +385,7 @@ def predict_live_workload(
                 "probabilities": {},
                 "features": {},
                 "model_type": "xgboost",
-                "sample_count": len(window_df),
+                "sample_count": sample_count,
                 "is_valid": False,
                 "status": "feature_extraction_failed",
             }
@@ -280,13 +395,13 @@ def predict_live_workload(
         if isinstance(pred, list):
             pred = pred[0]
 
-        raw_wl = str(pred.get("workload", "idle")).lower()
+        norm_wl = normalize_workload_label(pred.get("workload", "IDLE"))
+        raw_wl = norm_wl.lower()
         conf_pct = float(pred.get("confidence", 0.0))
         conf_ratio = round(conf_pct / 100.0, 4)
-        norm_wl = raw_wl.upper()
 
         probs_pct = pred.get("probabilities", {})
-        probs_ratio = {k: round(float(v) / 100.0, 4) for k, v in probs_pct.items()}
+        probs_ratio = {normalize_workload_label(k): round(float(v) / 100.0, 4) for k, v in probs_pct.items()}
         features_dict = feats_df.iloc[0].to_dict()
 
         return {
@@ -295,10 +410,10 @@ def predict_live_workload(
             "confidence": conf_ratio,
             "confidence_pct": conf_pct,
             "probabilities": probs_ratio,
-            "probabilities_pct": probs_pct,
+            "probabilities_pct": {normalize_workload_label(k): float(v) for k, v in probs_pct.items()},
             "features": features_dict,
             "model_type": "xgboost",
-            "sample_count": len(window_df),
+            "sample_count": sample_count,
             "is_valid": True,
             "status": "ok",
         }
@@ -318,90 +433,104 @@ def predict_live_workload(
         }
 
 
-
 # ──────────────────────────────────────────────────────────────────────
 # Training Pipeline
 # ──────────────────────────────────────────────────────────────────────
-def train_classifier(dataset_path: str = DATASET_PATH) -> None:
-    print("\n" + "═" * 64)
-    print("  FocusOS — XGBoost Classifier Training (IdeaPad 22-Core)")
-    print("═" * 64)
+def _write_json_artifacts(target_dir: str, json_scaler: JsonStandardScaler, json_le: JsonLabelEncoder, model_src_path: str | None = None) -> None:
+    os.makedirs(target_dir, exist_ok=True)
+    with open(os.path.join(target_dir, "scaler.json"), "w", encoding="utf-8") as fh:
+        json.dump(json_scaler.to_dict(FEATURE_COLUMNS), fh, indent=2)
+    with open(os.path.join(target_dir, "label_encoder.json"), "w", encoding="utf-8") as fh:
+        json.dump(json_le.to_dict(), fh, indent=2)
+    with open(os.path.join(target_dir, "feature_columns.json"), "w", encoding="utf-8") as fh:
+        json.dump(FEATURE_COLUMNS, fh, indent=2)
+    if model_src_path and os.path.abspath(model_src_path) != os.path.abspath(os.path.join(target_dir, "xgboost_model.json")):
+        shutil.copy2(model_src_path, os.path.join(target_dir, "xgboost_model.json"))
+    # Remove obsolete pickle artifacts if present
+    for stale_pkl in ("scaler.pkl", "label_encoder.pkl", "feature_columns.pkl"):
+        pkl_path = os.path.join(target_dir, stale_pkl)
+        if os.path.exists(pkl_path):
+            os.remove(pkl_path)
 
-    os.makedirs(MODELS_DIR, exist_ok=True)
 
-    # ── Load dataset ─────────────────────────────────────────────────
+def train_classifier(dataset_path: str = DATASET_PATH, models_dir: str = MODELS_DIR, sync_mirror: bool = True) -> dict:
+    print("\n" + "═" * 68)
+    print("  FocusOS — 7-Class Hardware-Agnostic XGBoost Classifier Training")
+    print("═" * 68)
+
+    os.makedirs(models_dir, exist_ok=True)
+
     if not os.path.exists(dataset_path):
-        print(f"[train] ✗ Dataset not found: {dataset_path}")
-        print("[train]   Run generate_dataset_ideapad.py first, then copy")
-        print(f"[train]   the CSV into {PROJECT_DIR}/")
-        sys.exit(1)
+        raise FileNotFoundError(
+            f"Dataset not found: {dataset_path}. Run `python collectors/new_dataset.py` first."
+        )
 
     df = pd.read_csv(dataset_path)
+    if any(alias in df.columns and canon not in df.columns for alias, canon in _COLUMN_ALIASES.items()):
+        df = df.rename(columns=_COLUMN_ALIASES)
+
     print(f"[train] Loaded {len(df)} rows from {dataset_path}")
 
-    # ── Schema validation ────────────────────────────────────────────
     required_cols = FEATURE_COLUMNS + ["workload_label"]
     missing = sorted(set(required_cols) - set(df.columns))
     if missing:
         raise ValueError(f"CSV is missing columns: {missing}")
 
-    # Coerce numeric and drop rows with NaN/Inf
     df[FEATURE_COLUMNS] = df[FEATURE_COLUMNS].apply(pd.to_numeric, errors="coerce")
     finite_mask = np.isfinite(df[FEATURE_COLUMNS].to_numpy()).all(axis=1)
-    n_bad = (~finite_mask).sum()
+    n_bad = int((~finite_mask).sum())
     if n_bad:
         print(f"[train] Dropping {n_bad} rows with non-finite values.")
         df = df.loc[finite_mask].copy()
 
-    # Sanity: non-negative constraints on key columns
     non_neg = [
-        "cpu_mean", "cpu_max", "cpu_variance", "ram_mean",
-        "network_mean", "disk_io_mean", "process_count_mean",
-        "thread_count_mean", "load_avg", "ctx_switches_per_core",
+        "cpu_mean",
+        "cpu_max",
+        "cpu_variance",
+        "ram_mean",
+        "network_mean",
+        "net_variance",
+        "disk_io_mean",
+        "process_count_mean",
+        "thread_count_mean",
+        "load_avg",
+        "ctx_switches_per_core",
     ]
     neg_mask = (df[non_neg] >= 0).all(axis=1)
-    n_neg = (~neg_mask).sum()
+    n_neg = int((~neg_mask).sum())
     if n_neg:
         print(f"[train] Dropping {n_neg} rows with negative constraint violations.")
         df = df.loc[neg_mask].copy()
 
-    # Validate class labels
+    df["workload_label"] = df["workload_label"].map(normalize_workload_label)
     actual_classes = set(df["workload_label"].unique())
     if actual_classes != EXPECTED_CLASSES:
-        print(f"[train] ⚠ Expected classes {EXPECTED_CLASSES}, got {actual_classes}")
+        raise ValueError(f"Expected 7 classes {sorted(EXPECTED_CLASSES)}, got {sorted(actual_classes)}")
 
     print(f"[train] Final clean dataset: {len(df)} rows, {df['workload_label'].nunique()} classes")
     print(f"[train] Class distribution:\n{df['workload_label'].value_counts().to_string()}\n")
 
-    # ── Prepare X, y ─────────────────────────────────────────────────
-    X = df[FEATURE_COLUMNS].copy()
+    X = df[FEATURE_COLUMNS].to_numpy(dtype=np.float64)
     y_raw = df["workload_label"].values
 
     le = LabelEncoder()
     y = le.fit_transform(y_raw)
 
-    # 80/20 stratified split
     X_train, X_test, y_train, y_test = train_test_split(
         X, y, test_size=0.2, random_state=42, stratify=y
     )
     print(f"[train] Split: {len(X_train)} train / {len(X_test)} test")
 
-    # ── Fit scaler on training data only ─────────────────────────────
     scaler = StandardScaler()
     X_train_scaled = scaler.fit_transform(X_train)
     X_test_scaled = scaler.transform(X_test)
 
-    # ── Save pre-processing artifacts ────────────────────────────────
-    joblib.dump(scaler, os.path.join(MODELS_DIR, "scaler.pkl"))
-    joblib.dump(le, os.path.join(MODELS_DIR, "label_encoder.pkl"))
-    # Save feature column order for downstream validation
-    joblib.dump(FEATURE_COLUMNS, os.path.join(MODELS_DIR, "feature_columns.pkl"))
-    print(f"[train] Saved scaler, label_encoder, feature_columns → {MODELS_DIR}/")
+    json_scaler = JsonStandardScaler.from_sklearn(scaler, FEATURE_COLUMNS)
+    json_le = JsonLabelEncoder([str(c) for c in le.classes_])
 
-    # ── Train XGBoost ────────────────────────────────────────────────
-    print("[train] Fitting XGBClassifier...")
+    print("[train] Fitting 7-class XGBClassifier...")
     model = xgb.XGBClassifier(
-        n_estimators=200,
+        n_estimators=220,
         max_depth=6,
         learning_rate=0.08,
         subsample=0.85,
@@ -410,6 +539,8 @@ def train_classifier(dataset_path: str = DATASET_PATH) -> None:
         gamma=0.1,
         reg_alpha=0.05,
         reg_lambda=1.0,
+        objective="multi:softprob",
+        num_class=len(EXPECTED_CLASSES),
         random_state=42,
         eval_metric="mlogloss",
         n_jobs=-1,
@@ -421,9 +552,8 @@ def train_classifier(dataset_path: str = DATASET_PATH) -> None:
         verbose=False,
     )
 
-    # ── Evaluate ─────────────────────────────────────────────────────
     y_pred = model.predict(X_test_scaled)
-    accuracy = np.mean(y_pred == y_test)
+    accuracy = float(np.mean(y_pred == y_test))
     target_names = [str(c) for c in le.classes_]
 
     print(f"\n[eval] Test Accuracy: {accuracy * 100:.2f}%")
@@ -431,32 +561,40 @@ def train_classifier(dataset_path: str = DATASET_PATH) -> None:
     print(classification_report(y_test, y_pred, target_names=target_names))
     print("[eval] Confusion Matrix:")
     cm = confusion_matrix(y_test, y_pred)
-    # Pretty-print with class labels
     cm_df = pd.DataFrame(cm, index=target_names, columns=target_names)
     print(cm_df.to_string())
 
-    # ── Cross-validation sanity ──────────────────────────────────────
     print("\n[eval] 5-Fold Stratified Cross-Validation on full dataset...")
-    X_full_scaled = scaler.transform(X)
+    X_full_scaled = json_scaler.transform(X)
     cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
     cv_scores = cross_val_score(model, X_full_scaled, y, cv=cv, scoring="accuracy")
     print(f"[eval] CV Accuracy: {cv_scores.mean() * 100:.2f}% ± {cv_scores.std() * 100:.2f}%")
 
-    # ── Feature importance ───────────────────────────────────────────
     print("\n[eval] Top-10 Feature Importances (gain):")
     importances = model.feature_importances_
-    feat_imp = sorted(
-        zip(FEATURE_COLUMNS, importances), key=lambda x: x[1], reverse=True
-    )
+    feat_imp = sorted(zip(FEATURE_COLUMNS, importances), key=lambda x: x[1], reverse=True)
     for rank, (feat, imp) in enumerate(feat_imp[:10], 1):
         bar = "█" * int(imp * 50)
         print(f"  {rank:>2}. {feat:<28s} {imp:.4f}  {bar}")
 
-    # ── Save model ───────────────────────────────────────────────────
-    model_path = os.path.join(MODELS_DIR, "xgboost_model.json")
+    model_path = os.path.join(models_dir, "xgboost_model.json")
     model.save_model(model_path)
-    print(f"\n[train] ✓ Model saved → {model_path}")
-    print("═" * 64 + "\n")
+    _write_json_artifacts(models_dir, json_scaler, json_le)
+
+    if sync_mirror and os.path.abspath(models_dir) == os.path.abspath(MODELS_DIR):
+        _write_json_artifacts(MIRROR_MODELS_DIR, json_scaler, json_le, model_src_path=model_path)
+        print(f"[train] ✓ Mirrored JSON + XGBoost artifacts → {MIRROR_MODELS_DIR}/")
+
+    reset_predictor()
+    print(f"[train] ✓ Saved scaler.json, label_encoder.json, feature_columns.json, xgboost_model.json → {models_dir}/")
+    print("═" * 68 + "\n")
+    return {
+        "test_accuracy": accuracy,
+        "cv_mean": float(cv_scores.mean()),
+        "cv_std": float(cv_scores.std()),
+        "classes": target_names,
+        "models_dir": models_dir,
+    }
 
 
 if __name__ == "__main__":
