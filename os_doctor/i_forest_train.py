@@ -1,95 +1,175 @@
-"""Isolation Forest anomaly model for OS Doctor — per-workload training."""
-from sklearn.ensemble import IsolationForest
-import pandas as pd
-from sqlalchemy import create_engine
+"""Isolation Forest anomaly model for OS Doctor — validated Linux per-workload training."""
+import argparse
 import os
+import sys
+
 import joblib
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import IsolationForest
+from sqlalchemy import create_engine
 
 from config import OS_DOCTOR_DB_PATH, OS_DOCTOR_MODELS_DIR, WORKLOADS
-from os_doctor.featuring import ML_FEATURES, fit_and_save_scaler
+from os_doctor.featuring import (
+    CONTINUOUS_LINUX_FEATURES,
+    ML_FEATURES,
+    PROC_ML_FEATURES,
+    fit_and_save_scaler,
+)
+
+MIN_TRAINING_ROWS = 256
 
 
-def train_isolation_forest_model(workload_id):
+def count_feature_splits(model: IsolationForest) -> dict[str, int]:
+    """Count total decision tree split nodes per feature in ML_FEATURES order."""
+    splits = np.zeros(len(ML_FEATURES), dtype=int)
+    for estimator, est_features in zip(model.estimators_, model.estimators_features_):
+        for tree_feat_idx in estimator.tree_.feature:
+            if tree_feat_idx >= 0:
+                splits[est_features[tree_feat_idx]] += 1
+    return {ML_FEATURES[i]: int(splits[i]) for i in range(len(ML_FEATURES))}
+
+
+def train_isolation_forest_model(
+    workload_id: int,
+    os_doctor_db_path: str = OS_DOCTOR_DB_PATH,
+    model_path: str | None = None,
+    scaler_path: str | None = None,
+):
     """
-    Train an Isolation Forest model for a specific workload baseline.
+    Train and export an Isolation Forest + RobustScaler baseline for a workload.
 
-    Parameters
-    ----------
-    workload_id : int
-        0 = Idle, 1 = Browsing, 2 = Coding, 3 = Gaming
+    Blocks model and scaler export when:
+      1. sys.platform != "linux"
+      2. len(df) < 256
+      3. Any Linux /proc feature column in df contains NULL / NaN values
     """
+    if sys.platform != "linux":
+        raise RuntimeError(
+            f"Refusing to export OS Doctor model on '{sys.platform}': "
+            "Linux (/proc + PSI telemetry) is required."
+        )
+
     if workload_id not in WORKLOADS:
         raise ValueError(f"Unknown workload_id {workload_id}. Must be 0-3.")
 
     workload = WORKLOADS[workload_id]
     table_name = workload["table"]
-    model_path = workload["model_path"]
-    scaler_path = workload["scaler_path"]
+    target_model_path = model_path or workload["model_path"]
+    target_scaler_path = scaler_path or workload["scaler_path"]
     name = workload["name"]
 
     print(f"Training Isolation Forest for workload '{name}' from table '{table_name}'...")
 
-    engine = create_engine(f"sqlite:///{OS_DOCTOR_DB_PATH}")
+    engine = create_engine(f"sqlite:///{os_doctor_db_path}")
+    try:
+        raw_table_df = pd.read_sql_table(table_name=table_name, con=engine)
+    finally:
+        engine.dispose()
 
-    df = pd.read_sql_table(
-        table_name=table_name,
-        con=engine,
-    )
+    missing_cols = [col for col in ML_FEATURES if col not in raw_table_df.columns]
+    if missing_cols:
+        raise ValueError(
+            f"Refusing to export model for '{name}': missing feature column(s): "
+            f"{', '.join(missing_cols)}"
+        )
 
-    # Select the 24 features BY NAME. id and timestamp are dropped here.
-    df = df[ML_FEATURES]
+    # Select the 24 features BY NAME without filling NULLs so missing /proc columns are caught.
+    df = raw_table_df[ML_FEATURES].apply(pd.to_numeric, errors="coerce")
 
-    # Missing values -> 0.0 (the same rule featuring.py uses at inference)
-    df = df.apply(pd.to_numeric, errors="coerce").fillna(0.0)
+    null_proc_cols = [col for col in PROC_ML_FEATURES if df[col].isna().any()]
+    if null_proc_cols:
+        raise ValueError(
+            f"Refusing to export model for '{name}': Linux /proc column(s) read NULL/NaN: "
+            f"{', '.join(null_proc_cols)}"
+        )
 
-    if len(df) < 256:
-        print(f"Warning: only {len(df)} training rows. Collect more data for a reliable model.")
+    other_null_cols = [col for col in ML_FEATURES if df[col].isna().any()]
+    if other_null_cols:
+        raise ValueError(
+            f"Refusing to export model for '{name}': feature column(s) contain NULL/NaN: "
+            f"{', '.join(other_null_cols)}"
+        )
 
-    # Isolation Forest can only split on a feature that varies. A feature that
-    # was constant (e.g. memory PSI always 0.00 on an idle machine) is never
-    # used, so the model cannot flag an anomaly in it later.
-    constant = [col for col in ML_FEATURES if df[col].nunique() <= 1]
-    if constant:
-        print("Warning: these features never changed in the training data, so the "
-              "model is blind to them. Collect data under more varied load:\n  "
-              + ", ".join(constant))
+    if len(df) < MIN_TRAINING_ROWS:
+        raise ValueError(
+            f"Refusing to export model for '{name}': requires at least {MIN_TRAINING_ROWS} "
+            f"Linux training rows, got {len(df)}."
+        )
 
-    # Scaling: RobustScaler, fitted and saved per workload.
-    scaler, df = fit_and_save_scaler(df, scaler_path=scaler_path)
+    constant_continuous = [col for col in CONTINUOUS_LINUX_FEATURES if df[col].nunique() <= 1]
+    if constant_continuous:
+        print(
+            "Warning: continuous Linux features had zero variance in training data:\n  "
+            + ", ".join(constant_continuous)
+        )
 
-    # HyperParameters
-    n_estimators = 100
-    contamination = 0.01
-    sample_size = min(256, len(df))
-    random_state = 42
-    max_features = 5  # sqrt(24 features) = 4.9 -> 5
+    # Scaling: RobustScaler, fitted and saved per workload only after all validation passes.
+    scaler, scaled_df = fit_and_save_scaler(df, scaler_path=target_scaler_path)
+
+    # Hyperparameters: 256-row subsample depth across all 24 features so every continuous
+    # Linux feature participates in random isolation splits without false-positive tail spam.
     model = IsolationForest(
-        n_estimators=n_estimators,
-        contamination=contamination,
-        max_samples=sample_size,
-        random_state=random_state,
-        max_features=max_features,
+        n_estimators=100,
+        contamination=0.002,
+        max_samples=MIN_TRAINING_ROWS,
+        random_state=42,
+        max_features=1.0,
     )
+    model.fit(scaled_df.values)
 
-    model.fit(df.values)
+    os.makedirs(os.path.dirname(target_model_path), exist_ok=True)
+    joblib.dump(model, target_model_path)
+    print(f"[{name}] Model saved to {target_model_path}. Scaler saved to {target_scaler_path}.")
+    return model, scaler
 
-    os.makedirs(os.path.dirname(model_path), exist_ok=True)
-    joblib.dump(model, model_path)
-    print(f"[{name}] Model saved to {model_path}. Scaler saved to {scaler_path}.")
 
+def train_all_workloads(os_doctor_db_path: str = OS_DOCTOR_DB_PATH) -> dict[int, tuple]:
+    """Train a separate Isolation Forest + RobustScaler for every workload in WORKLOADS[0..3]."""
+    if sys.platform != "linux":
+        raise RuntimeError(
+            f"Refusing to train OS Doctor workloads on '{sys.platform}': Linux is required."
+        )
 
-def train_all_workloads():
-    """Train a separate Isolation Forest for every workload that has data."""
+    trained = {}
     for wid in sorted(WORKLOADS):
         workload = WORKLOADS[wid]
+        engine = create_engine(f"sqlite:///{os_doctor_db_path}")
         try:
-            engine = create_engine(f"sqlite:///{OS_DOCTOR_DB_PATH}")
             df = pd.read_sql_table(table_name=workload["table"], con=engine)
-            if len(df) == 0:
-                print(f"[{workload['name']}] Table '{workload['table']}' is empty. Skipping.")
-                continue
         except ValueError:
             print(f"[{workload['name']}] Table '{workload['table']}' not found. Skipping.")
             continue
+        finally:
+            engine.dispose()
 
-        train_isolation_forest_model(wid)
+        if len(df) == 0:
+            print(f"[{workload['name']}] Table '{workload['table']}' is empty. Skipping.")
+            continue
+
+        trained[wid] = train_isolation_forest_model(wid, os_doctor_db_path=os_doctor_db_path)
+
+    return trained
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Train validated Linux Isolation Forest baselines.")
+    parser.add_argument(
+        "--seed-linux-baselines",
+        action="store_true",
+        help="Seed multi-tier Linux training tables before fitting all 4 workload models.",
+    )
+    parser.add_argument(
+        "--rows-per-workload",
+        type=int,
+        default=512,
+        help="Training rows per workload when seeding (default: 512, min: 256).",
+    )
+    args = parser.parse_args()
+
+    if args.seed_linux_baselines:
+        from os_doctor.os_doctor_db import seed_linux_baseline_tables
+
+        seed_linux_baseline_tables(rows_per_workload=args.rows_per_workload)
+
+    train_all_workloads()

@@ -17,8 +17,12 @@ OS_DOCTOR_TRAIN_TABLE = "os_doctor_train_v2"
 ALERTS_DB_PATH = os.path.join(BASE_DIR, "os_doctor", "alerts.db")
 ALERTS_TABLE_NAME = "alerts"
 OS_DOCTOR_MODELS_DIR = os.path.join(BASE_DIR, "os_doctor", "models")
-MODEL_PATH = os.path.join(OS_DOCTOR_MODELS_DIR, "iso_forest_model.joblib")
-SCALER_PATH = os.path.join(OS_DOCTOR_MODELS_DIR, "robust_scaler.joblib")
+
+# Rolling per-workload host IQR calibration settings (bounded healthy window)
+OS_DOCTOR_ROLLING_WINDOW = 120
+OS_DOCTOR_ROLLING_MIN_TICKS = 5
+OS_DOCTOR_ROLLING_WARMUP_TICKS = 20
+OS_DOCTOR_ROLLING_MAX_BLEND = 0.80
 
 # Workload-specific baselines.
 # Integer ID -> { name, table, model_path, scaler_path }

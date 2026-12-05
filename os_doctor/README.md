@@ -62,12 +62,16 @@ Isolation Forest Predictor (i_forest_predict.py)
 
 ```text
 os_doctor/
-│── _init_.py             # Marks the directory as a Python package
-│── featuring.py          # Feature engineering and preprocessing
-│── i_forest.py           # Isolation Forest model implementation
-│── groq_diagnosis.py     # LLM integration, baseline selection, and response generation
-│── streamlit.py          # Streamlit web application
-│── README.md             # Project overview and setup guide
+├── __init__.py           # Marks the directory as a Python package
+├── alerts_db.py          # SQLite WAL alerts persistence layer
+├── featuring.py          # 24 Linux /proc & PSI features + deterministic kernel guardrails
+├── os_doctor_db.py       # Parameterized Linux training collector for WORKLOADS[0..3]
+├── i_forest_train.py     # Validated Linux IsolationForest + RobustScaler training (>= 256 rows)
+├── i_forest_predict.py   # Workload-aware inference, RollingIQRCalibrator & guardrail fusion
+├── llm_layer.py          # Groq / Gemini / Ollama root-cause explanation layer
+├── rule_diagnosis.py     # Deterministic IQR baseline-deviation Linux diagnosis engine
+├── models/               # Shipped iso_forest_<workload>.joblib & scaler_<workload>.joblib (0..3)
+└── README.md             # Module overview and architecture guide
 ```
 
 # `featuring.py`
