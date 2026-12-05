@@ -301,11 +301,16 @@ class TestFocusOSCalibrationAndParity(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             test_db = os.path.join(tmpdir, "psi_test.db")
             conn = db.create_connection(test_db)
+            now_epoch = time.time()
             try:
                 for idx in range(5):
+                    ts_iso = time.strftime(
+                        "%Y-%m-%dT%H:%M:%S+00:00",
+                        time.gmtime(now_epoch - (4 - idx)),
+                    )
                     db.write_layer1(
                         conn,
-                        f"2026-12-05T00:00:0{idx}",
+                        ts_iso,
                         42.0, 2400.0, 10.0 + idx, 2.0 + idx * 0.2, 80.0, 0.5, 12.0, 1000 + idx * 100,
                         55.0, 4096 * 1024 * 1024, 4096 * 1024 * 1024, 512 * 1024 * 1024, 128 * 1024 * 1024,
                         5.0, 0, 0,

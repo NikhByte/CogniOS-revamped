@@ -4,6 +4,7 @@ Computes 22-feature statistical vector from live sliding telemetry window
 for XGBoost Workload Classifier inference.
 """
 
+import math
 import pandas as pd
 import sys
 import os
@@ -11,9 +12,30 @@ import json
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config import DB_PATH
+from utils.helpers import contiguous_suffix_start_index, to_utc_epoch
 
 # Import the stateless database window function
 from focusos.sliding_window import get_window_from_db
+
+MAX_FEATURE_GAP_SEC = 5.0
+
+# Monotonic cumulative kernel counters that reset on OS reboot or interface reset.
+MONOTONIC_COUNTER_COLUMNS = (
+    "net_bytes_sent",
+    "net_bytes_recv",
+    "net_bytes_received",
+    "net_packets_sent",
+    "net_packets_recv",
+    "disk_read_time",
+    "disk_write_time",
+    "disk_read_bytes",
+    "disk_write_bytes",
+    "cpu_ctx_switches",
+    "cpu_user_time",
+    "cpu_system_time",
+    "cpu_idle_time",
+    "cpu_busy_time",
+)
 
 # Full 22-Feature Schema matching IdeaPad training dataset
 FEATURE_COLUMNS = [
@@ -42,6 +64,42 @@ FEATURE_COLUMNS = [
 ]
 
 
+def truncate_contiguous_window(df: pd.DataFrame, max_gap_sec: float = MAX_FEATURE_GAP_SEC) -> pd.DataFrame:
+    """
+    Slice a chronological telemetry DataFrame to its latest contiguous session suffix,
+    dropping rows prior to >max_gap_sec suspend/stop gaps or monotonic counter rollbacks.
+    """
+    if df is None or df.empty:
+        return df
+
+    cut_idx = 0
+    n_rows = len(df)
+
+    if "timestamp" in df.columns and n_rows > 1:
+        epochs = [to_utc_epoch(ts) for ts in df["timestamp"]]
+        if any(e is not None for e in epochs):
+            ts_cut = contiguous_suffix_start_index(epochs, max_gap_sec=max_gap_sec)
+            cut_idx = max(cut_idx, ts_cut)
+
+    if n_rows > 1:
+        for col in MONOTONIC_COUNTER_COLUMNS:
+            if col not in df.columns:
+                continue
+            vals = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float)
+            for i in range(n_rows - 1, 0, -1):
+                curr = vals[i]
+                prev = vals[i - 1]
+                if math.isfinite(curr) and math.isfinite(prev) and (curr < prev - 1e-9):
+                    cut_idx = max(cut_idx, i)
+                    break
+
+    if cut_idx >= n_rows:
+        return df.iloc[0:0].reset_index(drop=True)
+    if cut_idx > 0:
+        return df.iloc[cut_idx:].reset_index(drop=True)
+    return df
+
+
 def extract_features(df: pd.DataFrame):
     """
     Extracts the 22-feature statistical vector from a sliding window telemetry DataFrame.
@@ -51,14 +109,19 @@ def extract_features(df: pd.DataFrame):
         if df is None or df.empty:
             return None
 
+        df = truncate_contiguous_window(df)
+        if df is None or df.empty:
+            return None
+
         cpu_cores = os.cpu_count() or 4
 
-        # Calculate time delta across the sliding window
+        # Calculate time delta across the sliding window via shared UTC parser
         if "timestamp" in df.columns and len(df) > 1:
-            try:
-                t_series = pd.to_datetime(df["timestamp"])
-                dt = max(1.0, float((t_series.iloc[-1] - t_series.iloc[0]).total_seconds()))
-            except Exception:
+            t_start = to_utc_epoch(df["timestamp"].iloc[0])
+            t_end = to_utc_epoch(df["timestamp"].iloc[-1])
+            if t_start is not None and t_end is not None:
+                dt = max(1.0, float(t_end - t_start))
+            else:
                 dt = float(len(df))
         else:
             dt = float(len(df)) if len(df) > 0 else 1.0

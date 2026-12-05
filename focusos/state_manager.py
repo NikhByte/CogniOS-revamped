@@ -75,6 +75,8 @@ class WorkloadStateManager:
         self.consecutive_count = 0
         self.last_state_change = time.time()
         self.last_optimized_time = 0.0
+        self._has_external_ml = False
+        self._last_valid_ml = (0.0, "IDLE", {})
         
         # Last confirmed workload snapshot details
         self.latest_metrics = {
@@ -156,6 +158,16 @@ class WorkloadStateManager:
         attr_threshold = float(getattr(config, "RULE_ATTRIBUTION_THRESHOLD", 0.40))
         min_evidence = float(getattr(config, "RULE_MIN_EVIDENCE_SCORE", 1.5))
 
+        # Track optional ml_inference metadata without ever overriding deterministic attribution,
+        # and preserve last valid ml_* metadata when a stale window (is_valid=False) is passed.
+        if ml_inference is not None and ml_inference.get("is_valid"):
+            self._has_external_ml = True
+            self._last_valid_ml = (
+                float(ml_inference.get("confidence", 0.0)),
+                str(ml_inference.get("workload", "IDLE")).upper(),
+                ml_inference.get("probabilities", {}),
+            )
+
         # Check system IDLE: go IDLE if CPU is below idle threshold and no active process bucket exists
         has_active_workload = any(
             res.get("process_count", 0) > 0 and res.get("score", 0.0) > 0.05
@@ -171,7 +183,9 @@ class WorkloadStateManager:
             else:
                 self.current_state = WorkloadState.IDLE
 
-            idle_probs = _build_probabilities(evaluation_scores, "IDLE", 1.0)
+            self._has_external_ml = False
+            self._last_valid_ml = (100.0, "IDLE", _build_probabilities(evaluation_scores, "IDLE", 1.0))
+            idle_probs = self._last_valid_ml[2]
             self.latest_metrics = {
                 "cpu_attribution": 0.0,
                 "ram_attribution": 0.0,
@@ -220,6 +234,13 @@ class WorkloadStateManager:
         score_source = "Rule Engine"
         confidence_pct = round(min(100.0, max(0.0, max(score_to_use, top_eff_cpu_attr) * 100.0)), 2)
         probs = _build_probabilities(evaluation_scores, candidate_workload, score_to_use)
+
+        if self._has_external_ml:
+            out_ml_conf, out_ml_workload, out_ml_probs = self._last_valid_ml
+        elif ml_inference is not None and not ml_inference.get("is_valid"):
+            out_ml_conf, out_ml_workload, out_ml_probs = 0.0, "IDLE", probs
+        else:
+            out_ml_conf, out_ml_workload, out_ml_probs = confidence_pct, candidate_workload, probs
 
         self.history.append({"workload": candidate_workload, "score": score_to_use})
 
@@ -276,9 +297,9 @@ class WorkloadStateManager:
                 "top_process": top_proc_name,
                 "evidence": evidence_items,
                 "target_pids": target_pids,
-                "ml_confidence": confidence_pct,
-                "ml_workload": candidate_workload,
-                "ml_probabilities": probs,
+                "ml_confidence": out_ml_conf,
+                "ml_workload": out_ml_workload,
+                "ml_probabilities": out_ml_probs,
             }
         else:
             self.latest_metrics = {
@@ -290,9 +311,9 @@ class WorkloadStateManager:
                 "top_process": "system",
                 "evidence": evidence_items,
                 "target_pids": [],
-                "ml_confidence": confidence_pct,
-                "ml_workload": candidate_workload,
-                "ml_probabilities": probs,
+                "ml_confidence": out_ml_conf,
+                "ml_workload": out_ml_workload,
+                "ml_probabilities": out_ml_probs,
             }
 
         # Track consecutive occurrences of the top workload
