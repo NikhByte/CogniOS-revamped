@@ -386,11 +386,11 @@ def render():
             """, unsafe_allow_html=True)
 
         with c_b1:
-            st.button("-5m", on_click=_on_scrub_preset, args=(-5,), use_container_width=True, help="Jump to 5 minutes ago")
+            st.button("-5m", on_click=_on_scrub_preset, args=(-5,), width="stretch", help="Jump to 5 minutes ago")
         with c_b2:
-            st.button("-15m", on_click=_on_scrub_preset, args=(-15,), use_container_width=True, help="Jump to 15 minutes ago")
+            st.button("-15m", on_click=_on_scrub_preset, args=(-15,), width="stretch", help="Jump to 15 minutes ago")
         with c_b3:
-            st.button("-30m", on_click=_on_scrub_preset, args=(-30,), use_container_width=True, help="Jump to 30 minutes ago (oldest)")
+            st.button("-30m", on_click=_on_scrub_preset, args=(-30,), width="stretch", help="Jump to 30 minutes ago (oldest)")
 
     # ---------------------------------------------------------
     # 5. Main Content Grid: Z-Score Anomaly Detector + Groq AI Synthesis
@@ -492,7 +492,7 @@ def render():
                         tickfont=dict(color='#64748b', size=10, family="JetBrains Mono")
                     )
                 )
-                st.plotly_chart(fig, use_container_width=True, config={'displayModeBar': False, 'responsive': True})
+                st.plotly_chart(fig, width="stretch", config={'displayModeBar': False, 'responsive': True})
             else:
                 df_chart = pd.DataFrame({
                     "CPU Z-Score": y_cpu_z,
@@ -549,7 +549,7 @@ def render():
                         key="bb_ai_query_input"
                     )
                 with p_col2:
-                    submitted = st.form_submit_button("Synthesize", type="primary", use_container_width=True, icon=":material/psychology:")
+                    submitted = st.form_submit_button("Synthesize", type="primary", width="stretch", icon=":material/psychology:")
                     if submitted and user_query.strip():
                         _run_ai_query(user_query.strip())
                         st.rerun(scope="fragment")

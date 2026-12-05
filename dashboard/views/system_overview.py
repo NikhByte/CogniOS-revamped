@@ -227,7 +227,7 @@ def render():
                 tickfont=dict(color='#64748b', size=10, family='JetBrains Mono')
             )
         )
-        st.plotly_chart(fig, use_container_width=True, config={'displayModeBar': False, 'responsive': True})
+        st.plotly_chart(fig, width="stretch", config={'displayModeBar': False, 'responsive': True})
         st.html("</div>")
 
     with col_right:
@@ -297,7 +297,7 @@ def render():
                         "status": st.column_config.TextColumn("Status"),
                     },
                     hide_index=True,
-                    use_container_width=True
+                    width="stretch"
                 )
 
         st.html("</div>")
