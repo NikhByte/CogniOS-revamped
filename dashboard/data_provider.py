@@ -69,7 +69,11 @@ except Exception:
     HAS_FOCUSOS = False
 
 from collectors.system_cpu import sample_system_cpu, get_cpu_monitor
-from collectors.process_monitor import sample_top_processes, get_process_monitor
+from collectors.process_monitor import (
+    _format_bytes_human,
+    sample_top_processes,
+    get_process_monitor,
+)
 from utils.helpers import contiguous_suffix_start_index, format_local_hms, to_utc_epoch
 
 
@@ -532,6 +536,154 @@ def get_telemetry_history(limit=60):
     })
 
 
+def _read_fresh_sqlite_processes(max_age_sec: float = 15.0):
+    """
+    Reads the most recent Layer 2 process snapshot from SQLite if fresh (<= max_age_sec).
+    Returns a deduplicated list of process dicts without running any /proc sweep, or None
+    when the database is absent, empty, or stale (daemon offline).
+    """
+    if not DB_PATH or not os.path.exists(DB_PATH):
+        return None
+
+    conn = None
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=2.0)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        tbl = cur.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='layer2_proc'"
+        ).fetchone()
+        if not tbl:
+            return None
+        row = cur.execute(
+            "SELECT * FROM layer2_proc ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if not row:
+            return None
+        row_dict = dict(row)
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    ts_epoch = to_utc_epoch(row_dict.get("timestamp"))
+    if ts_epoch is None or (time.time() - ts_epoch) > max_age_sec:
+        return None
+
+    by_pid = {}
+    for idx in range(1, 6):
+        pid = row_dict.get(f"cpu_{idx}_pid")
+        name = row_dict.get(f"cpu_{idx}_name") or ""
+        if pid is None or (int(pid) <= 0 and not name):
+            continue
+        pid_int = int(pid)
+        entry = by_pid.setdefault(
+            pid_int,
+            {
+                "pid": pid_int,
+                "ppid": row_dict.get(f"cpu_{idx}_ppid") or 0,
+                "name": str(name or f"proc_{pid_int}"),
+                "status": str(row_dict.get(f"cpu_{idx}_status") or "running"),
+                "cpu_peak": 0.0,
+                "ram_peak": None,
+                "open_fds": 0,
+            },
+        )
+        entry["cpu_peak"] = max(entry["cpu_peak"], float(row_dict.get(f"cpu_{idx}_cpu_peak") or 0.0))
+
+    for idx in range(1, 6):
+        pid = row_dict.get(f"ram_{idx}_pid")
+        name = row_dict.get(f"ram_{idx}_name") or ""
+        if pid is None or (int(pid) <= 0 and not name):
+            continue
+        pid_int = int(pid)
+        ram_val = float(row_dict.get(f"ram_{idx}_peak") or 0.0)
+        fds_val = int(float(row_dict.get(f"ram_{idx}_open_fds") or 0))
+        entry = by_pid.get(pid_int)
+        if entry is None:
+            by_pid[pid_int] = {
+                "pid": pid_int,
+                "ppid": row_dict.get(f"ram_{idx}_ppid") or 0,
+                "name": str(name or f"proc_{pid_int}"),
+                "status": str(row_dict.get(f"ram_{idx}_status") or "running"),
+                "cpu_peak": 0.0,
+                "ram_peak": ram_val,
+                "open_fds": fds_val,
+            }
+        else:
+            entry["ram_peak"] = ram_val
+            entry["open_fds"] = fds_val
+            if not entry.get("name") and name:
+                entry["name"] = str(name)
+
+    if not by_pid:
+        return None
+
+    try:
+        total_ram = psutil.virtual_memory().total or 1
+    except Exception:
+        total_ram = 1
+    num_cores = psutil.cpu_count() or 1
+    default_affinity = list(range(num_cores))
+
+    results = []
+    for pid_int, item in by_pid.items():
+        rss_mb = item["ram_peak"]
+        nice = 0
+        num_threads = 1
+
+        # Enrich single-PID scheduling/RSS metadata if the same process is alive locally (zero /proc sweep)
+        try:
+            p_obj = psutil.Process(pid_int)
+            with p_obj.oneshot():
+                if p_obj.name() == item["name"]:
+                    if rss_mb is None:
+                        rss_mb = round(p_obj.memory_info().rss / (1024.0 * 1024.0), 2)
+                    try:
+                        nice = p_obj.nice()
+                    except (psutil.AccessDenied, AttributeError):
+                        nice = 0
+                    try:
+                        num_threads = p_obj.num_threads()
+                    except (psutil.AccessDenied, AttributeError):
+                        num_threads = 1
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+            pass
+
+        rss_mb_val = round(float(rss_mb or 0.0), 2)
+        rss_bytes = int(round(rss_mb_val * 1024.0 * 1024.0))
+        ram_pct = round((rss_bytes / total_ram) * 100.0, 2)
+        cpu_pct = round(float(item["cpu_peak"] or 0.0), 1)
+        cpu_norm = round(cpu_pct / max(1, num_cores), 2)
+
+        results.append({
+            "pid": pid_int,
+            "ppid": item["ppid"],
+            "name": item["name"],
+            "cpu": cpu_pct,
+            "cpu_percent": cpu_pct,
+            "cpu_normalized": cpu_norm,
+            "ram": ram_pct,
+            "memory_percent": ram_pct,
+            "rss_bytes": rss_bytes,
+            "rss_mb": rss_mb_val,
+            "memory_rss_mb": rss_mb_val,
+            "rss_human": _format_bytes_human(rss_bytes),
+            "status": item["status"],
+            "nice": nice,
+            "affinity": list(default_affinity),
+            "num_threads": num_threads,
+            "open_fds": item["open_fds"],
+            "is_valid": True,
+        })
+
+    return results
+
+
 def get_top_processes_list(limit=10):
     """Retrieves live active process list (PID, Name, CPU%, RAM%)."""
     sim = get_active_simulation()
@@ -548,33 +700,15 @@ def get_top_processes_list(limit=10):
         dynamic_procs = sorted(dynamic_procs, key=lambda x: x["cpu"], reverse=True)
         return dynamic_procs[:limit]
 
+    db_procs = _read_fresh_sqlite_processes()
+    if db_procs:
+        db_procs.sort(key=lambda x: (x["cpu"], x["ram"]), reverse=True)
+        return db_procs[:limit]
+
     try:
-        procs = sample_top_processes(top_n=limit)
-        return procs
+        return sample_top_processes(top_n=limit)
     except Exception:
-        procs = []
-        num_cores = psutil.cpu_count() or 1
-        for p in psutil.process_iter(['pid', 'name', 'cpu_percent', 'memory_percent']):
-            try:
-                info = p.info
-                cpu = (info.get('cpu_percent') or 0.0) / num_cores
-                ram = info.get('memory_percent') or 0.0
-                if cpu > 0 or ram > 0.1:
-                    procs.append({
-                        "pid": info['pid'],
-                        "name": info['name'] or f"proc_{info['pid']}",
-                        "cpu": round(cpu, 1),
-                        "ram": round(ram, 1),
-                        "rss_human": "N/A",
-                        "status": "running",
-                        "nice": 0,
-                        "affinity": list(range(num_cores)),
-                        "num_threads": 1,
-                    })
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                pass
-        procs = sorted(procs, key=lambda x: (x['cpu'], x['ram']), reverse=True)
-        return procs[:limit]
+        return []
 
 
 # =====================================================================
@@ -620,32 +754,36 @@ def get_os_doctor_anomaly_score():
 
 def get_resource_hogs_heatmap():
     """Fetches top 18 processes sorted by resource consumption for the heatmap."""
-    hogs = []
-    for p in psutil.process_iter(['pid', 'name', 'cpu_percent', 'memory_percent']):
+    source_procs = _read_fresh_sqlite_processes()
+    if not source_procs:
         try:
-            info = p.info
-            cpu = info.get('cpu_percent') or 0.0
-            ram = info.get('memory_percent') or 0.0
-            total_impact = cpu + ram
-            
-            color = "#00f5c4"  # Normal
-            if total_impact > 30:
-                color = "#ef4444"  # High risk
-            elif total_impact > 15:
-                color = "#f59e0b"  # Elevated
+            source_procs = sample_top_processes(top_n=18)
+        except Exception:
+            source_procs = []
 
-            hogs.append({
-                "pid": info['pid'],
-                "name": info['name'] or f"proc_{info['pid']}",
-                "cpu": round(cpu, 1),
-                "ram": round(ram, 1),
-                "impact": round(total_impact, 1),
-                "color": color
-            })
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            pass
+    hogs = []
+    for p in source_procs:
+        cpu = float(p.get("cpu") or p.get("cpu_percent") or 0.0)
+        ram = float(p.get("ram") or p.get("memory_percent") or 0.0)
+        total_impact = cpu + ram
 
-    hogs = sorted(hogs, key=lambda x: x['impact'], reverse=True)
+        color = "#00f5c4"  # Normal
+        if total_impact > 30:
+            color = "#ef4444"  # High risk
+        elif total_impact > 15:
+            color = "#f59e0b"  # Elevated
+
+        pid = p.get("pid", 0)
+        hogs.append({
+            "pid": pid,
+            "name": p.get("name") or f"proc_{pid}",
+            "cpu": round(cpu, 1),
+            "ram": round(ram, 1),
+            "impact": round(total_impact, 1),
+            "color": color,
+        })
+
+    hogs = sorted(hogs, key=lambda x: x["impact"], reverse=True)
     return hogs[:18]
 
 
@@ -677,7 +815,8 @@ def get_process_drilldown(pid):
                 
             sockets = []
             try:
-                conns = p.connections(kind='inet')
+                conn_fn = getattr(p, "net_connections", None) or getattr(p, "connections")
+                conns = conn_fn(kind='inet')
                 for c in conns[:4]:
                     laddr = f"{c.laddr.ip}:{c.laddr.port}" if c.laddr else "*:*"
                     raddr = f"{c.raddr.ip}:{c.raddr.port}" if c.raddr else "*:*"

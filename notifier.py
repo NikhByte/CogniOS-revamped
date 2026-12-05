@@ -5,13 +5,26 @@ import time
 from logging_utils import get_layer_logger
 
 _latest = {}
+_latest_mono = 0.0
 _lock = threading.Lock()
 
 
 def update_metrics(metrics):
+    global _latest_mono
     with _lock:
         _latest.clear()
         _latest.update(metrics)
+        _latest_mono = time.monotonic()
+
+
+def get_latest_metrics(max_age_sec: float = 5.0):
+    """Returns a shallow copy of the latest Layer 1 metrics if fresh, else None."""
+    with _lock:
+        if not _latest:
+            return None
+        if max_age_sec is not None and (time.monotonic() - _latest_mono) > max_age_sec:
+            return None
+        return _latest.copy()
 
 
 def notify(title, msg, urgency="normal"):
