@@ -62,7 +62,7 @@ class ProcessMonitor:
 
         with self._lock:
             now = time.time()
-            iso_now = datetime.now(timezone.utc).isoformat()
+            iso_now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
             dt_since_last = now - self._last_sample_time
 
             # If this is the very first sampling pass or the cache is cold (>10s gap),
@@ -71,7 +71,7 @@ class ProcessMonitor:
                 self._prime_trackers(psutil)
                 time.sleep(min_interval_sec)
                 now = time.time()
-                iso_now = datetime.now(timezone.utc).isoformat()
+                iso_now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
             self._last_sample_time = now
             current_pids_alive = set()

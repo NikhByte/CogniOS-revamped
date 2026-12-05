@@ -1,5 +1,6 @@
 """Isolation Forest anomaly prediction for OS Doctor — workload-aware with rolling IQR & kernel guardrails."""
 from collections import deque
+import json
 import logging
 import os
 import sqlite3
@@ -11,7 +12,8 @@ import numpy as np
 import pandas as pd
 
 import config
-from config import DB_PATH, WORKLOADS
+from config import ALERTS_TABLE_NAME, DB_PATH, WORKLOADS
+from os_doctor import alerts_db
 from os_doctor.alerts_db import write_to_alerts_table
 from os_doctor.featuring import (
     HOST_CALIBRATED_FEATURES,
@@ -383,6 +385,54 @@ def evaluate_anomaly_tick(
     }
 
 
+def _load_alerted_row_markers(alerts_db_path: str | None = None) -> tuple[set[int], set[str]]:
+    """
+    Seed already-alerted layer1_sys row IDs (and timestamps for legacy rows) from alerts.db
+    so OS Doctor restarts never re-score previously alerted telemetry rows into duplicates.
+    """
+    target_path = alerts_db_path or alerts_db.ALERTS_DB_PATH
+    scored_ids: set[int] = set()
+    scored_timestamps: set[str] = set()
+    if not target_path or not os.path.exists(target_path):
+        return scored_ids, scored_timestamps
+
+    conn = None
+    try:
+        conn = sqlite3.connect(target_path, timeout=2.0)
+        tbl = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+            (ALERTS_TABLE_NAME,),
+        ).fetchone()
+        if not tbl:
+            return scored_ids, scored_timestamps
+
+        rows = conn.execute(f"SELECT metadata FROM {ALERTS_TABLE_NAME}").fetchall()
+        for (meta_raw,) in rows:
+            if not meta_raw:
+                continue
+            try:
+                meta_obj = json.loads(meta_raw)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(meta_obj, dict):
+                continue
+            sys_id = meta_obj.get("sys_id")
+            if sys_id is not None:
+                try:
+                    scored_ids.add(int(sys_id))
+                except (TypeError, ValueError):
+                    pass
+            ts_val = meta_obj.get("timestamp")
+            if ts_val is not None:
+                scored_timestamps.add(str(ts_val))
+    except sqlite3.Error:
+        pass
+    finally:
+        if conn is not None:
+            conn.close()
+    return scored_ids, scored_timestamps
+
+
 def flag_anomaly(
     get_workload_id=None,
     *,
@@ -393,6 +443,7 @@ def flag_anomaly(
     workloads_cfg: dict | None = None,
     calibrator: RollingIQRCalibrator | None = None,
     alert_writer=write_to_alerts_table,
+    scored_sys_ids: set[int] | None = None,
 ):
     """
     Continuously predict anomalies using the workload-specific Linux baseline,
@@ -423,6 +474,13 @@ def flag_anomaly(
         print(f"[predict] Anomaly detection started. {len(models)} workload model(s) loaded.")
 
     host_calibrator = calibrator if calibrator is not None else RollingIQRCalibrator()
+    seen_sys_ids: set[int] = set(scored_sys_ids) if scored_sys_ids is not None else set()
+    seen_timestamps: set[str] = set()
+    if alert_writer is write_to_alerts_table:
+        persisted_ids, persisted_ts = _load_alerted_row_markers()
+        seen_sys_ids.update(persisted_ids)
+        seen_timestamps.update(persisted_ts)
+
     results = []
     ticks_run = 0
 
@@ -436,17 +494,43 @@ def flag_anomaly(
                 raw_df, _, metadata = get_inference_payload_predict(target_db_path)
 
                 if raw_df is not None and metadata is not None:
-                    tick_res = evaluate_anomaly_tick(
-                        raw_df=raw_df,
-                        metadata=metadata,
-                        workload_id=workload_id,
-                        focusos_confidence=focusos_confidence,
-                        models=models,
-                        calibrator=host_calibrator,
-                        persist_alert=True,
-                        alert_writer=alert_writer,
+                    raw_sys_id = metadata.get("sys_id")
+                    sys_id = None
+                    if raw_sys_id is not None:
+                        try:
+                            sys_id = int(raw_sys_id)
+                        except (TypeError, ValueError):
+                            sys_id = None
+                    sys_ts = str(metadata["timestamp"]) if metadata.get("timestamp") is not None else None
+
+                    already_scored = (
+                        (sys_id is not None and sys_id in seen_sys_ids)
+                        or (sys_ts is not None and sys_ts in seen_timestamps)
                     )
-                    results.append(tick_res)
+                    if already_scored:
+                        print(
+                            f"[predict] Skipping already-scored layer1_sys row "
+                            f"(sys_id={sys_id}, timestamp={sys_ts})."
+                        )
+                    else:
+                        if sys_id is not None:
+                            seen_sys_ids.add(sys_id)
+                        if sys_ts is not None:
+                            seen_timestamps.add(sys_ts)
+                        if scored_sys_ids is not None and sys_id is not None:
+                            scored_sys_ids.add(sys_id)
+
+                        tick_res = evaluate_anomaly_tick(
+                            raw_df=raw_df,
+                            metadata=metadata,
+                            workload_id=workload_id,
+                            focusos_confidence=focusos_confidence,
+                            models=models,
+                            calibrator=host_calibrator,
+                            persist_alert=True,
+                            alert_writer=alert_writer,
+                        )
+                        results.append(tick_res)
             except Exception as exc:
                 print(f"[predict] Error in flag_anomaly: {exc}")
 
