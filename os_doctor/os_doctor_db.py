@@ -7,7 +7,6 @@ import sys
 import time
 
 import pandas as pd
-from sqlalchemy import create_engine
 
 from config import DB_PATH, OS_DOCTOR_DB_PATH, WORKLOADS
 from os_doctor.featuring import (
@@ -89,21 +88,19 @@ def write_to_os_doctor_train(
             f"NULL /proc column(s): {', '.join(null_proc)}"
         )
 
-    conn = create_connection(os_doctor_db_path, wid)
-    conn.close()
-
     df_to_write.insert(0, "timestamp", timestamp)
 
-    engine = create_engine(f"sqlite:///{os_doctor_db_path}")
+    conn = create_connection(os_doctor_db_path, wid)
     try:
         df_to_write.to_sql(
             name=table_name,
-            con=engine,
+            con=conn,
             if_exists="append",
             index=False,
         )
+        conn.commit()
     finally:
-        engine.dispose()
+        conn.close()
 
     return len(df_to_write)
 

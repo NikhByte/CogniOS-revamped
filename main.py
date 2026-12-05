@@ -143,8 +143,43 @@ def main(ui_mode="desktop"):
         print("Shutdown complete. Goodbye!")
 
 
+def run_profile_overhead(num_ticks: int = 40) -> dict:
+    """Benchmark OS Doctor startup warnings, per-tick latency, and RAM usage without launching the UI."""
+    venv_py = _get_venv_python()
+    current_py = os.path.abspath(sys.executable)
+    if venv_py:
+        abs_venv_py = os.path.abspath(venv_py)
+        if current_py != abs_venv_py and os.environ.get("COGNI_VENV_ACTIVE") != "1":
+            os.environ["COGNI_VENV_ACTIVE"] = "1"
+            os.environ["VIRTUAL_ENV"] = os.path.join(BASE_DIR, ".venv")
+            venv_bin = os.path.dirname(abs_venv_py)
+            os.environ["PATH"] = venv_bin + os.pathsep + os.environ.get("PATH", "")
+            try:
+                os.execv(abs_venv_py, [abs_venv_py] + sys.argv)
+            except Exception as e:
+                print(f"[!] Failed to auto-switch to .venv python: {e}")
+
+    try:
+        from overhead import ResourceProfiler, calculate_overhead
+    except ImportError:
+        _ensure_environment()
+        from overhead import ResourceProfiler, calculate_overhead
+
+    profiler = ResourceProfiler()
+    report = profiler.run_profile(calculate_overhead, num_ticks=num_ticks)
+    return report["result"]
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--ui", choices=("browser", "desktop"), default="desktop")
+    parser.add_argument(
+        "--profile-overhead",
+        action="store_true",
+        help="Run OS Doctor latency and memory overhead profiler and exit.",
+    )
     args = parser.parse_args()
-    main(args.ui)
+    if args.profile_overhead:
+        run_profile_overhead()
+    else:
+        main(args.ui)
