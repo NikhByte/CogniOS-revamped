@@ -191,6 +191,204 @@ def calculate_overhead(num_ticks: int = 40) -> dict:
     return summary
 
 
+def profile_focusos_hotspots(iterations: int = 50, sqlite_rows: int = 50_000) -> dict:
+    """
+    cProfile & latency benchmark gating the Rust PyO3 FocusOS kernel against
+    pure-Python reference implementations across:
+      1. 30-row sliding-window 22-feature extraction
+      2. 40-process vocabulary RegexSet matching
+      3. Window fetch + feature extraction + 40-process matching on a 50k-row SQLite DB
+    """
+    from datetime import datetime, timedelta, timezone
+    import json
+    import sqlite3
+    import tempfile
+
+    import db
+    from focusos.feature_engineer import (
+        extract_features,
+        extract_features_from_db,
+        extract_features_py,
+    )
+    from focusos.kernel import force_python_fallback, is_rust_kernel_active
+    from focusos.rules.process_vocab import (
+        match_process_to_bucket_uncompiled_py,
+        match_processes_batch,
+    )
+    from focusos.sliding_window import close_cached_read_connections, get_window_from_db
+
+    sample_procs_40 = [
+        "gcc", "cc1plus", "clang++", "rustc", "cargo", "make", "ninja", "cmake",
+        "code", "pycharm", "nvim", "rust-analyzer", "node", "git", "bash", "tmux",
+        "google-chrome-stable", "firefox", "brave", "vivaldi",
+        "zoom", "discord", "teams", "slack",
+        "steam", "csgo", "lutris", "proton",
+        "ffmpeg", "blender", "handbrake", "obs",
+        "systemd", "kworker/0:1", "pipewire", "dbus-daemon",
+        "spotify", "unknown_worker_1", "backup_agent", "custom_daemon",
+    ]
+
+    base_ts = datetime(2026, 12, 5, 0, 0, 0, tzinfo=timezone.utc)
+    proc_json = json.dumps([["gcc", 42.5, 4.1], ["code", 12.0, 6.2], ["chrome", 5.1, 8.0]])
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        bench_db = os.path.join(tmpdir, "bench_50k.db")
+        conn = db.create_connection(bench_db)
+        rows = []
+        for i in range(sqlite_rows):
+            ts = (base_ts + timedelta(seconds=i)).isoformat()
+            rows.append((
+                ts,
+                35.0 + (i % 15),
+                3200.0,
+                100.0 + i * 0.6,
+                20.0 + i * 0.1,
+                500.0 + i * 0.3,
+                2.0,
+                120.0 + i * 0.7,
+                10000 + i * 420,
+                48.0 + (i % 5) * 0.2,
+                8 * 1024 * 1024 * 1024,
+                8 * 1024 * 1024 * 1024,
+                2 * 1024 * 1024 * 1024,
+                512 * 1024 * 1024,
+                4.0,
+                0,
+                0,
+                50.0,
+                2.4,
+                4.1,
+                100 + i,
+                200 + i,
+                0.35 + (i % 4) * 0.05,
+                1024 * 1024 + i * 180000,
+                2 * 1024 * 1024 + i * 240000,
+                100 + i * 10,
+                150 + i * 12,
+                0,
+                0,
+                1.8,
+                1.5,
+                1.2,
+                445,
+                4,
+                440,
+                0,
+                54.0,
+                60.0,
+                92.0,
+                proc_json,
+                1180,
+                0.25,
+                250.0,
+                0,
+                0.5,
+                6.2,
+                0.8,
+                0.2,
+                3.4,
+                0.5,
+                0.0,
+                0.0,
+                0.0,
+                1.2,
+                1800,
+                0.0,
+                0.1,
+                0.14,
+            ))
+
+        cols = [
+            "timestamp", "cpu_usage_percent", "cpu_freq", "cpu_user_time", "cpu_system_time",
+            "cpu_idle_time", "cpu_iowait_time", "cpu_busy_time", "cpu_ctx_switches",
+            "memory_percent", "memory_used", "memory_available", "memory_cached", "memory_buffers",
+            "swap_percent", "swap_sin", "swap_sout", "disk_usage_percent", "disk_read_mb_s",
+            "disk_write_mb_s", "disk_read_time", "disk_write_time", "net_rate_mb_s",
+            "net_bytes_sent", "net_bytes_recv", "net_packets_sent", "net_packets_recv",
+            "net_errs", "net_drops", "load_avg_1", "load_avg_5", "load_avg_15",
+            "total_processes", "running_processes", "sleeping_processes", "zombie_processes",
+            "avg_temp", "max_temp", "battery_percent", "process_data", "num_threads",
+            "nr_running_per_core", "involuntary_context_switch_rate", "uninterruptible_d_state_count",
+            "cpu_iowait_percent", "cpu_psi_some_avg10", "memory_psi_some_avg10",
+            "memory_psi_full_avg10", "io_psi_some_avg10", "io_psi_full_avg10",
+            "direct_reclaim_rate", "major_page_fault_rate", "swap_out_rate", "io_latency",
+            "system_open_fds", "thermal_throttling_events", "tcp_retrans_rate", "udp_tcp_ratio",
+        ]
+        placeholders = ", ".join("?" for _ in cols)
+        conn.executemany(
+            f"INSERT INTO layer1_sys ({', '.join(cols)}) VALUES ({placeholders})",
+            rows,
+        )
+        conn.commit()
+        conn.close()
+
+        window_df = get_window_from_db(db_path=bench_db, limit=30)
+
+        # 1. cProfile pure-Python uncompiled regex + pure-Python feature extraction baseline
+        pr = cProfile.Profile()
+        pr.enable()
+        t_py0 = time.perf_counter()
+        with force_python_fallback():
+            for _ in range(iterations):
+                extract_features_py(window_df, cpu_cores=8)
+                for pname in sample_procs_40:
+                    match_process_to_bucket_uncompiled_py(pname)
+        py_combined_ms = ((time.perf_counter() - t_py0) * 1000.0) / max(1, iterations)
+        pr.disable()
+
+        prof_stream = io.StringIO()
+        pstats.Stats(pr, stream=prof_stream).sort_stats("cumulative").print_stats(12)
+
+        # Warmup Rust kernel and SQLite cache
+        extract_features(window_df, cpu_cores=8)
+        extract_features_from_db(db_path=bench_db, limit=30, cpu_cores=8)
+        match_processes_batch(sample_procs_40)
+
+        # 2. Rust PyO3 30-row feature extraction + 40-process RegexSet matching
+        t_rs_feat = time.perf_counter()
+        for _ in range(iterations):
+            extract_features(window_df, cpu_cores=8)
+        rust_feature_ms = ((time.perf_counter() - t_rs_feat) * 1000.0) / max(1, iterations)
+
+        t_rs_vocab = time.perf_counter()
+        for _ in range(iterations):
+            match_processes_batch(sample_procs_40)
+        rust_vocab_ms = ((time.perf_counter() - t_rs_vocab) * 1000.0) / max(1, iterations)
+
+        rust_combined_ms = rust_feature_ms + rust_vocab_ms
+
+        # 3. 50k-row SQLite indexed window fetch + feature extraction + 40-process vocab
+        t_db = time.perf_counter()
+        for _ in range(iterations):
+            extract_features_from_db(db_path=bench_db, limit=30, cpu_cores=8)
+            match_processes_batch(sample_procs_40)
+        sqlite_50k_end_to_end_ms = ((time.perf_counter() - t_db) * 1000.0) / max(1, iterations)
+        close_cached_read_connections()
+
+    report = {
+        "rust_kernel_active": is_rust_kernel_active(),
+        "sqlite_rows": sqlite_rows,
+        "iterations": iterations,
+        "python_baseline_combined_ms": round(py_combined_ms, 4),
+        "rust_feature_30row_ms": round(rust_feature_ms, 4),
+        "rust_vocab_40proc_ms": round(rust_vocab_ms, 4),
+        "rust_combined_ms": round(rust_combined_ms, 4),
+        "sqlite_50k_end_to_end_ms": round(sqlite_50k_end_to_end_ms, 4),
+        "speedup_x": round(py_combined_ms / max(rust_combined_ms, 1e-6), 2),
+        "cprofile_top": prof_stream.getvalue(),
+    }
+    print(
+        f"[focusos-overhead] rust_active={report['rust_kernel_active']} | "
+        f"py_baseline={report['python_baseline_combined_ms']:.3f} ms -> "
+        f"rust_combined={report['rust_combined_ms']:.3f} ms "
+        f"(feat={report['rust_feature_30row_ms']:.3f} ms, vocab={report['rust_vocab_40proc_ms']:.3f} ms, "
+        f"{report['speedup_x']:.1f}x speedup) | "
+        f"50k-SQLite e2e={report['sqlite_50k_end_to_end_ms']:.3f} ms"
+    )
+    return report
+
+
 if __name__ == "__main__":
     profiler = ResourceProfiler(interval=0.02)
     profiler.run_profile(calculate_overhead, 40)
+    profile_focusos_hotspots(iterations=50, sqlite_rows=50_000)

@@ -31,6 +31,8 @@ def ensure_wal_mode(db_path=DB_PATH):
         for col, col_type in needed.items():
             if col not in columns:
                 cursor.execute(f"ALTER TABLE layer1_sys ADD COLUMN {col} {col_type}")
+        if columns:
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_layer1_sys_timestamp ON layer1_sys (timestamp)")
         conn.commit()
     except Exception:
         pass
@@ -141,7 +143,8 @@ LAYER1_NEW_COLUMNS = {
     "uninterruptible_d_state_count":   "INTEGER",  # processes in D state
     "cpu_iowait_percent":              "REAL",     # % of CPU time in iowait
     "cpu_psi_some_avg10":              "REAL",     # /proc/pressure/cpu
-    "memory_psi_full_avg10":           "REAL",     # /proc/pressure/memory
+    "memory_psi_some_avg10":           "REAL",     # /proc/pressure/memory (some)
+    "memory_psi_full_avg10":           "REAL",     # /proc/pressure/memory (full)
     "io_psi_some_avg10":               "REAL",     # /proc/pressure/io
     "io_psi_full_avg10":               "REAL",     # /proc/pressure/io
     "direct_reclaim_rate":             "REAL",     # allocstall_* per second
@@ -221,6 +224,7 @@ def create_connection(db_path):
             except sqlite3.OperationalError:
                 pass
 
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_layer1_sys_timestamp ON layer1_sys (timestamp)")
     conn.commit()
     return conn
 
