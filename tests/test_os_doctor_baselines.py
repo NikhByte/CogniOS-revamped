@@ -12,25 +12,31 @@ import warnings
 import joblib
 import numpy as np
 import pandas as pd
+import sklearn
 
 import config
-from config import WORKLOADS
+from config import OS_DOCTOR_MODELS_DIR, WORKLOADS
 import db
-from os_doctor import alerts_db, llm_layer, rule_diagnosis
+from os_doctor import alerts_db, groq_diagnosis, llm_layer, rule_diagnosis
 from os_doctor.featuring import (
     CONTINUOUS_LINUX_FEATURES,
+    JsonRobustScaler,
     ML_FEATURES,
     PROC_ML_FEATURES,
     ZERO_AT_REST_FEATURES,
     evaluate_kernel_guardrails,
+    fit_and_save_scaler,
+    load_scaler,
 )
 from os_doctor.i_forest_predict import (
     RollingIQRCalibrator,
     evaluate_anomaly_tick,
     flag_anomaly,
     load_available_models,
+    verify_forest_manifest_entry,
 )
 from os_doctor.i_forest_train import (
+    MANIFEST_FILENAME,
     MIN_TRAINING_ROWS,
     count_feature_splits,
     train_isolation_forest_model,
@@ -145,16 +151,26 @@ class TestOSDoctorBaselines(unittest.TestCase):
     """End-to-end validation of Linux baselines, rolling IQR calibration, and kernel guardrails."""
 
     def test_01_shipped_models_exist_and_unpickle_cleanly(self):
-        """All 8 .joblib files for WORKLOADS[0..3] exist and load with zero sklearn version warnings."""
+        """All 4 pinned .joblib models, 4 scaler_*.json files, and manifest.json load with zero warnings."""
         self.assertEqual(sorted(WORKLOADS.keys()), [0, 1, 2, 3])
+        manifest_path = os.path.join(OS_DOCTOR_MODELS_DIR, MANIFEST_FILENAME)
+        self.assertTrue(os.path.isfile(manifest_path), "Missing OS Doctor manifest.json")
+        stale_scaler_joblibs = [
+            f for f in os.listdir(OS_DOCTOR_MODELS_DIR)
+            if f.startswith("scaler_") and f.endswith(".joblib")
+        ]
+        self.assertEqual(stale_scaler_joblibs, [], f"Legacy joblib scalers remain: {stale_scaler_joblibs}")
+
         for wid, cfg in WORKLOADS.items():
             self.assertTrue(os.path.isfile(cfg["model_path"]), f"Missing model for {cfg['name']}")
             self.assertTrue(os.path.isfile(cfg["scaler_path"]), f"Missing scaler for {cfg['name']}")
+            self.assertTrue(cfg["scaler_path"].endswith(".json"), f"Scaler path must be JSON: {cfg['scaler_path']}")
 
             with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("default")
+                warnings.simplefilter("always")
+                entry = verify_forest_manifest_entry(cfg["model_path"], wid, cfg["name"])
                 model = joblib.load(cfg["model_path"])
-                scaler = joblib.load(cfg["scaler_path"])
+                scaler = load_scaler(cfg["scaler_path"])
 
             sklearn_warns = [
                 w for w in caught
@@ -162,15 +178,18 @@ class TestOSDoctorBaselines(unittest.TestCase):
                 or "InconsistentVersionWarning" in type(w.message).__name__
             ]
             self.assertEqual(sklearn_warns, [], f"Unexpected sklearn warnings for {cfg['name']}: {sklearn_warns}")
+            self.assertEqual(entry["sklearn_version"], sklearn.__version__)
+            self.assertIsInstance(scaler, JsonRobustScaler)
             self.assertEqual(len(scaler.center_), len(ML_FEATURES))
             self.assertEqual(len(scaler.scale_), len(ML_FEATURES))
+            self.assertEqual(list(scaler.feature_names_in_), ML_FEATURES)
             self.assertEqual(model.n_features_in_, len(ML_FEATURES))
 
     def test_02_shipped_models_max_samples_and_continuous_feature_splits(self):
         """Each shipped IsolationForest has max_samples_ == 256 and positive splits on all continuous Linux features."""
         for wid, cfg in WORKLOADS.items():
             model = joblib.load(cfg["model_path"])
-            scaler = joblib.load(cfg["scaler_path"])
+            scaler = load_scaler(cfg["scaler_path"])
             self.assertEqual(
                 model.max_samples_,
                 256,
@@ -206,7 +225,7 @@ class TestOSDoctorBaselines(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = os.path.join(tmpdir, "train_test.db")
             m_path = os.path.join(tmpdir, "model.joblib")
-            s_path = os.path.join(tmpdir, "scaler.joblib")
+            s_path = os.path.join(tmpdir, "scaler.json")
 
             df_valid, ts_valid = generate_linux_workload_dataframe(0, n_rows=260, seed=7)
             write_to_os_doctor_train(df_valid, ts_valid, os_doctor_db_path=db_path, workload_id=0)
@@ -240,12 +259,14 @@ class TestOSDoctorBaselines(unittest.TestCase):
             self.assertFalse(os.path.exists(m_path))
             self.assertFalse(os.path.exists(s_path))
 
-            # 4. Valid Linux >= 256 rows succeeds
-            model, _ = train_isolation_forest_model(
+            # 4. Valid Linux >= 256 rows succeeds and writes JSON scaler + manifest.json
+            model, scaler = train_isolation_forest_model(
                 0, os_doctor_db_path=db_path, model_path=m_path, scaler_path=s_path
             )
             self.assertTrue(os.path.isfile(m_path))
             self.assertTrue(os.path.isfile(s_path))
+            self.assertTrue(os.path.isfile(os.path.join(tmpdir, MANIFEST_FILENAME)))
+            self.assertIsInstance(scaler, JsonRobustScaler)
             self.assertEqual(model.max_samples_, MIN_TRAINING_ROWS)
 
     def test_04_parameterized_linux_collector_all_workloads(self):
@@ -312,7 +333,7 @@ class TestOSDoctorBaselines(unittest.TestCase):
             # 2. Missing idle assets: logs explicit DEGRADED STATE and NEVER substitutes coding (id=2)
             partial_workloads = {wid: dict(cfg) for wid, cfg in WORKLOADS.items()}
             partial_workloads[0]["model_path"] = os.path.join(tmpdir, "nonexistent_idle.joblib")
-            partial_workloads[0]["scaler_path"] = os.path.join(tmpdir, "nonexistent_scaler.joblib")
+            partial_workloads[0]["scaler_path"] = os.path.join(tmpdir, "nonexistent_scaler.json")
 
             stdout_buf = io.StringIO()
             with patch("sys.stdout", stdout_buf):
@@ -566,6 +587,87 @@ class TestOSDoctorBaselines(unittest.TestCase):
         self.assertEqual(summary["sklearn_warning_count"], 0)
         self.assertLess(summary["mean_tick_ms"], 50.0)
         self.assertLess(summary["max_tick_ms"], 50.0)
+
+    def test_11_json_robust_scaler_1e6_parity_and_diagnosis_no_joblib(self):
+        """JsonRobustScaler matches sklearn RobustScaler within 1e-6 and diagnosis loaders never call joblib.load."""
+        from sklearn.preprocessing import RobustScaler
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for wid in sorted(WORKLOADS):
+                df_train, _ = generate_linux_workload_dataframe(wid, n_rows=512, seed=42)
+                df_eval, _ = generate_linux_workload_dataframe(wid, n_rows=256, seed=900 + wid)
+
+                sk_scaler = RobustScaler()
+                sk_train = sk_scaler.fit_transform(df_train[ML_FEATURES].values)
+                sk_eval = sk_scaler.transform(df_eval[ML_FEATURES].values)
+
+                s_path = os.path.join(tmpdir, f"scaler_{WORKLOADS[wid]['name']}.json")
+                j_scaler, j_train_df = fit_and_save_scaler(
+                    df_train, scaler_path=s_path, threshold=0.0, offset=-0.54
+                )
+                reloaded = load_scaler(s_path)
+                j_eval = reloaded.transform(df_eval[ML_FEATURES].values)
+
+                np.testing.assert_allclose(j_train_df.values, sk_train, atol=1e-6, rtol=0.0)
+                np.testing.assert_allclose(j_eval, sk_eval, atol=1e-6, rtol=0.0)
+                np.testing.assert_allclose(reloaded.center_, sk_scaler.center_, atol=1e-6, rtol=0.0)
+                np.testing.assert_allclose(reloaded.scale_, sk_scaler.scale_, atol=1e-6, rtol=0.0)
+                self.assertAlmostEqual(reloaded.offset_, -0.54, places=6)
+
+            # Verify rule_diagnosis and groq_diagnosis load all 4 baselines without ever touching joblib.load
+            groq_diagnosis._BASELINES_CACHE.clear()
+            groq_diagnosis._LAST_MTIMES.clear()
+            with patch.object(joblib, "load", side_effect=AssertionError("joblib.load must not be called")):
+                rule_bases = rule_diagnosis.load_all_baselines()
+                groq_bases = groq_diagnosis.get_baselines()
+
+            self.assertEqual(sorted(rule_bases.keys()), [0, 1, 2, 3])
+            self.assertEqual(sorted(groq_bases.keys()), [0, 1, 2, 3])
+            for wid in sorted(WORKLOADS):
+                shipped_scaler = load_scaler(WORKLOADS[wid]["scaler_path"])
+                for idx, feat in enumerate(ML_FEATURES):
+                    self.assertAlmostEqual(rule_bases[wid]["center"][feat], float(shipped_scaler.center_[idx]), places=6)
+                    self.assertAlmostEqual(rule_bases[wid]["scale"][feat], float(shipped_scaler.scale_[idx]), places=6)
+                    self.assertAlmostEqual(groq_bases[wid]["center"][feat], float(shipped_scaler.center_[idx]), places=6)
+
+    def test_12_manifest_version_and_digest_tamper_rejected_before_unpickling(self):
+        """Manifest validation rejects sklearn version drift, feature mismatch, and SHA-256 tampering before joblib.load."""
+        import shutil
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            m_copy = os.path.join(tmpdir, "iso_forest_idle.joblib")
+            s_copy = os.path.join(tmpdir, "scaler_idle.json")
+            manifest_copy = os.path.join(tmpdir, MANIFEST_FILENAME)
+            shutil.copy2(WORKLOADS[0]["model_path"], m_copy)
+            shutil.copy2(WORKLOADS[0]["scaler_path"], s_copy)
+            shutil.copy2(os.path.join(OS_DOCTOR_MODELS_DIR, MANIFEST_FILENAME), manifest_copy)
+
+            # 1. Version mismatch rejected before unpickling
+            with open(manifest_copy, "r", encoding="utf-8") as fh:
+                manifest_data = json.load(fh)
+            orig_ver = manifest_data["models"]["iso_forest_idle.joblib"]["sklearn_version"]
+            manifest_data["models"]["iso_forest_idle.joblib"]["sklearn_version"] = "1.9.0"
+            with open(manifest_copy, "w", encoding="utf-8") as fh:
+                json.dump(manifest_data, fh)
+
+            with patch.object(joblib, "load", side_effect=AssertionError("joblib.load should not run on bad manifest")):
+                with self.assertRaisesRegex(ValueError, "scikit-learn version mismatch"):
+                    verify_forest_manifest_entry(m_copy, 0, "idle")
+
+            # Restore version, corrupt SHA-256 -> rejected before unpickling
+            manifest_data["models"]["iso_forest_idle.joblib"]["sklearn_version"] = orig_ver
+            manifest_data["models"]["iso_forest_idle.joblib"]["sha256"] = "0" * 64
+            with open(manifest_copy, "w", encoding="utf-8") as fh:
+                json.dump(manifest_data, fh)
+
+            with patch.object(joblib, "load", side_effect=AssertionError("joblib.load should not run on bad sha256")):
+                with self.assertRaisesRegex(ValueError, "SHA-256 digest mismatch"):
+                    verify_forest_manifest_entry(m_copy, 0, "idle")
+
+            # Degraded mode cleanly handles manifest validation failure without crashing
+            custom_cfg = {0: {"name": "idle", "table": "os_doctor_train_i", "model_path": m_copy, "scaler_path": s_copy}}
+            loaded = load_available_models(workloads_cfg=custom_cfg)
+            self.assertEqual(loaded, {})
 
 
 if __name__ == "__main__":
