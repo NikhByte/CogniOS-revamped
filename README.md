@@ -129,7 +129,7 @@ Gathers low-overhead telemetry directly from the Linux kernel and `psutil`:
 ### 2. OS Doctor (`os_doctor/`)
 Detects and explains performance anomalies relative to the user's current activity:
 - **Workload-Specific Isolation Forests (`i_forest_predict.py`)**: Dynamically switches between 4 trained Isolation Forest models and `RobustScaler` baselines (`idle`, `browsing`, `coding`, `gaming`) based on FocusOS's live workload classification.
-- **Groq LLM & Rule Diagnosis (`llm_layer.py`, `rule_diagnosis.py`)**: Correlates the worst-offending process (`CPU peak %` or `RAM peak MB`) with the most deviant system metrics (in IQR units) and queries **Groq (`llama-3.3-70b-versatile`)** to produce human-readable root causes and actionable remediation steps.
+- **Groq LLM & Rule Diagnosis (`llm_layer.py`, `rule_diagnosis.py`)**: Correlates the worst-offending process (`CPU peak %` or `RAM peak MB`) with the most deviant system metrics (in IQR units) and queries **Groq (`llama-3.3-70b-versatile`)**—falling back automatically to deterministic IQR baseline-deviation triage in `rule_diagnosis.py` when offline or without API keys—to produce human-readable root causes and actionable Linux remediation steps.
 
 ### 3. FocusOS (`focusos/`)
 Classifies active workloads and adapts Linux process scheduling priorities:
@@ -157,12 +157,15 @@ Interactive cyber-observability interface with 4 specialized views:
 CogniOS/
 ├── blackbox/                   # 30-minute rolling flight recorder & crash replay engine
 │   ├── heartbeat.py            # Daemon heartbeat tracking & unclean shutdown detection
-│   ├── llm_narrative.py        # Groq LLM crash narrative & interactive forensic Q&A
+│   ├── nl_query.py             # Groq LLM crash narrative & interactive forensic Q&A
 │   ├── recorder.py             # Circular SQLite WAL telemetry writer (30-min window)
 │   └── replay.py               # Post-crash timeline reconstruction & statistical summary
 ├── collectors/                 # Multi-layer Linux telemetry collectors
 │   ├── layer1_system.py        # 1s system, /proc/pressure (PSI), /proc/vmstat & thermal metrics
-│   └── layer2_process.py       # Per-process CPU/RAM peaks, FD gradients & EMA baselines
+│   ├── layer2_process.py       # Per-process CPU/RAM peaks, FD gradients & EMA baselines
+│   ├── cpu_topology.py         # CPU core/thread topology inspection
+│   ├── process_monitor.py      # Top-process snapshot helper
+│   └── system_cpu.py           # Aggregate CPU utilization helper
 ├── dashboard/                  # Unified Streamlit + Plotly UI & PySide6 desktop shell
 │   ├── app.py                  # Main entry point, responsive CSS, sidebar & modal dialogs
 │   ├── data_provider.py        # Non-blocking SQLite data layer & Z-score/forensic builders
@@ -173,27 +176,38 @@ CogniOS/
 │       ├── focusos_view.py     # FocusOS Engine tab
 │       └── blackbox_view.py    # BlackBox Recorder tab
 ├── focusos/                    # Workload classification & dynamic nice priority optimization
-│   ├── models/                 # Trained XGBoost workload classifier & feature encoders
-│   ├── rules/                  # Deterministic process-signature attribution rules
+│   ├── models/                 # 7-class XGBoost classifier (classifier.py & models_saved/*.json)
+│   ├── rules/                  # Process vocabulary (process_vocab.py) & rule_engine.py
+│   ├── attribution.py          # Per-process CPU/RAM workload attribution
+│   ├── feature_engineer.py     # 30s rolling window -> 22-feature statistical vector
+│   ├── kernel.py               # Rust PyO3 kernel bridge with pure-Python fallback
+│   ├── llm_explainer.py        # Natural-language workload explanation builder
+│   ├── sliding_window.py       # Indexed SQLite WAL window reader
 │   ├── state_manager.py        # 4-state workload lifecycle state machine
 │   ├── policy.py               # Per-workload nice priority policies
 │   ├── optimisation.py         # Safe os.setpriority execution & rollback engine
 │   └── process_state.py        # Persistent tracking of modified PIDs for crash-safe rollback
 ├── os_doctor/                  # Workload-aware anomaly detection & AI root-cause engine
 │   ├── models/                 # Trained Isolation Forest & RobustScaler per workload (0..3)
-│   ├── featuring.py            # 24-feature extraction & scaling pipeline
+│   ├── alerts_db.py            # SQLite WAL interface for alerts
+│   ├── featuring.py            # 24-feature extraction, RobustScaler & session warm-up guards
+│   ├── os_doctor_db.py         # sqlite3 training collector & Linux baseline seeder (0..3)
+│   ├── i_forest_train.py       # Validated sqlite3 Isolation Forest & RobustScaler trainer
 │   ├── i_forest_predict.py     # Continuous workload-adaptive anomaly detection loop
-│   ├── llm_layer.py            # Groq LLM root-cause diagnosis & cooldown cache
-│   ├── rule_diagnosis.py       # Deterministic IQR baseline-deviation diagnosis engine
-│   └── alerts_db.py            # SQLite WAL interface for alerts and diagnoses
-├── packaging/linux/            # Linux CLI wrapper (cognios), desktop entry & systemd unit
-├── tests/                      # Unit test suite
-├── cognios_as_daemon.py        # Concurrent background daemon orchestrating all 6 worker threads
-├── main.py                     # Unified launcher (--ui desktop | --ui browser)
+│   ├── llm_layer.py            # LLM root-cause diagnosis & alerts.db diagnoses writer
+│   └── rule_diagnosis.py       # Deterministic IQR baseline-deviation fallback engine
+├── rust/focusos_kernel/        # Optional PyO3 Rust accelerator for FocusOS feature & regex hot paths
+├── utils/                      # Shared process and system helpers
+├── tests/                      # Automated unit & code-health test suite
+├── cognios_as_daemon.py        # Concurrent background daemon orchestrating worker threads
+├── main.py                     # Unified launcher (--ui desktop | --ui browser | --profile-overhead)
+├── overhead.py                 # CLI latency & memory overhead profiler for OS Doctor & FocusOS
+├── check_requirements.py       # Startup environment & dependency verifier
+├── logging_utils.py            # Rotating structured logger setup
 ├── notifier.py                 # Desktop notification dispatcher (notify-send)
 ├── config.py                   # Centralized thresholds, paths & runtime overrides
 ├── db.py                       # Core SQLite WAL schema and telemetry helpers
-├── install.sh                  # Automated Linux system installer (/opt/cognios + systemd)
+├── install.sh                  # Automated Linux system installer (/opt/cognios + systemd + cognios CLI)
 ├── uninstall.sh                # Linux uninstaller with optional backup/purge
 └── requirements.txt            # Python package dependencies
 ```
@@ -241,6 +255,7 @@ sudo bash install.sh
 ```bash
 cognios                    # Launch the native desktop UI (default)
 cognios --ui browser       # Launch the dashboard in your browser
+cognios profile            # Benchmark OS Doctor startup & per-tick latency overhead
 cognios start              # Start the background daemon service
 cognios stop               # Stop the background daemon service
 cognios restart            # Restart the background daemon service
@@ -287,6 +302,8 @@ python cognios_as_daemon.py
 python main.py --ui desktop
 # Or open in your default web browser:
 python main.py --ui browser
+# Or benchmark OS Doctor latency and memory overhead from the CLI:
+python main.py --profile-overhead
 ```
 
 > **Tip:** You can also start and stop `cognios_as_daemon.py` directly from the **DAEMON RUNNING / SYSTEM IDLE** toggle button at the bottom of the dashboard sidebar, or immediately halt all background workers and roll back process priorities using the **Emergency Stop** button.

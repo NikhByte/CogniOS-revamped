@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import sys
 
-from PySide6.QtCore import QUrl
-from PySide6.QtWidgets import QApplication, QMainWindow
-from PySide6.QtWebEngineWidgets import QWebEngineView
-
 
 def run_dashboard(url: str = "http://127.0.0.1:8501") -> int:
+    from PySide6.QtCore import QUrl
+    from PySide6.QtWebEngineWidgets import QWebEngineView
+    from PySide6.QtWidgets import QApplication, QMainWindow
+
     app = QApplication(sys.argv)
     window = QMainWindow()
     window.setWindowTitle("CogniOS - System Observability")

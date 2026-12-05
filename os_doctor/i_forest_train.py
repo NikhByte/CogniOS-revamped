@@ -1,13 +1,13 @@
 """Isolation Forest anomaly model for OS Doctor — validated Linux per-workload training."""
 import argparse
 import os
+import sqlite3
 import sys
 
 import joblib
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import IsolationForest
-from sqlalchemy import create_engine
 
 from config import OS_DOCTOR_DB_PATH, OS_DOCTOR_MODELS_DIR, WORKLOADS
 from os_doctor.featuring import (
@@ -61,11 +61,17 @@ def train_isolation_forest_model(
 
     print(f"Training Isolation Forest for workload '{name}' from table '{table_name}'...")
 
-    engine = create_engine(f"sqlite:///{os_doctor_db_path}")
+    conn = sqlite3.connect(os_doctor_db_path)
     try:
-        raw_table_df = pd.read_sql_table(table_name=table_name, con=engine)
+        tbl_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (table_name,),
+        ).fetchone()
+        if not tbl_exists:
+            raise ValueError(f"Table '{table_name}' not found in '{os_doctor_db_path}'.")
+        raw_table_df = pd.read_sql_query(f'SELECT * FROM "{table_name}"', conn)
     finally:
-        engine.dispose()
+        conn.close()
 
     missing_cols = [col for col in ML_FEATURES if col not in raw_table_df.columns]
     if missing_cols:
@@ -134,17 +140,22 @@ def train_all_workloads(os_doctor_db_path: str = OS_DOCTOR_DB_PATH) -> dict[int,
     trained = {}
     for wid in sorted(WORKLOADS):
         workload = WORKLOADS[wid]
-        engine = create_engine(f"sqlite:///{os_doctor_db_path}")
+        table_name = workload["table"]
+        conn = sqlite3.connect(os_doctor_db_path)
         try:
-            df = pd.read_sql_table(table_name=workload["table"], con=engine)
-        except ValueError:
-            print(f"[{workload['name']}] Table '{workload['table']}' not found. Skipping.")
-            continue
+            tbl_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (table_name,),
+            ).fetchone()
+            if not tbl_exists:
+                print(f"[{workload['name']}] Table '{table_name}' not found. Skipping.")
+                continue
+            row_count = conn.execute(f'SELECT COUNT(*) FROM "{table_name}"').fetchone()[0]
         finally:
-            engine.dispose()
+            conn.close()
 
-        if len(df) == 0:
-            print(f"[{workload['name']}] Table '{workload['table']}' is empty. Skipping.")
+        if row_count == 0:
+            print(f"[{workload['name']}] Table '{table_name}' is empty. Skipping.")
             continue
 
         trained[wid] = train_isolation_forest_model(wid, os_doctor_db_path=os_doctor_db_path)

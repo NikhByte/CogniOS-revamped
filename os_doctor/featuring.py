@@ -606,6 +606,31 @@ def _count_active_session_rows(
     return fresh_sys_count, fresh_proc_count
 
 
+def _has_warmed_up_session(
+    db_path,
+    *,
+    min_sys_rows: int = 120,
+    min_proc_rows: int = 24,
+    now=None,
+) -> bool:
+    """Return True when the active telemetry session satisfies Layer 1 and Layer 2 warm-up counts."""
+    try:
+        row_count_layer1, row_count_layer2 = _count_active_session_rows(
+            db_path,
+            min_sys_rows=min_sys_rows,
+            min_proc_rows=min_proc_rows,
+            now=now,
+        )
+        if row_count_layer1 < min_sys_rows or row_count_layer2 < min_proc_rows:
+            print(f"Pipeline Warm-up Phase: {row_count_layer1}/{min_sys_rows} records collected. Skipping tick.")
+            print(f"Pipeline Warm-up Phase: {row_count_layer2}/{min_proc_rows} records collected. Skipping tick.")
+            return False
+        return True
+    except sqlite3.Error as e:
+        print(f"Database error during warm-up check: {e}")
+        return False
+
+
 def get_inference_payload_predict(db_path, scaler=None, now=None):
     """
     Centralized orchestration function called by the main daemon loop.
@@ -622,14 +647,7 @@ def get_inference_payload_predict(db_path, scaler=None, now=None):
     (ml_features_raw_df, ml_features_scaled_df, metadata)
         ml_features_scaled_df is None if no scaler was provided.
     """
-    try:
-        row_count_layer1, row_count_layer2 = _count_active_session_rows(db_path, now=now)
-        if row_count_layer1 < 120 or row_count_layer2 < 24:
-            print(f"Pipeline Warm-up Phase: {row_count_layer1}/120 records collected. Skipping tick.")
-            print(f"Pipeline Warm-up Phase: {row_count_layer2}/24 records collected. Skipping tick.")
-            return None, None, None
-    except sqlite3.Error as e:
-        print(f"Database error during warm-up check: {e}")
+    if not _has_warmed_up_session(db_path, now=now):
         return None, None, None
  
     try:
@@ -658,14 +676,7 @@ def get_inference_payload_predict(db_path, scaler=None, now=None):
 def get_inference_payload_train(db_path, scaler=None, coerce_nulls=False, now=None):
     # Run safety check to ensure active session has enough fresh contiguous data
     # We need a minimum of 120 rows (~120 seconds) of system metrics and 24 process snapshots
-    try:
-        row_count_layer1, row_count_layer2 = _count_active_session_rows(db_path, now=now)
-        if row_count_layer1 < 120 or row_count_layer2 < 24:
-            print(f"Pipeline Warm-up Phase: {row_count_layer1}/120 records collected. Skipping tick.")
-            print(f"Pipeline Warm-up Phase: {row_count_layer2}/24 records collected. Skipping tick.")
-            return None, None
-    except sqlite3.Error as e:
-        print(f"Database error during warm-up check: {e}")
+    if not _has_warmed_up_session(db_path, now=now):
         return None, None
 
     # Sequential execution 
