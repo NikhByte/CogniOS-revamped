@@ -7,12 +7,13 @@ for 7-class XGBoost Workload Classifier inference, accelerated via Rust PyO3
 
 from __future__ import annotations
 
-from datetime import datetime
 import json
 import math
 import os
 import re
+import sqlite3
 import sys
+import time
 
 import numpy as np
 import pandas as pd
@@ -20,7 +21,33 @@ import pandas as pd
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config import DB_PATH, SLIDING_WIND_N
 from focusos.kernel import get_rust_kernel
-from focusos.sliding_window import get_cached_read_connection, get_window_from_db
+from focusos.sliding_window import (
+    MAX_SESSION_GAP_SEC,
+    MAX_WINDOW_STALE_SEC,
+    get_cached_read_connection,
+    get_window_from_db,
+)
+from utils.helpers import contiguous_suffix_start_index, to_utc_epoch
+
+MAX_FEATURE_GAP_SEC = MAX_SESSION_GAP_SEC
+
+# Monotonic cumulative kernel counters that reset on OS reboot or interface reset.
+MONOTONIC_COUNTER_COLUMNS = (
+    "net_bytes_sent",
+    "net_bytes_recv",
+    "net_bytes_received",
+    "net_packets_sent",
+    "net_packets_recv",
+    "disk_read_time",
+    "disk_write_time",
+    "disk_read_bytes",
+    "disk_write_bytes",
+    "cpu_ctx_switches",
+    "cpu_user_time",
+    "cpu_system_time",
+    "cpu_idle_time",
+    "cpu_busy_time",
+)
 
 # Canonical 22-Feature Schema aligned with live layer1_sys units and 7-class dataset
 FEATURE_COLUMNS = [
@@ -108,26 +135,6 @@ _VSCODE_RE = _compile_delimited_regex(_VSCODE_TOKENS)
 _BROWSER_RE = _compile_delimited_regex(_BROWSER_TOKENS)
 _COMPILER_RE = _compile_delimited_regex(_COMPILER_TOKENS)
 
-
-def _parse_ts_seconds(val) -> float | None:
-    if val is None:
-        return None
-    if isinstance(val, (int, float)):
-        f = float(val)
-        return f if math.isfinite(f) else None
-    s = str(val).strip()
-    if not s:
-        return None
-    try:
-        return datetime.fromisoformat(s).timestamp()
-    except ValueError:
-        try:
-            f = float(s)
-            return f if math.isfinite(f) else None
-        except ValueError:
-            return None
-
-
 _FEATURE_INDEX = pd.Index(FEATURE_COLUMNS)
 
 _FAST_DB_SQL = """
@@ -151,53 +158,135 @@ SELECT
     cpu_system_time,
     cpu_psi_some_avg10,
     COALESCE(memory_psi_some_avg10, memory_psi_full_avg10),
-    io_psi_some_avg10
+    io_psi_some_avg10,
+    net_packets_sent,
+    net_packets_recv,
+    disk_read_time,
+    disk_write_time,
+    cpu_idle_time,
+    cpu_busy_time
 FROM layer1_sys
-ORDER BY timestamp DESC
+ORDER BY id DESC
 LIMIT ?
 """
 
-
-def _compute_window_dt_fast(df: pd.DataFrame, col_map: dict[str, int], n: int) -> float:
-    if n <= 1:
-        return 1.0
-    idx = col_map.get("timestamp")
-    if idx is not None:
-        ts_arr = df._get_column_array(idx)
-        t0 = _parse_ts_seconds(ts_arr[0])
-        t1 = _parse_ts_seconds(ts_arr[n - 1])
-        if t0 is not None and t1 is not None:
-            return max(1.0, float(t1 - t0))
-    return float(n)
+_FAST_DB_MONOTONIC_COL_INDICES = (5, 6, 14, 15, 16, 20, 21, 22, 23, 24, 25)
 
 
-def _col_to_float_list_fast(df: pd.DataFrame, col_map: dict[str, int], n: int, *candidates: str) -> list[float]:
+def _raw_col_to_float_list(df: pd.DataFrame, idx: int) -> list[float]:
+    arr = df._get_column_array(idx)
+    dtype_kind = getattr(arr.dtype, "kind", "")
+    if dtype_kind == "f":
+        return arr.tolist()
+    if dtype_kind in ("i", "u", "b"):
+        return arr.astype(np.float64, copy=False).tolist()
+    return (
+        pd.to_numeric(df.iloc[:, idx], errors="coerce")
+        .to_numpy(dtype=np.float64, na_value=np.nan)
+        .tolist()
+    )
+
+
+def _compute_contiguous_cut(
+    df: pd.DataFrame,
+    col_map: dict[str, int],
+    n_rows: int,
+    max_gap_sec: float = MAX_FEATURE_GAP_SEC,
+    extracted_cache: dict[int, list[float]] | None = None,
+) -> tuple[int, list[float | None] | None]:
+    """Compute contiguous suffix start index and parsed UTC epochs without redundant DataFrame copies."""
+    cut_idx = 0
+    epochs: list[float | None] | None = None
+
+    ts_col_idx = col_map.get("timestamp")
+    if ts_col_idx is not None and n_rows > 1:
+        ts_vals = df._get_column_array(ts_col_idx).tolist()
+        epochs = [to_utc_epoch(ts) for ts in ts_vals]
+        n_ep = len(epochs)
+        last_ep = epochs[-1]
+        if last_ep is not None and math.isfinite(last_ep):
+            for i in range(n_ep - 1, 0, -1):
+                curr_ep = epochs[i]
+                prev_ep = epochs[i - 1]
+                if curr_ep is None or prev_ep is None:
+                    cut_idx = i
+                    break
+                gap = curr_ep - prev_ep
+                if gap < 0.0 or gap > max_gap_sec:
+                    cut_idx = i
+                    break
+        elif any(e is not None for e in epochs):
+            cut_idx = n_rows
+
+    if n_rows > 1 and cut_idx < n_rows:
+        isfinite = math.isfinite
+        for col in MONOTONIC_COUNTER_COLUMNS:
+            idx = col_map.get(col)
+            if idx is None or cut_idx >= n_rows - 1:
+                continue
+            vals = _raw_col_to_float_list(df, idx)
+            if extracted_cache is not None:
+                extracted_cache[idx] = vals
+            stop_i = max(0, cut_idx)
+            for i in range(n_rows - 1, stop_i, -1):
+                curr = vals[i]
+                prev = vals[i - 1]
+                if (curr < prev - 1e-9) and isfinite(curr) and isfinite(prev):
+                    cut_idx = i
+                    break
+
+    return cut_idx, epochs
+
+
+def truncate_contiguous_window(df: pd.DataFrame, max_gap_sec: float = MAX_FEATURE_GAP_SEC) -> pd.DataFrame:
+    """
+    Slice a chronological telemetry DataFrame to its latest contiguous session suffix,
+    dropping rows prior to >max_gap_sec suspend/stop gaps or monotonic counter rollbacks.
+    """
+    if df is None or df.empty:
+        return df
+
+    n_rows = len(df)
+    col_map = {name: idx for idx, name in enumerate(df.columns)}
+    cut_idx, _ = _compute_contiguous_cut(df, col_map, n_rows, max_gap_sec=max_gap_sec)
+
+    if cut_idx >= n_rows:
+        return df.iloc[0:0].reset_index(drop=True)
+    if cut_idx > 0:
+        return df.iloc[cut_idx:].reset_index(drop=True)
+    return df
+
+
+def _col_to_float_list_fast(
+    df: pd.DataFrame,
+    col_map: dict[str, int],
+    eff_n: int,
+    cut_idx: int,
+    extracted_cache: dict[int, list[float]],
+    *candidates: str,
+) -> list[float]:
+    isfinite = math.isfinite
     for col in candidates:
         idx = col_map.get(col)
         if idx is None:
             continue
-        arr = df._get_column_array(idx)
-        dtype_kind = getattr(arr.dtype, "kind", "")
-        if dtype_kind == "f":
-            vals = arr.tolist()
-        elif dtype_kind in ("i", "u", "b"):
-            vals = arr.astype(np.float64, copy=False).tolist()
-        else:
-            vals = (
-                pd.to_numeric(df.iloc[:, idx], errors="coerce")
-                .to_numpy(dtype=np.float64, na_value=np.nan)
-                .tolist()
-            )
-        if any(math.isfinite(v) for v in vals):
+        vals = extracted_cache.get(idx)
+        if vals is None:
+            vals = _raw_col_to_float_list(df, idx)
+        if cut_idx > 0:
+            vals = vals[cut_idx:]
+        if any(isfinite(v) for v in vals):
             return vals
-    return [float("nan")] * n
+    return [float("nan")] * eff_n
 
 
-def _col_to_str_list_fast(df: pd.DataFrame, col_map: dict[str, int], col: str) -> list[str]:
+def _col_to_str_list_fast(df: pd.DataFrame, col_map: dict[str, int], cut_idx: int, col: str) -> list[str]:
     idx = col_map.get(col)
     if idx is None:
         return []
     raw_vals = df._get_column_array(idx).tolist()
+    if cut_idx > 0:
+        raw_vals = raw_vals[cut_idx:]
     return [
         ""
         if (v is None or (isinstance(v, float) and math.isnan(v)))
@@ -412,29 +501,43 @@ def _prepare_window_columns(df: pd.DataFrame, cpu_cores: int | None = None):
     cores = max(1, int(cpu_cores or os.cpu_count() or 4))
     n = len(df)
     col_map = {name: idx for idx, name in enumerate(df.columns)}
-    dt = _compute_window_dt_fast(df, col_map, n)
+    extracted_cache: dict[int, list[float]] = {}
+    cut_idx, epochs = _compute_contiguous_cut(df, col_map, n, extracted_cache=extracted_cache)
+    eff_n = n - cut_idx
+    if eff_n <= 0:
+        return None
+
+    if eff_n <= 1:
+        dt = 1.0
+    elif epochs is not None:
+        t0 = epochs[cut_idx]
+        t1 = epochs[n - 1]
+        dt = max(1.0, float(t1 - t0)) if (t0 is not None and t1 is not None) else float(eff_n)
+    else:
+        dt = float(eff_n)
+
     return (
         dt,
         cores,
-        _col_to_float_list_fast(df, col_map, n, "cpu_usage_percent"),
-        _col_to_float_list_fast(df, col_map, n, "memory_percent"),
-        _col_to_float_list_fast(df, col_map, n, "swap_percent"),
-        _col_to_float_list_fast(df, col_map, n, "net_bytes_sent"),
-        _col_to_float_list_fast(df, col_map, n, "net_bytes_recv", "net_bytes_received"),
-        _col_to_float_list_fast(df, col_map, n, "net_rate_mb_s"),
-        _col_to_float_list_fast(df, col_map, n, "udp_tcp_ratio"),
-        _col_to_float_list_fast(df, col_map, n, "disk_read_mb_s", "disk_read"),
-        _col_to_float_list_fast(df, col_map, n, "disk_write_mb_s", "disk_write"),
-        _col_to_float_list_fast(df, col_map, n, "total_processes"),
-        _col_to_float_list_fast(df, col_map, n, "num_threads"),
-        _col_to_float_list_fast(df, col_map, n, "load_avg_1", "load_avg1"),
-        _col_to_float_list_fast(df, col_map, n, "cpu_ctx_switches"),
-        _col_to_float_list_fast(df, col_map, n, "cpu_user_time"),
-        _col_to_float_list_fast(df, col_map, n, "cpu_system_time"),
-        _col_to_float_list_fast(df, col_map, n, "cpu_psi_some_avg10", "psi_metrics_cpu"),
-        _col_to_float_list_fast(df, col_map, n, "memory_psi_some_avg10", "memory_psi_full_avg10", "psi_metrics_mem"),
-        _col_to_float_list_fast(df, col_map, n, "io_psi_some_avg10", "psi_metrics_io"),
-        _col_to_str_list_fast(df, col_map, "process_data"),
+        _col_to_float_list_fast(df, col_map, eff_n, cut_idx, extracted_cache, "cpu_usage_percent"),
+        _col_to_float_list_fast(df, col_map, eff_n, cut_idx, extracted_cache, "memory_percent"),
+        _col_to_float_list_fast(df, col_map, eff_n, cut_idx, extracted_cache, "swap_percent"),
+        _col_to_float_list_fast(df, col_map, eff_n, cut_idx, extracted_cache, "net_bytes_sent"),
+        _col_to_float_list_fast(df, col_map, eff_n, cut_idx, extracted_cache, "net_bytes_recv", "net_bytes_received"),
+        _col_to_float_list_fast(df, col_map, eff_n, cut_idx, extracted_cache, "net_rate_mb_s"),
+        _col_to_float_list_fast(df, col_map, eff_n, cut_idx, extracted_cache, "udp_tcp_ratio"),
+        _col_to_float_list_fast(df, col_map, eff_n, cut_idx, extracted_cache, "disk_read_mb_s", "disk_read"),
+        _col_to_float_list_fast(df, col_map, eff_n, cut_idx, extracted_cache, "disk_write_mb_s", "disk_write"),
+        _col_to_float_list_fast(df, col_map, eff_n, cut_idx, extracted_cache, "total_processes"),
+        _col_to_float_list_fast(df, col_map, eff_n, cut_idx, extracted_cache, "num_threads"),
+        _col_to_float_list_fast(df, col_map, eff_n, cut_idx, extracted_cache, "load_avg_1", "load_avg1"),
+        _col_to_float_list_fast(df, col_map, eff_n, cut_idx, extracted_cache, "cpu_ctx_switches"),
+        _col_to_float_list_fast(df, col_map, eff_n, cut_idx, extracted_cache, "cpu_user_time"),
+        _col_to_float_list_fast(df, col_map, eff_n, cut_idx, extracted_cache, "cpu_system_time"),
+        _col_to_float_list_fast(df, col_map, eff_n, cut_idx, extracted_cache, "cpu_psi_some_avg10", "psi_metrics_cpu"),
+        _col_to_float_list_fast(df, col_map, eff_n, cut_idx, extracted_cache, "memory_psi_some_avg10", "memory_psi_full_avg10", "psi_metrics_mem"),
+        _col_to_float_list_fast(df, col_map, eff_n, cut_idx, extracted_cache, "io_psi_some_avg10", "psi_metrics_io"),
+        _col_to_str_list_fast(df, col_map, cut_idx, "process_data"),
     )
 
 
@@ -452,6 +555,8 @@ def extract_features_py(df: pd.DataFrame, cpu_cores: int | None = None) -> pd.Da
         if df is None or df.empty:
             return None
         args = _prepare_window_columns(df, cpu_cores=cpu_cores)
+        if args is None:
+            return None
         values = _extract_feature_vector_py(*args)
         return _values_to_dataframe(values)
     except Exception as e:
@@ -469,6 +574,8 @@ def extract_features(df: pd.DataFrame, cpu_cores: int | None = None) -> pd.DataF
         if df is None or df.empty:
             return None
         args = _prepare_window_columns(df, cpu_cores=cpu_cores)
+        if args is None:
+            return None
         rk = get_rust_kernel()
         if rk is not None:
             values = rk.extract_features_rs(*args)
@@ -480,43 +587,82 @@ def extract_features(df: pd.DataFrame, cpu_cores: int | None = None) -> pd.DataF
         return None
 
 
-def extract_features_from_db(
+def extract_features_from_db_with_status(
     db_path: str = DB_PATH,
     limit: int = SLIDING_WIND_N,
     cpu_cores: int | None = None,
-) -> tuple[pd.DataFrame | None, int]:
+    *,
+    max_stale_sec: float | None = None,
+    max_gap_sec: float = MAX_FEATURE_GAP_SEC,
+    min_rows: int = 1,
+    now=None,
+) -> tuple[pd.DataFrame | None, int, str]:
     """
-    Direct indexed SQLite-to-Rust 22-feature extraction without materializing a
-    58-column intermediate DataFrame. Returns `(features_df, row_count)`.
+    Direct SQLite-to-Rust 22-feature extraction enforcing optional staleness,
+    contiguous session suffix truncation, and monotonic counter rollback guards.
+    Returns `(features_df, sample_count, status)`.
     """
-    import sqlite3
-
     cores = max(1, int(cpu_cores or os.cpu_count() or 4))
     try:
         conn = get_cached_read_connection(db_path)
         fetched = conn.execute(_FAST_DB_SQL, (int(limit),)).fetchall()
         row_count = len(fetched)
         if row_count == 0:
-            return None, 0
+            return None, 0, "empty_window"
 
         fetched.reverse()
         cols_uz = list(zip(*fetched))
         ts_col = cols_uz[0]
-        if row_count >= 2:
-            t0 = _parse_ts_seconds(ts_col[0])
-            t1 = _parse_ts_seconds(ts_col[-1])
-            dt = max(1.0, float(t1 - t0)) if (t0 is not None and t1 is not None) else float(row_count)
+        epochs = [to_utc_epoch(ts) for ts in ts_col]
+
+        if max_stale_sec is not None:
+            ref_now = time.time() if now is None else to_utc_epoch(now)
+            latest_epoch = epochs[-1] if epochs else None
+            if latest_epoch is None or ref_now is None or (ref_now - latest_epoch) > max_stale_sec:
+                return None, 0, "stale_window"
+
+        cut_idx = 0
+        if row_count > 1:
+            if any(e is not None for e in epochs):
+                cut_idx = max(cut_idx, contiguous_suffix_start_index(epochs, max_gap_sec=max_gap_sec))
+            for col_i in _FAST_DB_MONOTONIC_COL_INDICES:
+                if cut_idx >= row_count - 1:
+                    break
+                c_vals = cols_uz[col_i]
+                stop_i = max(0, cut_idx)
+                for i in range(row_count - 1, stop_i, -1):
+                    curr_raw = c_vals[i]
+                    prev_raw = c_vals[i - 1]
+                    if curr_raw is None or prev_raw is None:
+                        continue
+                    curr = float(curr_raw)
+                    prev = float(prev_raw)
+                    if math.isfinite(curr) and math.isfinite(prev) and (curr < prev - 1e-9):
+                        cut_idx = max(cut_idx, i)
+                        break
+
+        eff_count = row_count - cut_idx
+        if eff_count <= 0:
+            return None, 0, "insufficient_window"
+        if eff_count < min_rows:
+            return None, eff_count, "insufficient_window"
+
+        if eff_count >= 2:
+            t0 = epochs[cut_idx]
+            t1 = epochs[-1]
+            dt = max(1.0, float(t1 - t0)) if (t0 is not None and t1 is not None) else float(eff_count)
         else:
             dt = 1.0
 
+        proc_slice = cols_uz[1][cut_idx:] if cut_idx > 0 else cols_uz[1]
         proc_list = [
             v if isinstance(v, str) else ("" if v is None else str(v))
-            for v in cols_uz[1]
+            for v in proc_slice
         ]
         nan = float("nan")
         float_cols = [
-            [nan if v is None else float(v) for v in col]
-            for col in cols_uz[2:]
+            [nan if v is None else float(v) for v in (col[cut_idx:] if cut_idx > 0 else col)]
+            for col in cols_uz[2:20]
         ]
 
         rk = get_rust_kernel()
@@ -524,21 +670,59 @@ def extract_features_from_db(
             values = rk.extract_features_rs(dt, cores, *float_cols, proc_list)
         else:
             values = _extract_feature_vector_py(dt, cores, *float_cols, proc_list)
-        return _values_to_dataframe(values), row_count
+        return _values_to_dataframe(values), eff_count, "ok"
     except sqlite3.OperationalError:
         # Legacy DB table missing newer columns: fall back cleanly to generic DataFrame path
-        window_df = get_window_from_db(db_path=db_path, limit=limit)
+        window_df = get_window_from_db(
+            db_path=db_path,
+            limit=limit,
+            max_stale_sec=max_stale_sec,
+            max_gap_sec=max_gap_sec,
+            now=now,
+        )
         if window_df is None or window_df.empty:
-            return None, 0
-        return extract_features(window_df, cpu_cores=cpu_cores), len(window_df)
+            return None, 0, "empty_window"
+        window_df = truncate_contiguous_window(window_df, max_gap_sec=max_gap_sec)
+        if window_df is None or len(window_df) < min_rows:
+            return None, 0 if window_df is None else len(window_df), "insufficient_window"
+        feats = extract_features(window_df, cpu_cores=cpu_cores)
+        if feats is None or feats.empty:
+            return None, len(window_df), "feature_extraction_failed"
+        return feats, len(window_df), "ok"
     except Exception as e:
         print(f"DB Feature Extraction Error: {e}")
-        return None, 0
+        return None, 0, "error"
+
+
+def extract_features_from_db(
+    db_path: str = DB_PATH,
+    limit: int = SLIDING_WIND_N,
+    cpu_cores: int | None = None,
+    *,
+    max_stale_sec: float | None = None,
+    max_gap_sec: float = MAX_FEATURE_GAP_SEC,
+    min_rows: int = 1,
+    now=None,
+) -> tuple[pd.DataFrame | None, int]:
+    """
+    Direct SQLite-to-Rust 22-feature extraction without materializing a
+    58-column intermediate DataFrame. Returns `(features_df, row_count)`.
+    """
+    feats_df, eff_count, _status = extract_features_from_db_with_status(
+        db_path=db_path,
+        limit=limit,
+        cpu_cores=cpu_cores,
+        max_stale_sec=max_stale_sec,
+        max_gap_sec=max_gap_sec,
+        min_rows=min_rows,
+        now=now,
+    )
+    return feats_df, eff_count
 
 
 if __name__ == "__main__":
     print("Fetching window from database...")
-    window = get_window_from_db()
+    window = get_window_from_db(max_stale_sec=MAX_WINDOW_STALE_SEC)
     if window is not None:
         feats = extract_features(window)
         if feats is not None:

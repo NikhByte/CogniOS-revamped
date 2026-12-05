@@ -3,11 +3,16 @@ import os
 import sqlite3
 import sys
 import threading
+import time
 
 import pandas as pd
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config import DB_PATH, SLIDING_WIND_N
+from utils.helpers import contiguous_suffix_start_index, to_utc_epoch
+
+MAX_WINDOW_STALE_SEC = 15.0
+MAX_SESSION_GAP_SEC = 5.0
 
 _TLS = threading.local()
 _ALL_CONNS_LOCK = threading.Lock()
@@ -77,20 +82,52 @@ def get_cached_read_connection(db_path: str) -> sqlite3.Connection:
     return conn
 
 
-def get_window_from_db(db_path=DB_PATH, limit=SLIDING_WIND_N):
-    """Fetch the latest `limit` telemetry rows from `layer1_sys` ordered chronologically."""
+def get_window_from_db(
+    db_path=DB_PATH,
+    limit=SLIDING_WIND_N,
+    max_stale_sec: float = MAX_WINDOW_STALE_SEC,
+    max_gap_sec: float = MAX_SESSION_GAP_SEC,
+    now=None,
+):
+    """Fetch the latest contiguous, non-stale `limit` rows from `layer1_sys` in insertion order."""
     try:
         conn = get_cached_read_connection(db_path)
         cursor = conn.cursor()
-        cursor.execute(
-            "SELECT * FROM layer1_sys ORDER BY timestamp DESC LIMIT ?",
-            (int(limit),),
-        )
+        try:
+            cursor.execute(
+                "SELECT * FROM layer1_sys ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            )
+        except sqlite3.OperationalError:
+            cursor.execute(
+                "SELECT * FROM layer1_sys ORDER BY rowid DESC LIMIT ?",
+                (int(limit),),
+            )
         rows = cursor.fetchall()
         if not rows:
             return None
+
         columns = [desc[0] for desc in cursor.description]
         rows.reverse()
+
+        if "timestamp" in columns:
+            ts_idx = columns.index("timestamp")
+            ref_now = time.time() if now is None else to_utc_epoch(now)
+            epochs = [to_utc_epoch(r[ts_idx]) for r in rows]
+            latest_epoch = epochs[-1] if epochs else None
+            if (
+                latest_epoch is None
+                or ref_now is None
+                or (max_stale_sec is not None and (ref_now - latest_epoch) > max_stale_sec)
+            ):
+                return None
+
+            start_idx = contiguous_suffix_start_index(epochs, max_gap_sec=max_gap_sec)
+            if start_idx >= len(rows):
+                return None
+            if start_idx > 0:
+                rows = rows[start_idx:]
+
         col_lists = list(zip(*rows))
         return pd.DataFrame(dict(zip(columns, col_lists)), copy=False)
     except Exception as e:

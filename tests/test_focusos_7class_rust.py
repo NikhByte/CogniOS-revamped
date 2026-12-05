@@ -95,9 +95,20 @@ def _make_synthetic_window_df(
     inject_nans: bool = False,
 ) -> pd.DataFrame:
     rng = random.Random(seed)
-    base_ts = datetime(2026, 12, 5, 1, 0, 0, tzinfo=timezone.utc)
+    base_ts = datetime.now(timezone.utc) - timedelta(seconds=max(1, n_rows) * 2)
+    cum_sent = 1_000_000.0
+    cum_recv = 2_000_000.0
+    cum_ctx = 50_000.0
+    cum_user = 200.0
+    cum_sys = 40.0
     rows = []
     for i in range(n_rows):
+        if i > 0:
+            cum_sent += rng.uniform(20_000.0, 450_000.0)
+            cum_recv += rng.uniform(50_000.0, 900_000.0)
+            cum_ctx += rng.uniform(800.0, 18_000.0)
+            cum_user += rng.uniform(0.5, 6.0)
+            cum_sys += rng.uniform(0.1, 1.5)
         if process_mode == "json_list":
             pdata = json.dumps([
                 ["gcc" if i % 3 == 0 else "code", round(rng.uniform(5.0, 65.0), 2), 4.2],
@@ -117,8 +128,8 @@ def _make_synthetic_window_df(
             "cpu_usage_percent": rng.uniform(5.0, 92.0),
             "memory_percent": 42.0 + i * 0.15 + rng.uniform(-0.5, 0.5),
             "swap_percent": rng.uniform(0.0, 12.0),
-            "net_bytes_sent": 1_000_000.0 + i * rng.uniform(20_000.0, 450_000.0),
-            "net_bytes_recv": 2_000_000.0 + i * rng.uniform(50_000.0, 900_000.0),
+            "net_bytes_sent": cum_sent,
+            "net_bytes_recv": cum_recv,
             "net_rate_mb_s": rng.uniform(0.02, 14.0),
             "udp_tcp_ratio": rng.uniform(0.02, 2.4),
             "disk_read_mb_s": rng.uniform(0.0, 45.0),
@@ -126,9 +137,9 @@ def _make_synthetic_window_df(
             "total_processes": float(rng.randint(260, 620)),
             "num_threads": float(rng.randint(750, 2400)),
             "load_avg_1": rng.uniform(0.2, 12.0),
-            "cpu_ctx_switches": 50_000.0 + i * rng.uniform(800.0, 18_000.0),
-            "cpu_user_time": 200.0 + i * rng.uniform(0.5, 6.0),
-            "cpu_system_time": 40.0 + i * rng.uniform(0.1, 1.5),
+            "cpu_ctx_switches": cum_ctx,
+            "cpu_user_time": cum_user,
+            "cpu_system_time": cum_sys,
             "cpu_psi_some_avg10": rng.uniform(0.0, 35.0),
             "memory_psi_some_avg10": rng.uniform(0.0, 8.0),
             "memory_psi_full_avg10": rng.uniform(0.0, 3.0),

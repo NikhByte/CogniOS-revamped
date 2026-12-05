@@ -5,7 +5,6 @@ import sys
 import time
 import json
 import signal
-import sys
 import threading
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -170,29 +169,50 @@ def run_layer1_loop(stop_event):
         conn.close()
         bb_conn.close()
 
-def run_layer2_loop(stop_event):
+def run_layer2_loop(stop_event, retry_delay: float = 5.0):
     logger = get_layer_logger("layer2")
+    conn = None
+    baselines = {}
+    logger.info("Starting Layer 2 collection.")
     try:
-        conn = create_layer2_connection()
-        init_layer2_db(conn)
-        baselines = {}
-        logger.info("Starting Layer 2 collection.")
-
         while not stop_event.is_set():
             try:
+                if conn is None:
+                    conn = create_layer2_connection()
+                    init_layer2_db(conn)
+
                 top_cpu, top_mem, baselines = collect_layer2_metrics(baselines)
                 write_layer2(conn, top_cpu, top_mem)
+                top_cpu_desc = (
+                    f"{top_cpu[0]['name']} score={top_cpu[0]['cpu_score']}"
+                    if top_cpu
+                    else "none"
+                )
+                top_ram_desc = (
+                    f"{top_mem[0]['name']} score={top_mem[0]['ram_score']}"
+                    if top_mem
+                    else "none"
+                )
                 logger.info(
                     f"Snapshot committed at t={time.time():.0f} | "
-                    f"top_cpu={top_cpu[0]['name']} score={top_cpu[0]['cpu_score']} | "
-                    f"top_ram={top_mem[0]['name']} score={top_mem[0]['ram_score']}"
+                    f"top_cpu={top_cpu_desc} | "
+                    f"top_ram={top_ram_desc}"
                 )
             except Exception as e:
-                logger.warning(f"Layer 2 write skipped (schema mismatch or error): {e}")
-                stop_event.wait(timeout=5)
-    except Exception as e:
-        logger.warning(f"Layer 2 loop disabled — not used by FocusOS ({e})")
+                logger.warning(f"Layer 2 cycle error (retrying in {retry_delay}s): {e}")
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = None
+                stop_event.wait(timeout=retry_delay)
     finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
         logger.info("Layer 2 thread exited.")
 
 
