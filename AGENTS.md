@@ -1,0 +1,13 @@
+# CogniOS-revamped Agent Workspace Rules
+
+1. **Handoff First & Every Run:**
+   - **Check `HANDOFF.md` FIRST** at the start of every task/session in `CogniOS-revamped` before inspecting code, opening PRs, or planning work.
+   - Verify live state (`git status --short`, `gh pr list`, `jules tasks list`) and **update `HANDOFF.md` before finishing every run** so `Current State & Blockers`, `Completed Work`, `Next Steps`, commits, PR/Jules IDs, and verified test/benchmark numbers stay accurate.
+2. **Jules v2 (Jitro) & Stitch Loop Workflow:**
+   - Use ONLY Jules v2 CLI (`/home/nikhil/.local/bin/jules`) with `--workspace fd003580-c895-41e9-82af-e5f111ff8959` (`Cognios_revamped`, Goal `CaI3DGnZRLs`); never call legacy v1 `create_session`, and never alter BeamShare's default workspace config.
+   - Prioritize `impact=HIGH` and `P1`/`P2` (`MEDIUM`/`HIGH`) items first.
+   - When reviewing Stitch PRs (`google-labs-stitch[bot]`): if something is unclear, comment on the PR posing as `@NikhByte` in natural language so the bot updates it; if issues are minor, fix them directly; **always explain changes to the user before merging a PR and ping immediately**.
+3. **Architecture & Test Invariants:**
+   - Extend the existing PyO3 crate `rust/focusos_kernel` (do not create duplicate crates), keeping `cargo build`/`cargo test` at `0` warnings and maintaining `1e-6` pure-Python fallback parity via `focusos.kernel.force_python_fallback()`.
+   - Preserve `tests/test_code_health.py` invariants: zero SQLite connections, network requests, or `sklearn.fit()` calls at module import time in non-test `.py` files, and keep all non-test `.py` modules reachable from `ENTRYPOINTS`.
+   - Never report test/benchmark results unless re-run after your final edit (`cargo test`, `maturin develop --release`, `pytest -q`, `python -m unittest discover -s tests -q`, and `overhead.py`).
