@@ -82,6 +82,113 @@ def init_host_persistence_tables(
             conn.close()
 
 
+def _insert_reservoir_row_on_conn(
+    conn: sqlite3.Connection,
+    wid: int,
+    raw_vector,
+    *,
+    timestamp: str | None = None,
+    max_rows: int = DEFAULT_RESERVOIR_CAP,
+) -> int:
+    """Insert one validated reservoir row and prune oldest rows to `<= max_rows` on `conn`."""
+    cap = max(1, min(int(max_rows), DEFAULT_RESERVOIR_CAP))
+    vals = [float(v) for v in raw_vector]
+    if len(vals) != len(ML_FEATURES) or not all(math.isfinite(v) for v in vals):
+        raise ValueError(
+            f"Reservoir row for workload {wid} must contain {len(ML_FEATURES)} finite floats."
+        )
+    ts_str = str(timestamp) if timestamp else datetime.now(timezone.utc).isoformat()
+    col_list = ", ".join(["workload_id", "timestamp", *ML_FEATURES])
+    placeholders = ", ".join("?" for _ in range(2 + len(ML_FEATURES)))
+    conn.execute(
+        f"INSERT INTO {HOST_RESERVOIR_TABLE} ({col_list}) VALUES ({placeholders})",
+        [wid, ts_str, *vals],
+    )
+    conn.execute(
+        f"""
+        DELETE FROM {HOST_RESERVOIR_TABLE}
+        WHERE workload_id = ?
+          AND id NOT IN (
+              SELECT id FROM {HOST_RESERVOIR_TABLE}
+              WHERE workload_id = ?
+              ORDER BY id DESC
+              LIMIT ?
+          )
+        """,
+        (wid, wid, cap),
+    )
+    return int(
+        conn.execute(
+            f"SELECT COUNT(*) FROM {HOST_RESERVOIR_TABLE} WHERE workload_id = ?",
+            (wid,),
+        ).fetchone()[0]
+    )
+
+
+def _upsert_calibrator_state_on_conn(
+    conn: sqlite3.Connection,
+    wid: int,
+    *,
+    window_rows: list[list[float]],
+    q25: list[float],
+    median: list[float],
+    q75: list[float],
+    iqr: list[float],
+    total_confirmed_ticks: int,
+    last_refit_epoch: float | None = None,
+    last_refit_row_count: int | None = None,
+) -> None:
+    """Upsert RollingIQRCalibrator window and quantile state on an open `conn`."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    existing = conn.execute(
+        f"SELECT last_refit_epoch, last_refit_row_count FROM {CALIBRATOR_STATE_TABLE} WHERE workload_id = ?",
+        (wid,),
+    ).fetchone()
+    refit_ep = (
+        float(last_refit_epoch)
+        if last_refit_epoch is not None
+        else (float(existing[0]) if existing else 0.0)
+    )
+    refit_rows = (
+        int(last_refit_row_count)
+        if last_refit_row_count is not None
+        else (int(existing[1]) if existing else 0)
+    )
+    conn.execute(
+        f"""
+        INSERT INTO {CALIBRATOR_STATE_TABLE} (
+            workload_id, sample_count, window_json, q25_json, median_json,
+            q75_json, iqr_json, total_confirmed_ticks, last_refit_epoch,
+            last_refit_row_count, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(workload_id) DO UPDATE SET
+            sample_count = excluded.sample_count,
+            window_json = excluded.window_json,
+            q25_json = excluded.q25_json,
+            median_json = excluded.median_json,
+            q75_json = excluded.q75_json,
+            iqr_json = excluded.iqr_json,
+            total_confirmed_ticks = excluded.total_confirmed_ticks,
+            last_refit_epoch = excluded.last_refit_epoch,
+            last_refit_row_count = excluded.last_refit_row_count,
+            updated_at = excluded.updated_at
+        """,
+        (
+            wid,
+            len(window_rows),
+            json.dumps(window_rows, separators=(",", ":")),
+            json.dumps([float(v) for v in q25], separators=(",", ":")),
+            json.dumps([float(v) for v in median], separators=(",", ":")),
+            json.dumps([float(v) for v in q75], separators=(",", ":")),
+            json.dumps([float(v) for v in iqr], separators=(",", ":")),
+            int(total_confirmed_ticks),
+            refit_ep,
+            refit_rows,
+            now_iso,
+        ),
+    )
+
+
 def append_host_reservoir_row(
     os_doctor_db_path: str,
     workload_id: int,
@@ -96,41 +203,61 @@ def append_host_reservoir_row(
     Returns the current row count for `workload_id`.
     """
     wid = resolve_workload_id(workload_id)
-    cap = max(1, min(int(max_rows), DEFAULT_RESERVOIR_CAP))
-    vals = [float(v) for v in raw_vector]
-    if len(vals) != len(ML_FEATURES) or not all(math.isfinite(v) for v in vals):
-        raise ValueError(
-            f"Reservoir row for workload {wid} must contain {len(ML_FEATURES)} finite floats."
-        )
-    ts_str = str(timestamp) if timestamp else datetime.now(timezone.utc).isoformat()
-
     conn = _open_os_doctor_db(os_doctor_db_path)
     try:
         init_host_persistence_tables(conn)
-        col_list = ", ".join(["workload_id", "timestamp", *ML_FEATURES])
-        placeholders = ", ".join("?" for _ in range(2 + len(ML_FEATURES)))
-        conn.execute(
-            f"INSERT INTO {HOST_RESERVOIR_TABLE} ({col_list}) VALUES ({placeholders})",
-            [wid, ts_str, *vals],
+        row_count = _insert_reservoir_row_on_conn(
+            conn,
+            wid,
+            raw_vector,
+            timestamp=timestamp,
+            max_rows=max_rows,
         )
-        conn.execute(
-            f"""
-            DELETE FROM {HOST_RESERVOIR_TABLE}
-            WHERE workload_id = ?
-              AND id NOT IN (
-                  SELECT id FROM {HOST_RESERVOIR_TABLE}
-                  WHERE workload_id = ?
-                  ORDER BY id DESC
-                  LIMIT ?
-              )
-            """,
-            (wid, wid, cap),
+        conn.commit()
+        return row_count
+    finally:
+        conn.close()
+
+
+def persist_host_tick_and_calibrator_state(
+    os_doctor_db_path: str,
+    workload_id: int,
+    raw_vector,
+    *,
+    timestamp: str | None = None,
+    max_rows: int = DEFAULT_RESERVOIR_CAP,
+    window_rows: list[list[float]],
+    q25: list[float],
+    median: list[float],
+    q75: list[float],
+    iqr: list[float],
+    total_confirmed_ticks: int,
+    last_refit_epoch: float | None = None,
+    last_refit_row_count: int | None = None,
+) -> int:
+    """Persist reservoir row and updated calibrator quantile state in a single WAL transaction."""
+    wid = resolve_workload_id(workload_id)
+    conn = _open_os_doctor_db(os_doctor_db_path)
+    try:
+        init_host_persistence_tables(conn)
+        row_count = _insert_reservoir_row_on_conn(
+            conn,
+            wid,
+            raw_vector,
+            timestamp=timestamp,
+            max_rows=max_rows,
         )
-        row_count = int(
-            conn.execute(
-                f"SELECT COUNT(*) FROM {HOST_RESERVOIR_TABLE} WHERE workload_id = ?",
-                (wid,),
-            ).fetchone()[0]
+        _upsert_calibrator_state_on_conn(
+            conn,
+            wid,
+            window_rows=window_rows,
+            q25=q25,
+            median=median,
+            q75=q75,
+            iqr=iqr,
+            total_confirmed_ticks=total_confirmed_ticks,
+            last_refit_epoch=last_refit_epoch,
+            last_refit_row_count=last_refit_row_count,
         )
         conn.commit()
         return row_count
@@ -214,56 +341,20 @@ def save_calibrator_state(
 ) -> None:
     """Upsert RollingIQRCalibrator window and quantile state for `workload_id` in os_doctor.db."""
     wid = resolve_workload_id(workload_id)
-    now_iso = datetime.now(timezone.utc).isoformat()
     conn = _open_os_doctor_db(os_doctor_db_path)
     try:
         init_host_persistence_tables(conn)
-        existing = conn.execute(
-            f"SELECT last_refit_epoch, last_refit_row_count FROM {CALIBRATOR_STATE_TABLE} WHERE workload_id = ?",
-            (wid,),
-        ).fetchone()
-        refit_ep = (
-            float(last_refit_epoch)
-            if last_refit_epoch is not None
-            else (float(existing[0]) if existing else 0.0)
-        )
-        refit_rows = (
-            int(last_refit_row_count)
-            if last_refit_row_count is not None
-            else (int(existing[1]) if existing else 0)
-        )
-        conn.execute(
-            f"""
-            INSERT INTO {CALIBRATOR_STATE_TABLE} (
-                workload_id, sample_count, window_json, q25_json, median_json,
-                q75_json, iqr_json, total_confirmed_ticks, last_refit_epoch,
-                last_refit_row_count, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(workload_id) DO UPDATE SET
-                sample_count = excluded.sample_count,
-                window_json = excluded.window_json,
-                q25_json = excluded.q25_json,
-                median_json = excluded.median_json,
-                q75_json = excluded.q75_json,
-                iqr_json = excluded.iqr_json,
-                total_confirmed_ticks = excluded.total_confirmed_ticks,
-                last_refit_epoch = excluded.last_refit_epoch,
-                last_refit_row_count = excluded.last_refit_row_count,
-                updated_at = excluded.updated_at
-            """,
-            (
-                wid,
-                len(window_rows),
-                json.dumps(window_rows, separators=(",", ":")),
-                json.dumps([float(v) for v in q25], separators=(",", ":")),
-                json.dumps([float(v) for v in median], separators=(",", ":")),
-                json.dumps([float(v) for v in q75], separators=(",", ":")),
-                json.dumps([float(v) for v in iqr], separators=(",", ":")),
-                int(total_confirmed_ticks),
-                refit_ep,
-                refit_rows,
-                now_iso,
-            ),
+        _upsert_calibrator_state_on_conn(
+            conn,
+            wid,
+            window_rows=window_rows,
+            q25=q25,
+            median=median,
+            q75=q75,
+            iqr=iqr,
+            total_confirmed_ticks=total_confirmed_ticks,
+            last_refit_epoch=last_refit_epoch,
+            last_refit_row_count=last_refit_row_count,
         )
         conn.commit()
     finally:

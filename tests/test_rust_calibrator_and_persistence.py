@@ -4,6 +4,7 @@ with atomic model/scaler swaps, and cold-start coupled CPU+NVMe distributions.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import shutil
@@ -17,6 +18,7 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
+import config
 from config import OS_DOCTOR_MODELS_DIR, WORKLOADS
 from focusos.kernel import force_python_fallback, is_rust_kernel_active
 from os_doctor import alerts_db, llm_layer
@@ -492,6 +494,52 @@ class TestRustCalibratorAndPersistence(unittest.TestCase):
                     self.assertEqual(diag_cnt, 1)
                 finally:
                     conn.close()
+
+    def test_06_host_models_dir_override_and_serialized_tick_persistence(self):
+        """load_available_models prefers valid HOST_WORKLOADS and concurrent record_healthy_tick stays consistent."""
+        df_coding, ts_coding = generate_linux_workload_dataframe(2, n_rows=260, seed=77)
+        df_coding["memory_percent"] = 27.5
+        mem_idx = ML_FEATURES.index("memory_percent")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            host_dir = os.path.join(tmpdir, "host_models")
+            os.makedirs(host_dir, exist_ok=True)
+            m_host = os.path.join(host_dir, "iso_forest_coding.joblib")
+            s_host = os.path.join(host_dir, "scaler_coding.json")
+            fit_and_export_from_dataframe(2, df_coding, model_path=m_host, scaler_path=s_host)
+
+            custom_host_cfg = {
+                wid: {
+                    "name": entry["name"],
+                    "table": entry["table"],
+                    "model_path": os.path.join(host_dir, os.path.basename(entry["model_path"])),
+                    "scaler_path": os.path.join(host_dir, os.path.basename(entry["scaler_path"])),
+                }
+                for wid, entry in WORKLOADS.items()
+            }
+            with patch.object(config, "HOST_WORKLOADS", custom_host_cfg):
+                loaded = load_available_models()
+            self.assertEqual(sorted(loaded.keys()), [0, 1, 2, 3])
+            self.assertAlmostEqual(float(loaded[2]["scaler"].center_[mem_idx]), 27.5, places=1)
+
+            # Corrupt host override falls back cleanly to shipped baseline
+            with open(m_host, "wb") as fh:
+                fh.write(b"corrupted")
+            with patch.object(config, "HOST_WORKLOADS", custom_host_cfg):
+                fallback_loaded = load_available_models()
+            self.assertGreater(float(fallback_loaded[2]["scaler"].center_[mem_idx]), 27.5)
+
+            # Concurrent persisted healthy ticks remain serialized and ordered
+            osd_db = os.path.join(tmpdir, "os_doctor.db")
+            cal = RollingIQRCalibrator(window_size=24, min_ticks=5, db_path=osd_db)
+            rows = [df_coding.iloc[i].to_numpy(dtype=np.float64, copy=True) for i in range(16)]
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(lambda i: cal.record_healthy_tick(2, rows[i], timestamp=ts_coding[i]), range(16)))
+            self.assertEqual(cal.total_confirmed_ticks(2), 16)
+            self.assertEqual(get_host_reservoir_count(osd_db, 2), 16)
+            persisted = load_calibrator_state(osd_db)
+            self.assertEqual(persisted[2]["total_confirmed_ticks"], 16)
+            self.assertEqual(persisted[2]["sample_count"], 16)
 
 
 if __name__ == "__main__":

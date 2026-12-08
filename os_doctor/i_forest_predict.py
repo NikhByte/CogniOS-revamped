@@ -35,10 +35,10 @@ from os_doctor.i_forest_train import (
     fit_and_export_from_dataframe,
 )
 from os_doctor.os_doctor_db import (
-    append_host_reservoir_row,
     get_host_reservoir_count,
     load_calibrator_state,
     load_host_reservoir_dataframe,
+    persist_host_tick_and_calibrator_state,
     save_calibrator_state,
     update_refit_metadata,
 )
@@ -394,6 +394,7 @@ class RollingIQRCalibrator:
             ),
         )
         self._lock = threading.RLock()
+        self._persist_lock = threading.Lock()
         self._windows: dict[int, deque[np.ndarray]] = {
             wid: deque(maxlen=self.window_size) for wid in WORKLOADS
         }
@@ -440,20 +441,21 @@ class RollingIQRCalibrator:
             )
 
     def mark_refit_completed(self, workload_id: int, refit_epoch: float, row_count: int) -> None:
-        with self._lock:
-            self._last_refit_epoch[workload_id] = float(refit_epoch)
-            self._last_refit_row_count[workload_id] = int(row_count)
-            self.invalidate_cache(workload_id)
-        if self.db_path:
-            try:
-                update_refit_metadata(
-                    self.db_path,
-                    workload_id,
-                    last_refit_epoch=refit_epoch,
-                    last_refit_row_count=row_count,
-                )
-            except Exception as exc:
-                logger.warning(f"[calibrator] Failed updating refit metadata for wid={workload_id}: {exc}")
+        with self._persist_lock:
+            with self._lock:
+                self._last_refit_epoch[workload_id] = float(refit_epoch)
+                self._last_refit_row_count[workload_id] = int(row_count)
+                self.invalidate_cache(workload_id)
+            if self.db_path:
+                try:
+                    update_refit_metadata(
+                        self.db_path,
+                        workload_id,
+                        last_refit_epoch=refit_epoch,
+                        last_refit_row_count=row_count,
+                    )
+                except Exception as exc:
+                    logger.warning(f"[calibrator] Failed updating refit metadata for wid={workload_id}: {exc}")
 
     def invalidate_cache(self, workload_id: int | None = None) -> None:
         with self._lock:
@@ -527,11 +529,8 @@ class RollingIQRCalibrator:
                 loaded_counts[wid] = len(buf)
         return loaded_counts
 
-    def save_to_sqlite(self, workload_id: int, db_path: str | None = None) -> None:
-        """Persist current rolling window and quantile summary for `workload_id` to SQLite."""
-        target_db = db_path or self.db_path
-        if not target_db:
-            return
+    def _snapshot_calibrator_payload(self, workload_id: int) -> tuple[list[list[float]], list[float], list[float], list[float], list[float], int, float, int]:
+        """Snapshot rolling window, quantile summary, and refit metadata under `self._lock`."""
         with self._lock:
             buf = self._windows.get(workload_id)
             window_rows = [row.tolist() for row in buf] if buf else []
@@ -546,18 +545,29 @@ class RollingIQRCalibrator:
             med = summary["median"]
             q75 = summary["q75"]
             iqr = summary["iqr"]
-        save_calibrator_state(
-            target_db,
-            workload_id,
-            window_rows=window_rows,
-            q25=q25,
-            median=med,
-            q75=q75,
-            iqr=iqr,
-            total_confirmed_ticks=total_conf,
-            last_refit_epoch=last_ep,
-            last_refit_row_count=last_cnt,
-        )
+        return window_rows, q25, med, q75, iqr, total_conf, last_ep, last_cnt
+
+    def save_to_sqlite(self, workload_id: int, db_path: str | None = None) -> None:
+        """Persist current rolling window and quantile summary for `workload_id` to SQLite."""
+        target_db = db_path or self.db_path
+        if not target_db:
+            return
+        with self._persist_lock:
+            window_rows, q25, med, q75, iqr, total_conf, last_ep, last_cnt = self._snapshot_calibrator_payload(
+                workload_id
+            )
+            save_calibrator_state(
+                target_db,
+                workload_id,
+                window_rows=window_rows,
+                q25=q25,
+                median=med,
+                q75=q75,
+                iqr=iqr,
+                total_confirmed_ticks=total_conf,
+                last_refit_epoch=last_ep,
+                last_refit_row_count=last_cnt,
+            )
 
     def effective_center_and_scale(
         self,
@@ -639,25 +649,45 @@ class RollingIQRCalibrator:
         if vec[_CPU_USAGE_IDX] >= 95.0 or vec[_MEMORY_PCT_IDX] >= 93.0:
             return False
 
-        with self._lock:
-            if workload_id not in self._windows:
-                self._windows[workload_id] = deque(maxlen=self.window_size)
-            self._windows[workload_id].append(vec[_HOST_CALIBRATED_INDICES_ARR].copy())
-            if self._rust_calibrator is not None:
-                self._rust_calibrator.record_healthy_tick(int(workload_id), vec.tolist())
-            self._versions[workload_id] = self._versions.get(workload_id, 0) + 1
-            self._total_confirmed[workload_id] = self._total_confirmed.get(workload_id, 0) + 1
+        if not self.db_path:
+            with self._lock:
+                if workload_id not in self._windows:
+                    self._windows[workload_id] = deque(maxlen=self.window_size)
+                self._windows[workload_id].append(vec[_HOST_CALIBRATED_INDICES_ARR].copy())
+                if self._rust_calibrator is not None:
+                    self._rust_calibrator.record_healthy_tick(int(workload_id), vec.tolist())
+                self._versions[workload_id] = self._versions.get(workload_id, 0) + 1
+                self._total_confirmed[workload_id] = self._total_confirmed.get(workload_id, 0) + 1
+            return True
 
-        if self.db_path:
+        with self._persist_lock:
+            with self._lock:
+                if workload_id not in self._windows:
+                    self._windows[workload_id] = deque(maxlen=self.window_size)
+                self._windows[workload_id].append(vec[_HOST_CALIBRATED_INDICES_ARR].copy())
+                if self._rust_calibrator is not None:
+                    self._rust_calibrator.record_healthy_tick(int(workload_id), vec.tolist())
+                self._versions[workload_id] = self._versions.get(workload_id, 0) + 1
+                self._total_confirmed[workload_id] = self._total_confirmed.get(workload_id, 0) + 1
+                window_rows, q25, med, q75, iqr, total_conf, last_ep, last_cnt = self._snapshot_calibrator_payload(
+                    workload_id
+                )
             try:
-                append_host_reservoir_row(
+                persist_host_tick_and_calibrator_state(
                     self.db_path,
                     workload_id,
                     vec.tolist(),
                     timestamp=timestamp,
                     max_rows=self.reservoir_cap,
+                    window_rows=window_rows,
+                    q25=q25,
+                    median=med,
+                    q75=q75,
+                    iqr=iqr,
+                    total_confirmed_ticks=total_conf,
+                    last_refit_epoch=last_ep,
+                    last_refit_row_count=last_cnt,
                 )
-                self.save_to_sqlite(workload_id, self.db_path)
             except Exception as exc:
                 logger.warning(f"[calibrator] Failed persisting host tick for wid={workload_id}: {exc}")
         return True
@@ -945,10 +975,34 @@ def load_available_models(workloads_cfg: dict | None = None) -> dict[int, dict]:
     """
     Pre-load all available workload models and log explicit degraded states
     for any missing or invalid workload baseline assets.
+
+    When `workloads_cfg` is omitted, prefers valid runtime host-adapted baselines
+    from `config.HOST_WORKLOADS` (`os_doctor/host_models/`) if present, falling
+    back cleanly to shipped cold-start baselines in `WORKLOADS`.
     """
+    use_default = workloads_cfg is None
     wl_table = workloads_cfg if workloads_cfg is not None else WORKLOADS
+    host_table = getattr(config, "HOST_WORKLOADS", None) if use_default else None
     models: dict[int, dict] = {}
     for wid in sorted(wl_table):
+        loaded_from_host = False
+        if isinstance(host_table, dict) and wid in host_table:
+            host_entry = host_table[wid]
+            if os.path.exists(host_entry["model_path"]) and os.path.exists(host_entry["scaler_path"]):
+                try:
+                    model, scaler, name = _load_workload_assets(wid, workloads_cfg=host_table)
+                    models[wid] = {"model": model, "scaler": scaler, "name": name}
+                    print(f"[predict] Loaded host-adapted model for workload '{name}'")
+                    loaded_from_host = True
+                except (FileNotFoundError, ValueError) as exc:
+                    msg = (
+                        f"[predict] Host-adapted assets invalid for workload_id={wid} "
+                        f"('{host_entry['name']}'); falling back to shipped baseline: {exc}"
+                    )
+                    logger.warning(msg)
+                    print(msg)
+        if loaded_from_host:
+            continue
         try:
             model, scaler, name = _load_workload_assets(wid, workloads_cfg=wl_table)
             models[wid] = {"model": model, "scaler": scaler, "name": name}
@@ -1287,6 +1341,11 @@ def flag_anomaly(
     else:
         host_calibrator = RollingIQRCalibrator(db_path=resolved_osd_db)
 
+    refit_wl_table = (
+        workloads_cfg
+        if workloads_cfg is not None
+        else getattr(config, "HOST_WORKLOADS", wl_table)
+    )
     models_lock = threading.RLock()
     should_enable_refit = (
         bool(enable_host_refit)
@@ -1298,7 +1357,7 @@ def flag_anomaly(
             os_doctor_db_path=resolved_osd_db,
             models=models,
             calibrator=host_calibrator,
-            workloads_cfg=wl_table,
+            workloads_cfg=refit_wl_table,
             models_lock=models_lock,
         )
         if (should_enable_refit and resolved_osd_db)
@@ -1390,5 +1449,8 @@ def flag_anomaly(
 
     except KeyboardInterrupt:
         print("\n[predict] Anomaly detection stopped.")
+    finally:
+        if refitter is not None:
+            refitter.wait_for_pending(timeout=10.0)
 
     return results

@@ -82,3 +82,6 @@ target/
 rust/**/target/
 *.so
 
+# Runtime host-adapted OS Doctor baseline artifacts (keep shipped os_doctor/models/ clean)
+os_doctor/host_models/
+

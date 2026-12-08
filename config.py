@@ -19,6 +19,7 @@ OS_DOCTOR_TRAIN_TABLE = "os_doctor_train_v2"
 ALERTS_DB_PATH = os.path.join(BASE_DIR, "os_doctor", "alerts.db")
 ALERTS_TABLE_NAME = "alerts"
 OS_DOCTOR_MODELS_DIR = os.path.join(BASE_DIR, "os_doctor", "models")
+OS_DOCTOR_HOST_MODELS_DIR = os.path.join(BASE_DIR, "os_doctor", "host_models")
 
 # Rolling per-workload host IQR calibration settings (bounded healthy window)
 OS_DOCTOR_ROLLING_WINDOW = 120
@@ -64,6 +65,17 @@ WORKLOADS = {
         "model_path": os.path.join(OS_DOCTOR_MODELS_DIR, "iso_forest_gaming.joblib"),
         "scaler_path": os.path.join(OS_DOCTOR_MODELS_DIR, "scaler_gaming.json"),
     },
+}
+
+# Untracked runtime host-adapted baselines (written by BackgroundHostRefitter).
+HOST_WORKLOADS = {
+    wid: {
+        "name": cfg["name"],
+        "table": cfg["table"],
+        "model_path": os.path.join(OS_DOCTOR_HOST_MODELS_DIR, os.path.basename(cfg["model_path"])),
+        "scaler_path": os.path.join(OS_DOCTOR_HOST_MODELS_DIR, os.path.basename(cfg["scaler_path"])),
+    }
+    for wid, cfg in WORKLOADS.items()
 }
 
 # FocusOS Rule Engine Config
