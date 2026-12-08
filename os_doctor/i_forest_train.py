@@ -24,6 +24,98 @@ MIN_TRAINING_ROWS = 256
 MANIFEST_FILENAME = "manifest.json"
 MANIFEST_SCHEMA_VERSION = 1
 MANIFEST_FORMAT = "cognios.os_doctor.forest_manifest"
+FOREST_JSON_SCHEMA_VERSION = 1
+FOREST_JSON_FORMAT = "cognios.os_doctor.isolation_forest"
+
+
+def extract_isolation_forest_tables(model: IsolationForest) -> dict:
+    """Extract padded flat tree arrays matching sklearn IsolationForest leaf traversal."""
+    from sklearn.ensemble._iforest import _average_path_length
+
+    estimators = getattr(model, "estimators_", None) or []
+    n_trees = len(estimators)
+    if n_trees == 0:
+        raise ValueError("Cannot extract tables from an unfitted IsolationForest.")
+
+    avg_max_samples = float(_average_path_length([model._max_samples])[0])
+    denom = float(n_trees) * avg_max_samples
+    max_nodes = max(t.tree_.node_count for t in estimators)
+    max_depth = max(t.tree_.max_depth for t in estimators)
+    n_features_in = int(getattr(model, "n_features_in_", 0))
+
+    c_left = np.zeros((n_trees, max_nodes), dtype=np.intp)
+    c_right = np.zeros((n_trees, max_nodes), dtype=np.intp)
+    t_feat = np.full((n_trees, max_nodes), -2, dtype=np.intp)
+    t_thresh = np.zeros((n_trees, max_nodes), dtype=np.float64)
+    t_contrib = np.zeros((n_trees, max_nodes), dtype=np.float64)
+    node_counts: list[int] = []
+
+    for i, (est, feats) in enumerate(zip(estimators, model.estimators_features_)):
+        tr = est.tree_
+        nc = int(tr.node_count)
+        node_counts.append(nc)
+        c_left[i, :nc] = tr.children_left
+        c_right[i, :nc] = tr.children_right
+        raw_f = tr.feature
+        t_feat[i, :nc] = np.where(raw_f >= 0, feats[np.maximum(raw_f, 0)], -2)
+        t_thresh[i, :nc] = tr.threshold
+        t_contrib[i, :nc] = (
+            model._decision_path_lengths[i] + model._average_path_length_per_tree[i] - 1.0
+        )
+
+    return {
+        "n_trees": n_trees,
+        "max_nodes": max_nodes,
+        "max_depth": max_depth,
+        "n_features_in": n_features_in,
+        "max_samples": int(getattr(model, "max_samples_", MIN_TRAINING_ROWS)),
+        "contamination": float(getattr(model, "contamination", 0.002)),
+        "denom": denom,
+        "offset": float(getattr(model, "offset_", -0.5)),
+        "model_threshold": float(getattr(model, "threshold_", 0.0)),
+        "c_left": c_left,
+        "c_right": c_right,
+        "t_feat": t_feat,
+        "t_thresh": t_thresh,
+        "t_contrib": t_contrib,
+        "node_counts": node_counts,
+    }
+
+
+def export_forest_json(model: IsolationForest, json_path: str) -> str:
+    """Serialize a fitted IsolationForest cleanly to portable JSON for Rust/NumPy scoring."""
+    tables = extract_isolation_forest_tables(model)
+    trees_payload = []
+    for i, nc in enumerate(tables["node_counts"]):
+        trees_payload.append({
+            "cl": tables["c_left"][i, :nc].tolist(),
+            "cr": tables["c_right"][i, :nc].tolist(),
+            "f": tables["t_feat"][i, :nc].tolist(),
+            "t": tables["t_thresh"][i, :nc].tolist(),
+            "c": tables["t_contrib"][i, :nc].tolist(),
+        })
+
+    payload = {
+        "schema_version": FOREST_JSON_SCHEMA_VERSION,
+        "format": FOREST_JSON_FORMAT,
+        "sklearn_version": str(sklearn.__version__),
+        "n_trees": tables["n_trees"],
+        "max_nodes": tables["max_nodes"],
+        "max_depth": tables["max_depth"],
+        "n_features_in": tables["n_features_in"],
+        "max_samples": tables["max_samples"],
+        "contamination": tables["contamination"],
+        "denom": tables["denom"],
+        "offset": tables["offset"],
+        "model_threshold": tables["model_threshold"],
+        "trees": trees_payload,
+    }
+    parent = os.path.dirname(os.path.abspath(json_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(json_path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, separators=(",", ":"))
+    return json_path
 
 
 def _compute_file_sha256(path: str) -> str:
@@ -41,6 +133,7 @@ def write_forest_manifest_entry(
     workload_id: int,
     workload_name: str,
     model: IsolationForest,
+    json_path: str | None = None,
 ) -> str:
     """Create or update manifest.json alongside exported IsolationForest joblib files."""
     models_dir = os.path.dirname(os.path.abspath(model_path))
@@ -61,8 +154,14 @@ def write_forest_manifest_entry(
     if not isinstance(models_map, dict):
         models_map = {}
 
+    resolved_json_path = json_path
+    if resolved_json_path is None:
+        candidate = os.path.splitext(model_path)[0] + ".json"
+        if os.path.exists(candidate):
+            resolved_json_path = candidate
+
     model_file = os.path.basename(model_path)
-    models_map[model_file] = {
+    entry = {
         "workload_id": int(workload_id),
         "workload_name": str(workload_name),
         "model_file": model_file,
@@ -78,6 +177,10 @@ def write_forest_manifest_entry(
         "threshold": float(getattr(model, "threshold_", 0.0)),
         "sha256": _compute_file_sha256(model_path),
     }
+    if resolved_json_path and os.path.exists(resolved_json_path):
+        entry["json_file"] = os.path.basename(resolved_json_path)
+        entry["json_sha256"] = _compute_file_sha256(resolved_json_path)
+    models_map[model_file] = entry
 
     manifest_payload = {
         "schema_version": MANIFEST_SCHEMA_VERSION,
@@ -208,12 +311,15 @@ def train_isolation_forest_model(
     if model_parent:
         os.makedirs(model_parent, exist_ok=True)
     joblib.dump(model, target_model_path)
+    target_json_path = os.path.splitext(target_model_path)[0] + ".json"
+    export_forest_json(model, target_json_path)
     manifest_path = write_forest_manifest_entry(
         model_path=target_model_path,
         scaler_path=target_scaler_path,
         workload_id=workload_id,
         workload_name=name,
         model=model,
+        json_path=target_json_path,
     )
     print(
         f"[{name}] Model saved to {target_model_path}. "

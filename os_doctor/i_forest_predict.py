@@ -12,7 +12,6 @@ import joblib
 import numpy as np
 import pandas as pd
 import sklearn
-from sklearn.ensemble._iforest import _average_path_length
 
 import config
 from config import ALERTS_TABLE_NAME, ANOMALY_CHECK_INTERVAL_SEC, DB_PATH, WORKLOADS
@@ -26,7 +25,11 @@ from os_doctor.featuring import (
     get_inference_payload_predict,
     load_scaler,
 )
-from os_doctor.i_forest_train import MANIFEST_FILENAME, MANIFEST_SCHEMA_VERSION
+from os_doctor.i_forest_train import (
+    MANIFEST_FILENAME,
+    MANIFEST_SCHEMA_VERSION,
+    extract_isolation_forest_tables,
+)
 
 logger = logging.getLogger("os_doctor.predict")
 
@@ -49,6 +52,183 @@ _MEMORY_PCT_IDX = ML_FEATURES.index("memory_percent")
 _ML_FEATURES_TUPLE = tuple(ML_FEATURES)
 
 
+def _numpy_compute_score_samples(
+    X: np.ndarray,
+    c_left: np.ndarray,
+    c_right: np.ndarray,
+    t_feat: np.ndarray,
+    t_thresh: np.ndarray,
+    t_contrib: np.ndarray,
+    t_idx: np.ndarray,
+    max_depth: int,
+    denom: float,
+) -> np.ndarray:
+    """Vectorized NumPy tree traversal matching sklearn IsolationForest float32 thresholds."""
+    if denom == 0.0:
+        return np.full(X.shape[0], 0.5, dtype=np.float64)
+    X_f32 = X if X.dtype == np.float32 else X.astype(np.float32)
+    n_samples = X_f32.shape[0]
+    n_trees = t_idx.shape[0]
+    if n_samples == 1:
+        xr = X_f32[0]
+        nodes = np.zeros(n_trees, dtype=np.intp)
+        for _ in range(max_depth):
+            f_i = t_feat[t_idx, nodes]
+            active = f_i >= 0
+            if not active.any():
+                break
+            safe_f = np.where(active, f_i, 0)
+            go_l = xr[safe_f] <= t_thresh[t_idx, nodes]
+            nodes = np.where(
+                active,
+                np.where(go_l, c_left[t_idx, nodes], c_right[t_idx, nodes]),
+                nodes,
+            )
+        return np.array([2.0 ** (-float(np.sum(t_contrib[t_idx, nodes])) / denom)], dtype=np.float64)
+
+    row_idx = np.arange(n_samples, dtype=np.intp)[:, None]
+    tree_grid = t_idx[None, :]
+    nodes = np.zeros((n_samples, n_trees), dtype=np.intp)
+    for _ in range(max_depth):
+        f_i = t_feat[tree_grid, nodes]
+        active = f_i >= 0
+        if not active.any():
+            break
+        safe_f = np.where(active, f_i, 0)
+        go_l = X_f32[row_idx, safe_f] <= t_thresh[tree_grid, nodes]
+        nodes = np.where(
+            active,
+            np.where(go_l, c_left[tree_grid, nodes], c_right[tree_grid, nodes]),
+            nodes,
+        )
+    depths = np.sum(t_contrib[tree_grid, nodes], axis=1)
+    return 2.0 ** (-depths / denom)
+
+
+class JsonIsolationForest:
+    """Zero-pickle IsolationForest runtime loaded from JSON and executed in Rust or NumPy."""
+
+    def __init__(self, json_path: str, manifest_entry: dict | None = None):
+        self.json_path = json_path
+        entry = manifest_entry if isinstance(manifest_entry, dict) else None
+        self.n_features_in_ = int(entry["n_features_in"]) if entry and "n_features_in" in entry else len(ML_FEATURES)
+        self.offset_ = float(entry["offset"]) if entry and "offset" in entry else -0.5
+        self.threshold_ = float(entry["threshold"]) if entry and "threshold" in entry else 0.0
+        self.max_samples_ = int(entry["max_samples"]) if entry and "max_samples" in entry else 256
+        self._max_samples = self.max_samples_
+        self.contamination = float(entry["contamination"]) if entry and "contamination" in entry else 0.002
+
+        self._rust_forest = None
+        rk = get_rust_kernel()
+        if rk is not None and hasattr(rk, "RustIsolationForest") and hasattr(rk.RustIsolationForest, "from_json_file"):
+            try:
+                self._rust_forest = rk.RustIsolationForest.from_json_file(json_path)
+                self.offset_ = float(self._rust_forest.offset)
+                self.n_features_in_ = int(self._rust_forest.n_features)
+            except Exception:
+                self._rust_forest = None
+
+        self._tables_loaded = False
+        self._c_left = None
+        self._c_right = None
+        self._t_feat = None
+        self._t_thresh = None
+        self._t_contrib = None
+        self._t_idx = None
+        self._max_depth = 0
+        self._denom = 1.0
+        self._fast_scoring_bound = True
+
+        if self._rust_forest is None:
+            self._ensure_numpy_tables()
+
+    @classmethod
+    def from_json_file(cls, json_path: str, manifest_entry: dict | None = None) -> "JsonIsolationForest":
+        return cls(json_path, manifest_entry=manifest_entry)
+
+    def _ensure_numpy_tables(self) -> None:
+        if self._tables_loaded:
+            return
+        with open(self.json_path, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        n_trees = int(payload["n_trees"])
+        max_nodes = int(payload["max_nodes"])
+        self._max_depth = int(payload.get("max_depth", max_nodes))
+        self.n_features_in_ = int(payload.get("n_features_in", len(ML_FEATURES)))
+        self.max_samples_ = int(payload.get("max_samples", self.max_samples_))
+        self._max_samples = self.max_samples_
+        self.contamination = float(payload.get("contamination", self.contamination))
+        self._denom = float(payload["denom"])
+        self.offset_ = float(payload["offset"])
+        self.threshold_ = float(payload.get("model_threshold", self.threshold_))
+
+        c_left = np.zeros((n_trees, max_nodes), dtype=np.intp)
+        c_right = np.zeros((n_trees, max_nodes), dtype=np.intp)
+        t_feat = np.full((n_trees, max_nodes), -2, dtype=np.intp)
+        t_thresh = np.zeros((n_trees, max_nodes), dtype=np.float64)
+        t_contrib = np.zeros((n_trees, max_nodes), dtype=np.float64)
+
+        for i, tr in enumerate(payload["trees"]):
+            nc = len(tr["cl"])
+            c_left[i, :nc] = tr["cl"]
+            c_right[i, :nc] = tr["cr"]
+            t_feat[i, :nc] = tr["f"]
+            t_thresh[i, :nc] = tr["t"]
+            t_contrib[i, :nc] = tr["c"]
+
+        self._c_left = c_left
+        self._c_right = c_right
+        self._t_feat = t_feat
+        self._t_thresh = t_thresh
+        self._t_contrib = t_contrib
+        self._t_idx = np.arange(n_trees, dtype=np.intp)
+        self._tables_loaded = True
+
+    def _compute_score_samples(self, X, subsample_features=False):
+        arr = np.asarray(X, dtype=np.float64)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        rf = self._rust_forest
+        if rf is not None and get_rust_kernel() is not None and arr.shape[1] == self.n_features_in_ and np.isfinite(arr).all():
+            if arr.shape[0] == 1:
+                row_f64 = np.ascontiguousarray(arr[0], dtype="<f8")
+                return np.array([rf.compute_score_sample_row_rs(row_f64.tobytes())], dtype=np.float64)
+            flat_f64 = np.ascontiguousarray(arr, dtype="<f8")
+            df_scores = np.asarray(rf.decision_function_batch_rs(flat_f64.tobytes(), int(arr.shape[0])), dtype=np.float64)
+            return -(df_scores + self.offset_)
+        self._ensure_numpy_tables()
+        return _numpy_compute_score_samples(
+            arr,
+            self._c_left,
+            self._c_right,
+            self._t_feat,
+            self._t_thresh,
+            self._t_contrib,
+            self._t_idx,
+            self._max_depth,
+            self._denom,
+        )
+
+    def score_samples(self, X) -> np.ndarray:
+        return -self._compute_score_samples(X, False)
+
+    def decision_function(self, X) -> np.ndarray:
+        arr = np.asarray(X, dtype=np.float64)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        rf = self._rust_forest
+        if rf is not None and get_rust_kernel() is not None and arr.shape[1] == self.n_features_in_ and np.isfinite(arr).all():
+            if arr.shape[0] == 1:
+                row_f64 = np.ascontiguousarray(arr[0], dtype="<f8")
+                return np.array([rf.decision_function_row_rs(row_f64.tobytes())], dtype=np.float64)
+            flat_f64 = np.ascontiguousarray(arr, dtype="<f8")
+            return np.asarray(rf.decision_function_batch_rs(flat_f64.tobytes(), int(arr.shape[0])), dtype=np.float64)
+        return self.score_samples(arr) - self.offset_
+
+    def predict(self, X) -> np.ndarray:
+        return np.where(self.decision_function(X) < 0.0, -1, 1)
+
+
 def _bind_fast_single_row_scoring(model) -> None:
     """
     Accelerate 100-tree IsolationForest leaf-depth traversal via Rust PyO3
@@ -58,32 +238,17 @@ def _bind_fast_single_row_scoring(model) -> None:
     orig_compute = getattr(model, "_compute_score_samples", None)
     if orig_compute is None or getattr(model, "_fast_scoring_bound", False):
         return
-    n_trees = len(model.estimators_)
-    if n_trees == 0:
-        return
-    avg_max_samples = float(_average_path_length([model._max_samples])[0])
-    denom = float(n_trees) * avg_max_samples
-    max_nodes = max(t.tree_.node_count for t in model.estimators_)
-    max_depth = max(t.tree_.max_depth for t in model.estimators_)
-    n_features_expected = int(getattr(model, "n_features_in_", 0))
-
-    c_left = np.zeros((n_trees, max_nodes), dtype=np.intp)
-    c_right = np.zeros((n_trees, max_nodes), dtype=np.intp)
-    t_feat = np.full((n_trees, max_nodes), -2, dtype=np.intp)
-    t_thresh = np.zeros((n_trees, max_nodes), dtype=np.float64)
-    t_contrib = np.zeros((n_trees, max_nodes), dtype=np.float64)
-
-    for i, (est, feats) in enumerate(zip(model.estimators_, model.estimators_features_)):
-        tr = est.tree_
-        nc = tr.node_count
-        c_left[i, :nc] = tr.children_left
-        c_right[i, :nc] = tr.children_right
-        raw_f = tr.feature
-        t_feat[i, :nc] = np.where(raw_f >= 0, feats[np.maximum(raw_f, 0)], -2)
-        t_thresh[i, :nc] = tr.threshold
-        t_contrib[i, :nc] = (
-            model._decision_path_lengths[i] + model._average_path_length_per_tree[i] - 1.0
-        )
+    tables = extract_isolation_forest_tables(model)
+    n_trees = tables["n_trees"]
+    denom = tables["denom"]
+    max_nodes = tables["max_nodes"]
+    max_depth = tables["max_depth"]
+    n_features_expected = tables["n_features_in"]
+    c_left = tables["c_left"]
+    c_right = tables["c_right"]
+    t_feat = tables["t_feat"]
+    t_thresh = tables["t_thresh"]
+    t_contrib = tables["t_contrib"]
 
     rust_forest = None
     rk = get_rust_kernel()
@@ -99,7 +264,7 @@ def _bind_fast_single_row_scoring(model) -> None:
                 int(max_nodes),
                 int(n_features_expected),
                 float(denom),
-                float(getattr(model, "offset_", -0.5)),
+                float(tables["offset"]),
             )
         except Exception:
             rust_forest = None
@@ -117,21 +282,9 @@ def _bind_fast_single_row_scoring(model) -> None:
             if rf is not None and get_rust_kernel() is not None:
                 row_f64 = np.ascontiguousarray(X[0], dtype="<f8")
                 return np.array([rf.compute_score_sample_row_rs(row_f64.tobytes())], dtype=np.float64)
-            xr = X[0]
-            nodes = np.zeros(n_trees, dtype=np.intp)
-            for _ in range(max_depth):
-                f_i = t_feat[t_idx, nodes]
-                active = f_i >= 0
-                if not active.any():
-                    break
-                safe_f = np.where(active, f_i, 0)
-                go_l = xr[safe_f] <= t_thresh[t_idx, nodes]
-                nodes = np.where(
-                    active,
-                    np.where(go_l, c_left[t_idx, nodes], c_right[t_idx, nodes]),
-                    nodes,
-                )
-            return np.array([2.0 ** (-float(np.sum(t_contrib[t_idx, nodes])) / denom)], dtype=np.float64)
+            return _numpy_compute_score_samples(
+                X, c_left, c_right, t_feat, t_thresh, t_contrib, t_idx, max_depth, denom
+            )
         if n_samples <= 32:
             depths = np.zeros(n_samples, dtype=np.float64, order="f")
             for tree_idx, (tree, features) in enumerate(estimators_and_feats):
@@ -350,6 +503,18 @@ def verify_forest_manifest_entry(model_path: str, workload_id: int, workload_nam
             f"disk file has {actual_sha!r}."
         )
 
+    json_file = entry.get("json_file")
+    if json_file:
+        json_path = os.path.join(os.path.dirname(os.path.abspath(model_path)), json_file)
+        if os.path.exists(json_path):
+            expected_json_sha = entry.get("json_sha256")
+            actual_json_sha = _compute_file_sha256(json_path)
+            if not expected_json_sha or expected_json_sha != actual_json_sha:
+                raise ValueError(
+                    f"SHA-256 digest mismatch for '{json_file}': manifest has {expected_json_sha!r}, "
+                    f"disk file has {actual_json_sha!r}."
+                )
+
     return entry
 
 
@@ -357,21 +522,8 @@ def _load_workload_assets(workload_id: int, workloads_cfg: dict | None = None):
     """
     Load the IsolationForest model and JSON scaler for a given workload.
 
-    Parameters
-    ----------
-    workload_id : int
-        0 = Idle, 1 = Browsing, 2 = Coding, 3 = Gaming
-
-    Returns
-    -------
-    (model, scaler, workload_name)
-
-    Raises
-    ------
-    FileNotFoundError
-        If the model, scaler JSON, or manifest.json has not been exported yet.
-    ValueError
-        If manifest.json or scaler_*.json fails schema, version, or digest validation.
+    Prefers portable JSON trees (`iso_forest_*.json`) executed in Rust or NumPy so
+    runtime startup avoids `joblib.load()`, falling back to validated `.joblib` if needed.
     """
     wl_table = workloads_cfg if workloads_cfg is not None else WORKLOADS
     if workload_id not in wl_table:
@@ -394,7 +546,11 @@ def _load_workload_assets(workload_id: int, workloads_cfg: dict | None = None):
         )
 
     scaler = load_scaler(scaler_path)
-    verify_forest_manifest_entry(model_path, workload_id, name)
+    entry = verify_forest_manifest_entry(model_path, workload_id, name)
+    json_model_path = os.path.splitext(model_path)[0] + ".json"
+    if os.path.exists(json_model_path):
+        model = JsonIsolationForest.from_json_file(json_model_path, manifest_entry=entry)
+        return model, scaler, name
     model = joblib.load(model_path)
     _bind_fast_single_row_scoring(model)
     return model, scaler, name
