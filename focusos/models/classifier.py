@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import sys
 import threading
 
@@ -33,7 +32,6 @@ PROJECT_DIR = os.path.dirname(CURRENT_FILE)
 FOCUSOS_DIR = os.path.dirname(PROJECT_DIR)
 REPO_ROOT = os.path.dirname(FOCUSOS_DIR)
 MODELS_DIR = os.path.join(PROJECT_DIR, "models_saved")
-MIRROR_MODELS_DIR = os.path.join(FOCUSOS_DIR, "models_saved")
 
 _CANDIDATE_DATASET_PATHS = [
     os.path.join(REPO_ROOT, "collectors", "focusos_training_data_v5.csv"),
@@ -48,7 +46,7 @@ DATASET_PATH = next(
 )
 
 # ──────────────────────────────────────────────────────────────────────
-# Full 22-Feature Schema (aligned with feature_engineer.py & new_dataset.py)
+# Full 22-Feature Schema (aligned with feature_engineer.py & focusos_training_data_v5.csv)
 # ──────────────────────────────────────────────────────────────────────
 FEATURE_COLUMNS = [
     "cpu_mean",
@@ -185,17 +183,6 @@ class WorkloadPredictor:
     """Production inference predictor for 7-class FocusOS workload classification."""
 
     def __init__(self, models_dir: str = None):
-        if not models_dir or not os.path.exists(os.path.join(models_dir, "xgboost_model.json")):
-            candidates = [
-                MODELS_DIR,
-                MIRROR_MODELS_DIR,
-                os.path.join(REPO_ROOT, "focusos/models/models_saved"),
-                os.path.join(REPO_ROOT, "focusos/models_saved"),
-            ]
-            for c in candidates:
-                if os.path.exists(os.path.join(c, "xgboost_model.json")):
-                    models_dir = c
-                    break
         self.models_dir = models_dir or MODELS_DIR
 
         scaler_json = os.path.join(self.models_dir, "scaler.json")
@@ -497,7 +484,7 @@ def _write_json_artifacts(target_dir: str, json_scaler: JsonStandardScaler, json
             os.remove(pkl_path)
 
 
-def train_classifier(dataset_path: str = DATASET_PATH, models_dir: str = MODELS_DIR, sync_mirror: bool = True) -> dict:
+def train_classifier(dataset_path: str = DATASET_PATH, models_dir: str = MODELS_DIR) -> dict:
     print("\n" + "═" * 68)
     print("  FocusOS — 7-Class Hardware-Agnostic XGBoost Classifier Training")
     print("═" * 68)
@@ -506,7 +493,7 @@ def train_classifier(dataset_path: str = DATASET_PATH, models_dir: str = MODELS_
 
     if not os.path.exists(dataset_path):
         raise FileNotFoundError(
-            f"Dataset not found: {dataset_path}. Run `python collectors/new_dataset.py` first."
+            f"Dataset not found: {dataset_path}. Expected collectors/focusos_training_data_v5.csv."
         )
 
     df = pd.read_csv(dataset_path)
@@ -624,10 +611,6 @@ def train_classifier(dataset_path: str = DATASET_PATH, models_dir: str = MODELS_
     model_path = os.path.join(models_dir, "xgboost_model.json")
     model.save_model(model_path)
     _write_json_artifacts(models_dir, json_scaler, json_le)
-
-    if sync_mirror and os.path.abspath(models_dir) == os.path.abspath(MODELS_DIR):
-        _write_json_artifacts(MIRROR_MODELS_DIR, json_scaler, json_le, model_src_path=model_path)
-        print(f"[train] ✓ Mirrored JSON + XGBoost artifacts → {MIRROR_MODELS_DIR}/")
 
     reset_predictor()
     print(f"[train] ✓ Saved scaler.json, label_encoder.json, feature_columns.json, xgboost_model.json → {models_dir}/")

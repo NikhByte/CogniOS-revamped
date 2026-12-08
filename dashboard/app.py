@@ -147,7 +147,7 @@ def render_help_dialog():
 
 
 # Inject Font Awesome, Google Fonts and Custom Dark Cyberpunk Button/Card CSS
-st.markdown("""
+_DASHBOARD_CSS = """
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
 <style>
     @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
@@ -1307,10 +1307,24 @@ st.markdown("""
         }
     }
 </style>
-""", unsafe_allow_html=True)
+"""
 
 
 def main():
+    try:
+        from check_requirements import ensure_requirements
+        ensure_requirements(auto_install=True, quiet=True)
+    except Exception:
+        pass
+
+    st.set_page_config(
+        page_title="CogniOS — System Observability & AI Diagnostics",
+        page_icon="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/svgs/solid/terminal.svg",
+        layout="wide",
+        initial_sidebar_state="expanded",
+    )
+    st.markdown(_DASHBOARD_CSS, unsafe_allow_html=True)
+
     daemon_status = dp.get_daemon_status()
 
     if "active_dialog" not in st.session_state:

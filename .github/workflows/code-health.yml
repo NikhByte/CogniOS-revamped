@@ -1,0 +1,37 @@
+name: Code Health & Baseline Tests
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  code-health:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Sync locked environment and build FocusOS Rust kernel
+        run: |
+          uv sync --frozen
+          uv pip install pytest maturin
+          VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release --manifest-path rust/focusos_kernel/Cargo.toml
+
+      - name: Verify pruned dependencies are absent
+        run: |
+          .venv/bin/python -c "import importlib.util; assert all(importlib.util.find_spec(m) is None for m in ('sqlalchemy', 'matplotlib', 'seaborn', 'umap'))"
+
+      - name: Run code health and baseline test suites
+        run: |
+          PYTHONPATH=. .venv/bin/pytest -v tests/test_code_health.py tests/test_os_doctor_baselines.py tests/test_rule_engine.py tests/test_time_parser_and_session_guards.py tests/test_focusos_7class_rust.py
+
+      - name: Smoke-test CLI overhead profiler
+        run: |
+          PYTHONPATH=. .venv/bin/python main.py --profile-overhead

@@ -165,8 +165,8 @@ ensure_deps() {
 
 usage() {
     printf '%s\n' \
-        'Usage: cognios [--ui desktop|browser]' \
-        '       cognios start|stop|restart|status|logs|update|upgrade|uninstall [--purge]'
+        'Usage: cognios [--ui desktop|browser | --profile-overhead]' \
+        '       cognios start|stop|restart|status|logs|profile|update|upgrade|uninstall [--purge]'
 }
 case "${1:-}" in
     "")
@@ -174,10 +174,16 @@ case "${1:-}" in
         cd "$APP_DIR"
         exec "$VENV_PYTHON" main.py
         ;;
-    --ui)
+    --ui|--profile-overhead)
         ensure_deps
         cd "$APP_DIR"
         exec "$VENV_PYTHON" main.py "$@"
+        ;;
+    profile)
+        shift
+        ensure_deps
+        cd "$APP_DIR"
+        exec "$VENV_PYTHON" main.py --profile-overhead "$@"
         ;;
     start|stop|restart|status)
         ensure_deps

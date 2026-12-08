@@ -46,8 +46,8 @@ Isolation Forest Predictor (i_forest_predict.py)
          alerts.db (alerts table)
                │
                ▼
-        LLM Explanation Layer (llm_layer.py)
-        [Tier 1: Ollama gemma2:2b | Tier 2: Gemini API]
+        LLM Explanation & Rule Fallback Layer (llm_layer.py)
+        [Groq / Gemini / Ollama | Offline Fallback: rule_diagnosis.py]
                │
                ▼
          alerts.db (diagnoses table)
@@ -64,11 +64,11 @@ Isolation Forest Predictor (i_forest_predict.py)
 os_doctor/
 ├── __init__.py           # Marks the directory as a Python package
 ├── alerts_db.py          # SQLite WAL alerts persistence layer
-├── featuring.py          # 24 Linux /proc & PSI features + deterministic kernel guardrails
-├── os_doctor_db.py       # Parameterized Linux training collector for WORKLOADS[0..3]
-├── i_forest_train.py     # Validated Linux IsolationForest + RobustScaler training (>= 256 rows)
+├── featuring.py          # 24 Linux /proc & PSI features, RobustScaler & warm-up checks
+├── os_doctor_db.py       # sqlite3 Linux training collector & baseline seeder for WORKLOADS[0..3]
+├── i_forest_train.py     # Validated sqlite3 IsolationForest + RobustScaler training (>= 256 rows)
 ├── i_forest_predict.py   # Workload-aware inference, RollingIQRCalibrator & guardrail fusion
-├── llm_layer.py          # Groq / Gemini / Ollama root-cause explanation layer
+├── llm_layer.py          # Groq / Gemini / Ollama diagnosis writer with rule_diagnosis fallback
 ├── rule_diagnosis.py     # Deterministic IQR baseline-deviation Linux diagnosis engine
 ├── models/               # Shipped iso_forest_<workload>.joblib & scaler_<workload>.joblib (0..3)
 └── README.md             # Module overview and architecture guide
@@ -76,7 +76,7 @@ os_doctor/
 
 # `featuring.py`
 
-This module bridges transactional database storage and in-memory multi-dimensional feature calculations. It queries the running SQLite telemetry database in WAL mode, extracts historical sliding windows, standardizes missing rows, and computes derived statistical features for anomaly detection.
+This module bridges transactional database storage and in-memory multi-dimensional feature calculations. It queries the running SQLite telemetry database in WAL mode, verifies active daemon session warm-up (`_has_warmed_up_session`), extracts historical sliding windows, and computes the 24 Linux `/proc` and PSI features for anomaly detection.
 
 ---
 
@@ -84,81 +84,62 @@ This module bridges transactional database storage and in-memory multi-dimension
 
 - **Description:** Queries the SQLite database safely in WAL mode to extract the latest rolling historical sliding window of system telemetry rows.
 - **Input:**
-  - `DB_PATH` (str): Absolute path to the centralized SQLite database.
+  - `db_path` (str): Path to the centralized SQLite database.
   - `window_size` (int): Number of historical rows to fetch (default: 120 samples / 2 minutes).
-- **Output:** `sys_vec` (pd.DataFrame): Single-row vector containing rolling averages, gradients, and scaled system telemetry metrics.
+- **Output:** `sys_vec` (pd.DataFrame): Single-row vector containing rolling averages, gradients, and kernel pressure telemetry metrics.
 
 ---
 
 ### 2. `extract_and_engineer_processes`
 
-- **Description:** Queries process telemetry to extract historical sliding windows of top process CPU and RAM metrics.
+- **Description:** Queries process telemetry to extract historical sliding windows of top process CPU, RAM, file-descriptor, and thread metrics.
 - **Input:**
-  - `DB_PATH` (str): Absolute path to centralized SQLite database.
+  - `db_path` (str): Path to centralized SQLite database.
   - `window_size` (int): Number of historical process samples to fetch (default: 24 samples).
-- **Output:** `cpu_vec, ram_vec` (pd.DataFrame): Process feature vectors with rolling averages and consumption rates.
+- **Output:** `cpu_vec, ram_vec` (pd.DataFrame): Process feature vectors with peaks, gradients, and metadata.
 
 ---
 
 ### 3. `build_unified_vectors`
 
-- **Description:** Combines the three individual vectors recieved above and handles what to feed into i_forest.py and what to feed to groq_diagnosis.
+- **Description:** Combines `sys_vec`, `ram_vec`, and `cpu_vec` into the 24-column `ML_FEATURES` DataFrame consumed by `i_forest_predict.py` / `i_forest_train.py` alongside the structured `metadata_payload` consumed by `llm_layer.py` and `rule_diagnosis.py`.
 - **Input:**
-  - `sys_vec, ram_vec, cpu_vec` (pd.DataFrame): Raw process telemetry DataFrame containing compressed or stringified JSON arrays.
+  - `sys_vec, ram_vec, cpu_vec` (pd.DataFrame): Engineered system and process vectors.
 - **Output:**
-  - `i_forest_features_df` (pd.DataFrame): Formatted DataFrame passed into Isolation Forest predictor.
-  - `metadata_payload` (dict): Process metadata (`pid`, `name`, `ppid`, `user`).
+  - `i_forest_features_df` (pd.DataFrame): 24-feature DataFrame passed into Isolation Forest training or inference.
+  - `metadata_payload` (dict): Process and timestamp metadata (`cpu_1..3`, `ram_1..3`, peaks, gradients).
 
 ---
 
-### 4. `get_inference_payload`
+### 4. `get_inference_payload_predict` & `get_inference_payload_train`
 
-- **Description:** It ties the entire file together, it handles safety buffer checks (ensuring we have enough database entries before calculating metrics) and orchestrates Functions 1, 2, and 3 in sequence.
+- **Description:** Orchestrates session warm-up validation (`_has_warmed_up_session`), system/process extraction, and unified vector assembly for live inference (`get_inference_payload_predict`) and training collection (`get_inference_payload_train`).
 - **Input:**
-  - `DB_PATH` (str): Absolute path to the centralized SQLite database.
+  - `db_path` (str): Path to the centralized SQLite database.
 - **Output:**
-  - `i_forest_features_df, metadata_payload`: smoothly executes featuring.py and outputs same as 'build_unified_vectors'
+  - `(i_forest_features_df, metadata_payload)` once warmed up, or `(None, None)` during cold start.
 
 ---
 
+# `os_doctor_db.py` & `i_forest_train.py`
 
-# `i_forest_train.py`
+**Description:** Handles `sqlite3`-backed Linux baseline collection, multi-tier synthetic seeding (`seed_linux_baseline_tables`), and validated per-workload model training (`train_isolation_forest_model`, `train_all_workloads`) across `WORKLOADS[0..3]` (`idle`, `browsing`, `coding`, `gaming`).
 
-**Description:** Handles offline/batch training for OSDoctor's anomaly detection model. It queries historical telemetry datasets from SQLite, trains an unsupervised Isolation Forest model, and serializes the trained artifacts (scaler.joblib and iso_forest_model.joblib) for real-time inference.
-
-## 1. `train_isolation_forest_model()`
-**Description:** Connects to the local SQLite database to fetch the training telemetry dataset, preprocesses and scales feature vectors, fits an Isolation Forest model, and persists the model and scaler artifacts to disk.
-
-- **Inputs:** None (reads directly from os_doctor_train table in os_doctor.db).
-- **Outputs:** None (side-effect function: saves scaler.joblib and iso_forest_model.joblib files to disk).
+## 1. `write_to_os_doctor_train()` & `train_isolation_forest_model()`
+**Description:** Reads and writes workload-specific training tables (`os_doctor_train_idle`, `os_doctor_train_browsing`, `os_doctor_train_coding`, `os_doctor_train_gaming`) directly via `sqlite3`, validates non-null Linux `/proc` telemetry and row counts (`>= 256`), fits a `RobustScaler` and `IsolationForest` per workload, and persists `scaler_<workload>.joblib` and `iso_forest_<workload>.joblib`.
 
 **Workflow:**
-- Establishes a database engine via sqlalchemy and loads os_doctor_train table into a Pandas DataFrame.
-- Applies explicit column naming matching expected_columns and removes non-feature metadata (id, timestamp).
-- Cleans missing values (dropna()).
-- Standardizes feature vectors using StandardScaler to ensure uniform feature weight distribution.Configures and fits IsolationForest hyperparameters ($n\_estimators=100$, $contamination=0.01$, $max\_samples=256$, $max\_features=7$).
-- Exports scaler.joblib and iso_forest_model.joblib using joblib.dump().
+- Connects to `os_doctor.db` via Python's built-in `sqlite3` module (no external ORM required).
+- Validates all 24 `ML_FEATURES` and rejects NULL `/proc` columns or tables with fewer than 256 rows.
+- Standardizes feature vectors using `RobustScaler` (median / IQR) and fits `IsolationForest(n_estimators=100, contamination=0.002, max_samples=256, max_features=1.0, random_state=42)`.
+- Exports per-workload `scaler_<workload>.joblib` and `iso_forest_<workload>.joblib` artifacts into `os_doctor/models/`.
+
+---
 
 # `i_forest_predict.py`
-**Description:** Implements the real-time inference loop for OSDoctor's anomaly detection engine. It continuously pulls engineered telemetry data from the database, applies feature scaling, evaluates system behavior using the pre-trained Isolation Forest model, and records detected performance anomalies for downstream diagnostic analysis.
+**Description:** Implements the real-time workload-adaptive inference loop (`load_available_models`, `evaluate_anomaly_tick`, `flag_anomaly`). Continuously pulls engineered telemetry via `get_inference_payload_predict`, selects the active workload's `IsolationForest` and `RobustScaler`, combines `RollingIQRCalibrator` scores with deterministic kernel guardrails, and writes anomaly payloads to `alerts.db` via `alerts_db.write_to_alerts_table()`.
 
-## 1. `flag_anomaly()`
-**Description:** Runs an active monitoring loop (pulling every 5 seconds) that loads the saved Isolation Forest model and feature scaler to evaluate system health.
+---
 
-- **Inputs:** None (fetches incoming inference payloads dynamically from the SQLite database via get_inference_payload_predict(DB_PATH)).
-
-- **Outputs:** None (side-effect function: logs anomaly status to console and appends detected anomaly payloads to the database via write_to_alerts_table()).
-
-**Workflow:**
-
-- Loads iso_forest_model.joblib and scaler.joblib into memory.
-
-- Fetches incoming raw telemetry feature vectors and process metadata.
-
-- Preprocesses data and scales the feature set while preserving the original raw metrics.
-
-- Computes decision scores and checks for anomaly classification (predict == -1).
-
-Upon anomaly detection, packages both raw (human-readable) and scaled metric payloads into the alerts table for the LLM explanation layer and dashboard.
-
-# `groq_diagnosis.py`
+# `llm_layer.py` & `rule_diagnosis.py`
+**Description:** `llm_layer.py` is the sole writer to the `diagnoses` table in `alerts.db` (`init_diagnoses_table`, `write_diagnosis`, `process_alert`, `run_llm_daemon`). For each undiagnosed alert, it correlates the top offending process with deviant kernel metrics and queries configured LLM providers (`Groq` -> `Gemini` -> local `Ollama`). When `call_llm` returns `None` (offline or unconfigured API keys), `llm_layer.py` automatically invokes `rule_diagnosis.diagnose()` against `load_all_baselines()` to populate `issue`, `cause`, `suggested_action`, and numeric `confidence` with deterministic Linux remediation steps compatible with `dashboard/data_provider.py`.
