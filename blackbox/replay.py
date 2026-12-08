@@ -156,33 +156,24 @@ def analyze_window_numpy(rows: list[dict], series_limit: int = 60) -> dict:
 
     rk = get_rust_kernel()
     if rk is not None and hasattr(rk, "blackbox_analyze_metrics_rs"):
-        nan = float("nan")
-        packed = np.empty((8, n), dtype="<f8")
-        ts_list = packed[0]
+        # Transpose once in C via float64 array (coerces None -> NaN without 14,400 NumPy __setitem__ calls)
+        row_tuples = [
+            (
+                r.get("timestamp"),
+                r.get("cpu_usage_percent"),
+                r.get("memory_percent"),
+                r.get("disk_read"),
+                r.get("swap_percent"),
+                r.get("total_processes"),
+                r.get("zombie_processes"),
+                r.get("avg_temp"),
+            )
+            for r in rows
+        ]
+        packed = np.ascontiguousarray(np.asarray(row_tuples, dtype="<f8").T)
         cpu_list = packed[1]
         mem_list = packed[2]
-        disk_list = packed[3]
         swap_list = packed[4]
-        proc_list = packed[5]
-        zom_list = packed[6]
-        temp_list = packed[7]
-        for idx, r in enumerate(rows):
-            v = r.get("timestamp")
-            ts_list[idx] = float(v) if v is not None else nan
-            v = r.get("cpu_usage_percent")
-            cpu_list[idx] = float(v) if v is not None else nan
-            v = r.get("memory_percent")
-            mem_list[idx] = float(v) if v is not None else nan
-            v = r.get("disk_read")
-            disk_list[idx] = float(v) if v is not None else nan
-            v = r.get("swap_percent")
-            swap_list[idx] = float(v) if v is not None else nan
-            v = r.get("total_processes")
-            proc_list[idx] = float(v) if v is not None else nan
-            v = r.get("zombie_processes")
-            zom_list[idx] = float(v) if v is not None else nan
-            v = r.get("avg_temp")
-            temp_list[idx] = float(v) if v is not None else nan
 
         rs_out = rk.blackbox_analyze_metrics_rs(
             n,

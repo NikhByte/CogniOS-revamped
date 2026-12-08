@@ -1251,6 +1251,15 @@ impl RustIsolationForest {
     }
 }
 
+#[inline]
+fn np_round_places(val: f64, factor: f64) -> f64 {
+    if val.is_finite() {
+        (val * factor).round_ties_even() / factor
+    } else {
+        val
+    }
+}
+
 fn bb_compute_baseline(raw: &[f64], n_base: usize, std_floor: f64, fill_with_mean: bool) -> (f64, f64, Vec<f64>) {
     let base_len = raw.len().min(n_base);
     let mut sum = 0.0_f64;
@@ -1449,10 +1458,10 @@ pub fn blackbox_analyze_metrics_rs<'py>(
                     n_rows
                 };
                 let start = n_rows - tail_n;
-                let sr_cpu: Vec<f64> = cpu_vals[start..].iter().map(|&v| round_places(v, 1)).collect();
-                let sr_mem: Vec<f64> = mem_vals[start..].iter().map(|&v| round_places(v, 1)).collect();
-                let sc_z: Vec<f64> = cpu_z[start..].iter().map(|&v| round_places(v, 2)).collect();
-                let sm_z: Vec<f64> = mem_z[start..].iter().map(|&v| round_places(v, 2)).collect();
+                let sr_cpu: Vec<f64> = cpu_vals[start..].iter().map(|&v| np_round_places(v, 10.0)).collect();
+                let sr_mem: Vec<f64> = mem_vals[start..].iter().map(|&v| np_round_places(v, 10.0)).collect();
+                let sc_z: Vec<f64> = cpu_z[start..].iter().map(|&v| np_round_places(v, 100.0)).collect();
+                let sm_z: Vec<f64> = mem_z[start..].iter().map(|&v| np_round_places(v, 100.0)).collect();
                 let mz = sc_z
                     .iter()
                     .chain(sm_z.iter())
