@@ -3,10 +3,7 @@ import math
 import os
 import sqlite3
 import sys
-import threading
 import time
-from urllib.parse import quote
-import weakref
 
 import numpy as np
 import pandas as pd
@@ -21,15 +18,12 @@ except Exception:
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config import DB_PATH, SLIDING_WIND_N
-from utils.helpers import contiguous_suffix_start_index, to_utc_epoch
+from utils.helpers import ReadOnlySqlitePool, contiguous_suffix_start_index, to_utc_epoch
 
 MAX_WINDOW_STALE_SEC = 15.0
 MAX_SESSION_GAP_SEC = 5.0
 
-_TLS = threading.local()
-_ALL_CONNS_LOCK = threading.Lock()
-_ALL_CONNS: set[sqlite3.Connection] = set()
-_CACHE_GENERATION: int = 0
+_READ_POOL = ReadOnlySqlitePool(max_handles_per_thread=4)
 _LAYOUT_CACHE: dict[tuple[str, ...], tuple] = {}
 _STRING_COL_NAMES = frozenset({"timestamp", "process_data"})
 
@@ -123,25 +117,9 @@ def _rows_to_dataframe_fast(rows: list[tuple], columns: list[str]) -> pd.DataFra
         return pd.DataFrame.from_records(rows, columns=columns)
 
 
-def _close_conn_quiet(conn: sqlite3.Connection) -> None:
-    try:
-        conn.close()
-    except Exception:
-        pass
-
-
 def close_cached_read_connections() -> None:
     """Close all cached thread-local SQLite read connections cleanly across all threads."""
-    global _CACHE_GENERATION
-    with _ALL_CONNS_LOCK:
-        _CACHE_GENERATION += 1
-        conns = list(_ALL_CONNS)
-        _ALL_CONNS.clear()
-    cache: dict | None = getattr(_TLS, "conn_cache", None)
-    if cache is not None:
-        cache.clear()
-    for c in conns:
-        _close_conn_quiet(c)
+    _READ_POOL.close_all()
 
 
 atexit.register(close_cached_read_connections)
@@ -149,64 +127,7 @@ atexit.register(close_cached_read_connections)
 
 def get_cached_read_connection(db_path: str) -> sqlite3.Connection:
     """Return a thread-local read-only SQLite connection keyed by (path, dev, ino) with generation checks."""
-    global _CACHE_GENERATION
-    cache: dict | None = getattr(_TLS, "conn_cache", None)
-    cache_gen = getattr(_TLS, "conn_cache_gen", -1)
-    if cache is None or cache_gen != _CACHE_GENERATION:
-        cache = {}
-        _TLS.conn_cache = cache
-        _TLS.conn_cache_gen = _CACHE_GENERATION
-
-    abs_path = os.path.abspath(db_path)
-    try:
-        st = os.stat(abs_path)
-        key = (abs_path, st.st_dev, st.st_ino)
-    except OSError:
-        key = (abs_path, 0, 0)
-
-    conn = cache.get(key)
-    if conn is not None:
-        return conn
-
-    # Evict stale entries for the same path or if cache exceeds 4 handles
-    stale_keys = [k for k in cache if k[0] == abs_path]
-    for sk in stale_keys:
-        old = cache.pop(sk)
-        with _ALL_CONNS_LOCK:
-            _ALL_CONNS.discard(old)
-        _close_conn_quiet(old)
-    while len(cache) >= 4:
-        oldest_key = next(iter(cache))
-        old = cache.pop(oldest_key)
-        with _ALL_CONNS_LOCK:
-            _ALL_CONNS.discard(old)
-        _close_conn_quiet(old)
-
-    if os.path.exists(abs_path):
-        uri = f"file:{quote(abs_path, safe='/')}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=10.0, check_same_thread=False)
-    else:
-        conn = sqlite3.connect(abs_path, timeout=10.0, check_same_thread=False)
-
-    cache[key] = conn
-    with _ALL_CONNS_LOCK:
-        _ALL_CONNS.add(conn)
-
-    cur_thread = threading.current_thread()
-    if cur_thread is not threading.main_thread() and not getattr(_TLS, "_finalizer_attached", False):
-        def _on_thread_exit(local_cache=cache):
-            conns_to_close = list(local_cache.values())
-            local_cache.clear()
-            with _ALL_CONNS_LOCK:
-                for c in conns_to_close:
-                    _ALL_CONNS.discard(c)
-            for c in conns_to_close:
-                _close_conn_quiet(c)
-
-        weakref.finalize(cur_thread, _on_thread_exit)
-        _TLS._finalizer_attached = True
-
-    return conn
+    return _READ_POOL.get(db_path)
 
 
 def get_window_from_db(

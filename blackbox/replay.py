@@ -5,6 +5,7 @@ from datetime import datetime
 import numpy as np
 import config
 from blackbox.recorder import get_window_rows
+from focusos.kernel import get_rust_kernel
 
 CPU_STD_FLOOR = 0.5
 DISK_STD_FLOOR = 0.5
@@ -91,6 +92,16 @@ def _pre_run_values(cond: np.ndarray, vals: np.ndarray) -> np.ndarray:
     return vals[prev_idx]
 
 
+def _array_trend(raw_arr) -> str:
+    arr = np.asarray(raw_arr, dtype=np.float64)
+    valid = arr[~np.isnan(arr)]
+    if valid.size < 2:
+        return "N/A"
+    start, end = float(valid[0]), float(valid[-1])
+    direction = "↑" if end > start + 2 else "↓" if end < start - 2 else "→ stable"
+    return f"{start:.1f}% → {end:.1f}% ({direction})"
+
+
 def analyze_window_numpy(rows: list[dict], series_limit: int = 60) -> dict:
     """
     Unified vectorized NumPy analysis computing baselines, floored standard deviations,
@@ -118,6 +129,185 @@ def analyze_window_numpy(rows: list[dict], series_limit: int = 60) -> dict:
             "chain": [],
             "timeline_text": _format_chain([]),
             "trend_summary": "No data.",
+        }
+
+    z_threshold = float(getattr(config, "BLACKBOX_Z_THRESHOLD", 2.8))
+    slope_threshold = float(getattr(config, "BLACKBOX_SLOPE_THRESHOLD", 0.003))
+    sustained_sec = float(getattr(config, "BLACKBOX_SUSTAINED_SEC", 30))
+    sustained_ratio = float(getattr(config, "BLACKBOX_SUSTAINED_RATIO", 0.6))
+    trend_window = float(getattr(config, "BLACKBOX_TREND_WINDOW", 600))
+    cpu_critical = float(getattr(config, "BLACKBOX_CPU_CRITICAL", 90.0))
+    mem_critical = float(getattr(config, "BLACKBOX_MEM_CRITICAL", 90.0))
+    zombie_limit = int(getattr(config, "BLACKBOX_ZOMBIE_LIMIT", 10))
+    temp_critical = float(getattr(config, "BLACKBOX_TEMP_CRITICAL", 85.0))
+    swap_critical = float(getattr(config, "BLACKBOX_SWAP_CRITICAL", 80.0))
+
+    time_str_cache: dict[int, str] = {}
+
+    def _fmt_time(idx: int) -> tuple[float, str]:
+        t_raw = rows[idx].get("timestamp", 0) or 0
+        if idx not in time_str_cache:
+            time_str_cache[idx] = (
+                datetime.fromtimestamp(float(t_raw)).strftime("%H:%M:%S")
+                if t_raw
+                else "??:??"
+            )
+        return float(t_raw) if t_raw else 0.0, time_str_cache[idx]
+
+    rk = get_rust_kernel()
+    if rk is not None and hasattr(rk, "blackbox_analyze_metrics_rs"):
+        nan = float("nan")
+        packed = np.empty((8, n), dtype="<f8")
+        ts_list = packed[0]
+        cpu_list = packed[1]
+        mem_list = packed[2]
+        disk_list = packed[3]
+        swap_list = packed[4]
+        proc_list = packed[5]
+        zom_list = packed[6]
+        temp_list = packed[7]
+        for idx, r in enumerate(rows):
+            v = r.get("timestamp")
+            ts_list[idx] = float(v) if v is not None else nan
+            v = r.get("cpu_usage_percent")
+            cpu_list[idx] = float(v) if v is not None else nan
+            v = r.get("memory_percent")
+            mem_list[idx] = float(v) if v is not None else nan
+            v = r.get("disk_read")
+            disk_list[idx] = float(v) if v is not None else nan
+            v = r.get("swap_percent")
+            swap_list[idx] = float(v) if v is not None else nan
+            v = r.get("total_processes")
+            proc_list[idx] = float(v) if v is not None else nan
+            v = r.get("zombie_processes")
+            zom_list[idx] = float(v) if v is not None else nan
+            v = r.get("avg_temp")
+            temp_list[idx] = float(v) if v is not None else nan
+
+        rs_out = rk.blackbox_analyze_metrics_rs(
+            n,
+            packed.tobytes(),
+            int(series_limit or 0),
+            z_threshold,
+            slope_threshold,
+            sustained_sec,
+            sustained_ratio,
+            trend_window,
+            cpu_critical,
+            mem_critical,
+            float(zombie_limit),
+            temp_critical,
+            swap_critical,
+        )
+        cpu_mean_raw = float(rs_out["cpu_mean_raw"])
+        cpu_std = float(rs_out["cpu_std"])
+        mem_mean_raw = float(rs_out["mem_mean_raw"])
+        disk_mean_raw = float(rs_out["disk_mean_raw"])
+        high_cpu_thresh = cpu_mean_raw + (z_threshold + 1.0) * cpu_std
+        tail_start = int(rs_out["tail_start"])
+        series_raw_ts = (
+            [rows[idx].get("timestamp") for idx in range(tail_start, n)]
+            if tail_start < n
+            else []
+        )
+
+        events: list[dict] = []
+        for idx, code, c_val, p_val, slope in rs_out["raw_events"]:
+            t_val, t_str = _fmt_time(idx)
+            if code == 0:
+                events.append({
+                    "time": t_str,
+                    "timestamp": t_val,
+                    "type": "cpu_spike",
+                    "detail": f"CPU spike: {p_val:.0f}% → {c_val:.0f}% (baseline {cpu_mean_raw:.0f}%)",
+                    "severity": "high" if (c_val >= cpu_critical or c_val > high_cpu_thresh) else "medium",
+                })
+            elif code == 1:
+                events.append({
+                    "time": t_str,
+                    "timestamp": t_val,
+                    "type": "memory_growth",
+                    "detail": f"Memory spike: {p_val:.0f}% → {c_val:.0f}% (baseline {mem_mean_raw:.0f}%)",
+                    "severity": "high" if c_val >= mem_critical else "medium",
+                })
+            elif code == 2:
+                events.append({
+                    "time": t_str,
+                    "timestamp": t_val,
+                    "type": "memory_leak",
+                    "detail": f"Memory slowly climbing at {slope:.4f}%/s over window — possible leak",
+                    "severity": "high",
+                })
+            elif code == 3:
+                events.append({
+                    "time": t_str,
+                    "timestamp": t_val,
+                    "type": "process_explosion",
+                    "detail": f"Process count jumped: {int(round(p_val))} → {int(round(c_val))}",
+                    "severity": "high",
+                })
+            elif code == 4:
+                events.append({
+                    "time": t_str,
+                    "timestamp": t_val,
+                    "type": "zombie_buildup",
+                    "detail": f"{int(round(c_val))} zombie processes detected",
+                    "severity": "medium",
+                })
+            elif code == 5:
+                events.append({
+                    "time": t_str,
+                    "timestamp": t_val,
+                    "type": "io_storm",
+                    "detail": f"Disk read spike: {c_val:.1f} MB/s (baseline {disk_mean_raw:.1f} MB/s)",
+                    "severity": "high",
+                })
+            elif code == 6:
+                events.append({
+                    "time": t_str,
+                    "timestamp": t_val,
+                    "type": "swap_spike",
+                    "detail": f"Swap jumped: {p_val:.0f}% → {c_val:.0f}%",
+                    "severity": "high" if c_val >= swap_critical else "medium",
+                })
+            elif code == 7:
+                events.append({
+                    "time": t_str,
+                    "timestamp": t_val,
+                    "type": "thermal_spike",
+                    "detail": f"Thermal critical: {c_val:.1f}°C (limit {temp_critical:.0f}°C)",
+                    "severity": "high",
+                })
+
+        if len(events) > 1:
+            events.sort(key=lambda e: e.get("timestamp", 0))
+        chain = _build_chain(events, min_gap_sec=max(1.0, sustained_sec))
+        trend_summary = (
+            f"CPU: {_array_trend(cpu_list)} | "
+            f"Memory: {_array_trend(mem_list)} | "
+            f"Swap: {_array_trend(swap_list)} | "
+            f"Load avg: {rows[-1].get('load_avg1', 'N/A')}"
+        )
+        return {
+            "total_rows": n,
+            "cpu_baseline": rs_out["cpu_baseline"],
+            "cpu_std": rs_out["cpu_std"],
+            "mem_baseline": rs_out["mem_baseline"],
+            "mem_std": rs_out["mem_std"],
+            "disk_baseline": rs_out["disk_baseline"],
+            "disk_std": rs_out["disk_std"],
+            "swap_baseline": rs_out["swap_baseline"],
+            "swap_std": rs_out["swap_std"],
+            "series_raw_ts": series_raw_ts,
+            "raw_cpu": rs_out["raw_cpu"],
+            "raw_mem": rs_out["raw_mem"],
+            "z_scores": rs_out["z_scores"],
+            "mem_z_scores": rs_out["mem_z_scores"],
+            "max_z": rs_out["max_z"],
+            "events": events,
+            "chain": chain,
+            "timeline_text": _format_chain(chain),
+            "trend_summary": trend_summary,
         }
 
     raw_ts = _extract_float_array(rows, "timestamp")
@@ -165,32 +355,8 @@ def analyze_window_numpy(rows: list[dict], series_limit: int = 60) -> dict:
         series_mem_z = []
         max_z = 0.0
 
-    # Dynamic config thresholds
-    z_threshold = float(getattr(config, "BLACKBOX_Z_THRESHOLD", 2.8))
-    slope_threshold = float(getattr(config, "BLACKBOX_SLOPE_THRESHOLD", 0.003))
-    sustained_sec = float(getattr(config, "BLACKBOX_SUSTAINED_SEC", 30))
-    sustained_ratio = float(getattr(config, "BLACKBOX_SUSTAINED_RATIO", 0.6))
-    trend_window = float(getattr(config, "BLACKBOX_TREND_WINDOW", 600))
-    cpu_critical = float(getattr(config, "BLACKBOX_CPU_CRITICAL", 90.0))
-    mem_critical = float(getattr(config, "BLACKBOX_MEM_CRITICAL", 90.0))
-    zombie_limit = int(getattr(config, "BLACKBOX_ZOMBIE_LIMIT", 10))
-    temp_critical = float(getattr(config, "BLACKBOX_TEMP_CRITICAL", 85.0))
-    swap_critical = float(getattr(config, "BLACKBOX_SWAP_CRITICAL", 80.0))
-
     events: list[dict] = []
     if n >= 10:
-        time_str_cache: dict[int, str] = {}
-
-        def _fmt_time(idx: int) -> tuple[float, str]:
-            t_raw = rows[idx].get("timestamp", 0) or 0
-            if idx not in time_str_cache:
-                time_str_cache[idx] = (
-                    datetime.fromtimestamp(float(t_raw)).strftime("%H:%M:%S")
-                    if t_raw
-                    else "??:??"
-                )
-            return float(t_raw) if t_raw else 0.0, time_str_cache[idx]
-
         # 1. CPU spike (vectorized Z-score / critical threshold + sustained ratio)
         cpu_cond = (cpu_z > z_threshold) | (cpu_vals >= cpu_critical)
         cpu_cond[0] = False
@@ -365,14 +531,6 @@ def analyze_window_numpy(rows: list[dict], series_limit: int = 60) -> dict:
     chain = _build_chain(events, min_gap_sec=max(1.0, sustained_sec))
 
     # Vectorized trend summary from extracted arrays
-    def _array_trend(raw_arr: np.ndarray) -> str:
-        valid = raw_arr[~np.isnan(raw_arr)]
-        if valid.size < 2:
-            return "N/A"
-        start, end = float(valid[0]), float(valid[-1])
-        direction = "↑" if end > start + 2 else "↓" if end < start - 2 else "→ stable"
-        return f"{start:.1f}% → {end:.1f}% ({direction})"
-
     trend_summary = (
         f"CPU: {_array_trend(raw_cpu)} | "
         f"Memory: {_array_trend(raw_mem)} | "

@@ -45,7 +45,7 @@ from focusos.policy import get_policy
 from focusos.optimisation import apply_policy, restore_workload_state
 from focusos.models.classifier import predict_live_workload
 
-_current_doctor_workload = {"id": 2, "confidence": 0.85}
+_current_doctor_workload = {"id": 0, "confidence": 0.0}
 
 def _get_workload_for_doctor():
     return _current_doctor_workload["id"], _current_doctor_workload["confidence"]
@@ -277,6 +277,7 @@ def run_rule_engine_loop(stop_event, publisher=None, eval_interval: float = 2.0)
 
             cycle_start = time.monotonic()
             try:
+                config.reload_config_overrides_if_changed()
                 contention_threshold = float(getattr(config, "RULE_SYSTEM_CPU_CONTENTION", 35.0))
                 # If synthetic simulation mode is active, do not overwrite simulated workload state
                 sim_file = os.path.join(BASE_DIR, "simulation_state.json")
@@ -331,13 +332,19 @@ def run_rule_engine_loop(stop_event, publisher=None, eval_interval: float = 2.0)
                 )
                 state = state_manager.update(scores, sys_metrics_norm, ml_inference=ml_result)
 
-                # Dynamically sync FocusOS detected workload to OS Doctor anomaly baseline
+                # Dynamically sync confirmed FocusOS workload to OS Doctor anomaly baseline
                 wl_map = {
                     "IDLE": 0, "BROWSING": 1, "CODING": 2, "COMPILATION": 2,
                     "MEDIA_PROCESSING": 2, "GAMING": 3, "VIDEO_CALL": 1,
                 }
-                _current_doctor_workload["id"] = wl_map.get(state.get("workload", "").upper(), 2)
-                _current_doctor_workload["confidence"] = float(state.get("ml_confidence", 0.85) or 0.85)
+                cur_state = state.get("state")
+                if cur_state in (WorkloadState.CONFIRMED, WorkloadState.OPTIMIZED, WorkloadState.IDLE):
+                    _current_doctor_workload["id"] = wl_map.get(state.get("workload", "").upper(), 0)
+                    raw_conf = state.get("ml_confidence", 0.0)
+                    conf_val = float(raw_conf) if raw_conf is not None else 0.0
+                    _current_doctor_workload["confidence"] = conf_val
+                else:
+                    _current_doctor_workload["confidence"] = 0.0
 
                 # Persist telemetry event snapshot
                 db.write_workload_event(

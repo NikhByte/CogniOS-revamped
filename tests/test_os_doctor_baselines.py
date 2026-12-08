@@ -389,6 +389,10 @@ class TestOSDoctorBaselines(unittest.TestCase):
             for feat, fault_value in PREVIOUSLY_BLIND_LINUX_FEATURES.items():
                 fault_row = dict(clean_median)
                 fault_row[feat] = fault_value
+                if feat == "cpu_frequency_deviation":
+                    # Frequency drops are pathological only under active CPU demand / thermal contention
+                    # (low-load idle downclocking with 0 thermal events is normal DVFS power saving).
+                    fault_row["cpu_usage_percent"] = max(float(fault_row.get("cpu_usage_percent", 0.0)), 60.0)
                 fault_df = pd.DataFrame([fault_row], columns=ML_FEATURES)
                 res = evaluate_anomaly_tick(
                     raw_df=fault_df,

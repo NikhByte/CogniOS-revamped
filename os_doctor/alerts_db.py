@@ -45,15 +45,19 @@ def init_alerts_db(conn=None):
         conn = create_connection(ALERTS_DB_PATH)
         should_close = True
 
-    conn.execute(f'''
-        CREATE TABLE IF NOT EXISTS {ALERTS_TABLE_NAME} (
-            id        INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp REAL NOT NULL,
-            metadata  TEXT NOT NULL,
-            data      TEXT NOT NULL
-        )
-    ''')
-    conn.commit()
+    try:
+        conn.execute(f'''
+            CREATE TABLE IF NOT EXISTS {ALERTS_TABLE_NAME} (
+                id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp REAL NOT NULL,
+                metadata  TEXT NOT NULL,
+                data      TEXT NOT NULL
+            )
+        ''')
+        conn.commit()
+    finally:
+        if should_close:
+            conn.close()
 
 def write_to_alerts_table(data, metadata):
     """
