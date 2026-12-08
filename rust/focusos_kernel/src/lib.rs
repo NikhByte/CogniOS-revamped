@@ -228,17 +228,28 @@ fn is_protected_internal(proc_name: &str) -> bool {
     if proc_name.is_empty() {
         return true;
     }
-    let name_lower = normalize_proc_name(proc_name);
-    if name_lower.is_empty() {
+    let raw_lower = proc_name.trim().to_ascii_lowercase();
+    if raw_lower.is_empty() {
         return true;
     }
-    if name_lower.starts_with("kworker")
+    if raw_lower.starts_with("kworker")
+        || raw_lower.starts_with("rcu")
+        || raw_lower.starts_with("mt76")
+    {
+        return true;
+    }
+    let name_lower = match raw_lower.rsplit_once('/') {
+        Some((_, base)) => base,
+        None => raw_lower.as_str(),
+    };
+    if name_lower.is_empty()
+        || name_lower.starts_with("kworker")
         || name_lower.starts_with("rcu")
         || name_lower.starts_with("mt76")
     {
         return true;
     }
-    PROTECTED_REGEX_SET.is_match(&name_lower)
+    PROTECTED_REGEX_SET.is_match(name_lower)
 }
 
 #[pyfunction]
