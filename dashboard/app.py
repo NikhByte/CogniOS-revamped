@@ -12,14 +12,6 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 import streamlit as st
-
-st.set_page_config(
-    page_title="CogniOS — System Observability & AI Diagnostics",
-    page_icon="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/svgs/solid/terminal.svg",
-    layout="wide",
-    initial_sidebar_state="expanded"
-)
-
 import time
 import dashboard.data_provider as dp
 from dashboard.views import system_overview, focusos_view, blackbox_view, os_doctor_view
@@ -1311,12 +1303,6 @@ _DASHBOARD_CSS = """
 
 
 def main():
-    try:
-        from check_requirements import ensure_requirements
-        ensure_requirements(auto_install=True, quiet=True)
-    except Exception:
-        pass
-
     st.set_page_config(
         page_title="CogniOS — System Observability & AI Diagnostics",
         page_icon="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/svgs/solid/terminal.svg",
