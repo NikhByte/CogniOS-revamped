@@ -146,6 +146,9 @@ class ProcessMonitor:
         self.total_cores = total_cores or multiprocessing.cpu_count() or 1
         self._tracked: Dict[Tuple[int, float], ProcessTracker] = {}
         self._last_sample_time: float = 0.0
+        self._last_results: List[dict] = []
+        self._last_all_candidates: List[dict] = []
+        self._last_results_complete: bool = False
         self._total_system_ram: int = 1
 
         try:
@@ -172,6 +175,27 @@ class ProcessMonitor:
                     time.sleep(min_interval_sec)
                 mono_now = time.monotonic()
                 iso_now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+            elif 0.0 <= dt_since_last < min_interval_sec and self._last_results:
+                if top_n is not None and len(self._last_results) >= top_n:
+                    return list(self._last_results[:top_n])
+                if top_n is None:
+                    if self._last_results_complete:
+                        return list(self._last_results)
+                    if self._last_all_candidates:
+                        by_pid = {item["pid"]: item for item in self._last_results}
+                        merged = []
+                        default_aff = list(range(self.total_cores))
+                        for cand in self._last_all_candidates:
+                            enriched = by_pid.get(cand["pid"])
+                            if enriched is not None:
+                                merged.append(enriched)
+                            else:
+                                item = dict(cand)
+                                item.setdefault("nice", 0)
+                                item.setdefault("affinity", list(default_aff))
+                                item.setdefault("num_threads", 1)
+                                merged.append(item)
+                        return merged
 
             self._last_sample_time = mono_now
             seen_keys = set()
@@ -247,6 +271,7 @@ class ProcessMonitor:
                     self._tracked.pop(stale_key, None)
 
             candidates.sort(key=lambda item: (item[0]["cpu"], item[0]["ram"]), reverse=True)
+            self._last_all_candidates = [item[0] for item in candidates]
             selected = candidates[:top_n] if top_n else candidates
 
             results: List[dict] = []
@@ -267,7 +292,9 @@ class ProcessMonitor:
                         entry["num_threads"] = 1
                 results.append(entry)
 
-            return results
+            self._last_results = results
+            self._last_results_complete = (top_n is None or len(candidates) <= len(results))
+            return list(results)
 
     def _prime_trackers(self, psutil):
         """Discovers current running processes and establishes initial CPU time baselines."""

@@ -91,6 +91,8 @@ def render_config_dialog():
                 "GROQ_API_KEY": api_key.strip(),
             }
             config.save_config_overrides(updates)
+            if hasattr(dp, "clear_dashboard_caches"):
+                dp.clear_dashboard_caches()
             st.session_state["active_dialog"] = None
             st.toast("Configuration saved successfully!", icon="✅")
             st.rerun()

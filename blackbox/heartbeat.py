@@ -2,8 +2,11 @@
 import sqlite3
 import time
 import subprocess
+import config
 from config import BLACKBOX_CRASH_GAP_SEC
 from blackbox.recorder import _get_lock, _noop_ctx
+
+_INIT_CRASH_GAP_SEC = BLACKBOX_CRASH_GAP_SEC
 
 
 JOURNALCTL_TIMEOUT_SEC = 5
@@ -75,7 +78,12 @@ def check_crash_on_startup(conn: sqlite3.Connection) -> tuple[bool, float]:
     if graceful:
         return False, gap
 
-    return gap > BLACKBOX_CRASH_GAP_SEC, gap
+    crash_gap_sec = (
+        BLACKBOX_CRASH_GAP_SEC
+        if BLACKBOX_CRASH_GAP_SEC != _INIT_CRASH_GAP_SEC
+        else getattr(config, "BLACKBOX_CRASH_GAP_SEC", BLACKBOX_CRASH_GAP_SEC)
+    )
+    return gap > float(crash_gap_sec), gap
 
 
 def detect_crash_via_systemd() -> bool:
