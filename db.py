@@ -416,3 +416,21 @@ def write_optimization_event(conn, timestamp, pid, process_name, workload, actio
     """, (timestamp, pid, process_name, workload, action, old_value, new_value, reason, int(success)))
     conn.commit()
 
+
+def write_optimization_events_batch(conn, rows):
+    """Writes multiple optimization action logs to optimization_events in a single SQLite commit."""
+    if not rows:
+        return
+    conn.executemany(
+        """
+        INSERT INTO optimization_events (
+            timestamp, pid, process_name, workload, action, old_value, new_value, reason, success
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            (ts, pid, pname, wl, act, old_v, new_v, reason, int(succ))
+            for ts, pid, pname, wl, act, old_v, new_v, reason, succ in rows
+        ],
+    )
+    conn.commit()
+

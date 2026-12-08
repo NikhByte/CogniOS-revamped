@@ -1,9 +1,12 @@
 import atexit
+import math
 import os
 import sqlite3
 import sys
 import threading
 import time
+from urllib.parse import quote
+import weakref
 
 import numpy as np
 import pandas as pd
@@ -26,8 +29,50 @@ MAX_SESSION_GAP_SEC = 5.0
 _TLS = threading.local()
 _ALL_CONNS_LOCK = threading.Lock()
 _ALL_CONNS: set[sqlite3.Connection] = set()
+_CACHE_GENERATION: int = 0
 _LAYOUT_CACHE: dict[tuple[str, ...], tuple] = {}
 _STRING_COL_NAMES = frozenset({"timestamp", "process_data"})
+
+MONOTONIC_FEATURE_COUNTERS = (
+    "net_bytes_sent",
+    "net_bytes_recv",
+    "net_bytes_received",
+    "cpu_ctx_switches",
+    "cpu_user_time",
+    "cpu_system_time",
+)
+
+
+def contiguous_counter_cut_index(series_list, stop_idx: int = 0) -> int:
+    """
+    Scan cumulative kernel counter series backwards and return the start index
+    past the latest counter rollback (including rollbacks bridged across None/NaN rows).
+    """
+    cut_idx = max(0, int(stop_idx))
+    isfinite = math.isfinite
+    for vals in series_list:
+        n_rows = len(vals)
+        if n_rows <= 1 or cut_idx >= n_rows - 1:
+            continue
+        last_finite_val = None
+        last_finite_idx = -1
+        bound = max(0, cut_idx)
+        for i in range(n_rows - 1, bound - 1, -1):
+            raw = vals[i]
+            if raw is None:
+                continue
+            try:
+                v = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if not isfinite(v):
+                continue
+            if last_finite_val is not None and last_finite_val < v - 1e-9:
+                cut_idx = max(cut_idx, last_finite_idx)
+                break
+            last_finite_val = v
+            last_finite_idx = i
+    return cut_idx
 
 
 def _rows_to_dataframe_fast(rows: list[tuple], columns: list[str]) -> pd.DataFrame:
@@ -78,30 +123,39 @@ def _rows_to_dataframe_fast(rows: list[tuple], columns: list[str]) -> pd.DataFra
         return pd.DataFrame.from_records(rows, columns=columns)
 
 
+def _close_conn_quiet(conn: sqlite3.Connection) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
 def close_cached_read_connections() -> None:
-    """Close all cached thread-local SQLite read connections cleanly."""
+    """Close all cached thread-local SQLite read connections cleanly across all threads."""
+    global _CACHE_GENERATION
+    with _ALL_CONNS_LOCK:
+        _CACHE_GENERATION += 1
+        conns = list(_ALL_CONNS)
+        _ALL_CONNS.clear()
     cache: dict | None = getattr(_TLS, "conn_cache", None)
     if cache is not None:
         cache.clear()
-    with _ALL_CONNS_LOCK:
-        conns = list(_ALL_CONNS)
-        _ALL_CONNS.clear()
     for c in conns:
-        try:
-            c.close()
-        except Exception:
-            pass
+        _close_conn_quiet(c)
 
 
 atexit.register(close_cached_read_connections)
 
 
 def get_cached_read_connection(db_path: str) -> sqlite3.Connection:
-    """Return a thread-local SQLite connection keyed by (path, dev, ino) with bounded cache."""
-    cache: dict = getattr(_TLS, "conn_cache", None)
-    if cache is None:
+    """Return a thread-local read-only SQLite connection keyed by (path, dev, ino) with generation checks."""
+    global _CACHE_GENERATION
+    cache: dict | None = getattr(_TLS, "conn_cache", None)
+    cache_gen = getattr(_TLS, "conn_cache_gen", -1)
+    if cache is None or cache_gen != _CACHE_GENERATION:
         cache = {}
         _TLS.conn_cache = cache
+        _TLS.conn_cache_gen = _CACHE_GENERATION
 
     abs_path = os.path.abspath(db_path)
     try:
@@ -120,24 +174,38 @@ def get_cached_read_connection(db_path: str) -> sqlite3.Connection:
         old = cache.pop(sk)
         with _ALL_CONNS_LOCK:
             _ALL_CONNS.discard(old)
-        try:
-            old.close()
-        except Exception:
-            pass
+        _close_conn_quiet(old)
     while len(cache) >= 4:
         oldest_key = next(iter(cache))
         old = cache.pop(oldest_key)
         with _ALL_CONNS_LOCK:
             _ALL_CONNS.discard(old)
-        try:
-            old.close()
-        except Exception:
-            pass
+        _close_conn_quiet(old)
 
-    conn = sqlite3.connect(abs_path, timeout=10.0)
+    if os.path.exists(abs_path):
+        uri = f"file:{quote(abs_path, safe='/')}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=10.0, check_same_thread=False)
+    else:
+        conn = sqlite3.connect(abs_path, timeout=10.0, check_same_thread=False)
+
     cache[key] = conn
     with _ALL_CONNS_LOCK:
         _ALL_CONNS.add(conn)
+
+    cur_thread = threading.current_thread()
+    if cur_thread is not threading.main_thread() and not getattr(_TLS, "_finalizer_attached", False):
+        def _on_thread_exit(local_cache=cache):
+            conns_to_close = list(local_cache.values())
+            local_cache.clear()
+            with _ALL_CONNS_LOCK:
+                for c in conns_to_close:
+                    _ALL_CONNS.discard(c)
+            for c in conns_to_close:
+                _close_conn_quiet(c)
+
+        weakref.finalize(cur_thread, _on_thread_exit)
+        _TLS._finalizer_attached = True
+
     return conn
 
 
@@ -183,12 +251,34 @@ def get_window_from_db(
                 return None
 
             start_idx = contiguous_suffix_start_index(epochs, max_gap_sec=max_gap_sec)
+            if start_idx < len(rows):
+                col_idx_map = {name: i for i, name in enumerate(columns)}
+                counter_series = [
+                    [r[col_idx_map[cname]] for r in rows]
+                    for cname in MONOTONIC_FEATURE_COUNTERS
+                    if cname in col_idx_map
+                ]
+                if counter_series:
+                    start_idx = max(start_idx, contiguous_counter_cut_index(counter_series, stop_idx=start_idx))
             if start_idx >= len(rows):
                 return None
             if start_idx > 0:
                 rows = rows[start_idx:]
                 epochs = epochs[start_idx:]
             parsed_epochs = epochs
+        else:
+            col_idx_map = {name: i for i, name in enumerate(columns)}
+            counter_series = [
+                [r[col_idx_map[cname]] for r in rows]
+                for cname in MONOTONIC_FEATURE_COUNTERS
+                if cname in col_idx_map
+            ]
+            if counter_series:
+                start_idx = contiguous_counter_cut_index(counter_series, stop_idx=0)
+                if start_idx >= len(rows):
+                    return None
+                if start_idx > 0:
+                    rows = rows[start_idx:]
 
         df = _rows_to_dataframe_fast(rows, columns)
         if parsed_epochs is not None:

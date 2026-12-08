@@ -1,5 +1,6 @@
 """Daemon entry point for CogniOS — runs Layer 1 and Layer 2 collection concurrently."""
 import ctypes
+import math
 import os
 import sys
 import time
@@ -48,6 +49,18 @@ _current_doctor_workload = {"id": 2, "confidence": 0.85}
 
 def _get_workload_for_doctor():
     return _current_doctor_workload["id"], _current_doctor_workload["confidence"]
+
+
+def _sanitize_json_payload(obj):
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, list):
+        return [_sanitize_json_payload(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [_sanitize_json_payload(v) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_payload(v) for k, v in obj.items()}
+    return obj
 
 
 def _humanize_duration(seconds):
@@ -150,7 +163,7 @@ def run_layer1_loop(stop_event, publisher=None):
                     metrics['net_packets_received'],
                     metrics['net_errs'],
                     metrics['net_drops'],
-                    json.dumps(metrics['process_data']),
+                    json.dumps(_sanitize_json_payload(metrics['process_data']), allow_nan=False),
                     sum(metrics['num_threads']) if isinstance(metrics.get('num_threads'), list) else int(metrics.get('num_threads') or 0),
                     # OS Doctor columns + udp_tcp_ratio, passed by name
                     **{col: metrics.get(col) for col in list(LAYER1_NEW_COLUMNS) + ['udp_tcp_ratio']}
@@ -381,6 +394,10 @@ def run_rule_engine_loop(stop_event, publisher=None, eval_interval: float = 2.0)
         logger.error(f"Fatal error initializing Rule Engine loop: {e}")
     finally:
         if conn:
+            try:
+                restore_workload_state(conn)
+            except Exception as e:
+                logger.warning(f"Error restoring workload state during shutdown: {e}")
             conn.close()
         logger.info("Stopping FocusOS Rule Engine loop.")
 

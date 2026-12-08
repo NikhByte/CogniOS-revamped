@@ -2,63 +2,28 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 
 from focusos.kernel import get_rust_kernel
 
-ALL_WORKLOAD_CLASSES = (
-    "IDLE",
-    "CODING",
-    "BROWSING",
-    "VIDEO_CALL",
-    "COMPILATION",
-    "GAMING",
-    "MEDIA_PROCESSING",
-)
+_VOCAB_JSON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "process_vocab.json")
+with open(_VOCAB_JSON_PATH, "r", encoding="utf-8") as _vf:
+    _VOCAB_DATA = json.load(_vf)
+
+ALL_WORKLOAD_CLASSES = tuple(_VOCAB_DATA["all_workload_classes"])
 
 WORKLOAD_BUCKETS = {
-    "COMPILATION": {
-        "gcc", "g++", "cc1", "cc1plus", "clang", "clang++",
-        "make", "cmake", "ninja", "rustc", "cargo", "javac",
-        "ld", "as", "collect2", "mvn", "gradle", "go"
-    },
-    "CODING": {
-        "code", "code-insiders", "cursor", "pycharm", "idea",
-        "sublime_text", "sublime", "vim", "nvim", "emacs",
-        "gedit", "kate", "antigravity-ide", "antigravity",
-        "python", "python3", "node", "npm", "yarn", "git",
-        "bash", "zsh", "fish", "rust-analyzer", "gopls", "pytest",
-        "agy", "terminal", "gnome-terminal", "gnome-terminal-server",
-        "alacritty", "kitty", "wezterm", "tmux"
-    },
-    "BROWSING": {
-        "chrome", "chromium", "google-chrome", "google-chrome-stable",
-        "firefox", "brave", "msedge", "opera", "vivaldi", "epiphany"
-    },
-    "VIDEO_CALL": {
-        "zoom", "teams", "discord", "meet", "slack",
-        "skype", "webex", "telegram"
-    },
-    "GAMING": {
-        "steam", "csgo", "dota2", "hl2_linux", "minecraft",
-        "lutris", "wine", "proton"
-    },
-    "MEDIA_PROCESSING": {
-        "ffmpeg", "handbrake", "blender", "kdenlive",
-        "obs", "vlc"
-    },
+    bucket: set(tokens)
+    for bucket, tokens in _VOCAB_DATA["buckets"].items()
 }
 
 # Critical system/session processes that must NEVER be modified by optimization
-PROTECTED_NAMES = {
-    "systemd", "init", "kthreadd", "migration", "ksoftirqd", "kworker",
-    "rcu_sched", "rcu_preempt", "rcu", "watchdog", "kdevtmpfs", "xorg", "pipewire", "pulseaudio",
-    "gnome-shell", "plasmashell", "sddm", "lightdm", "gdm", "wayland",
-    "dbus-daemon", "networkmanager", "wireplumber", "mutter", "systemd-resolved",
-    "systemd-udevd", "systemd-journald", "polkitd", "accounts-daemon", "irqbalance",
-    "mutter-x11-frames", "upowerd"
-}
+PROTECTED_NAMES = set(_VOCAB_DATA["protected"])
+PROTECTED_PREFIXES = tuple(_VOCAB_DATA["protected_prefixes"])
+NON_BUCKET_BINARIES = tuple(_VOCAB_DATA["non_bucket_binaries"])
+FEATURE_TOKENS = _VOCAB_DATA["feature_tokens"]
 
 _COMPILED_BUCKET_PATTERNS: list[tuple[str, re.Pattern]] = [
     (
@@ -73,13 +38,21 @@ _COMPILED_PROTECTED_PATTERN: re.Pattern = re.compile(
 )
 
 
+def _is_dynamic_linker_or_excluded(name_lower: str) -> bool:
+    if any(name_lower.startswith(prefix) for prefix in NON_BUCKET_BINARIES):
+        return True
+    if name_lower.startswith("ld-") and ".so" in name_lower:
+        return True
+    return False
+
+
 def match_process_to_bucket_py(proc_name: str) -> str | None:
     """Pure-Python reference implementation of delimited token / word-boundary matching."""
     if not proc_name or not isinstance(proc_name, str):
         return None
 
     name_lower = os.path.basename(proc_name.strip().lower())
-    if not name_lower:
+    if not name_lower or _is_dynamic_linker_or_excluded(name_lower):
         return None
 
     for bucket, pattern in _COMPILED_BUCKET_PATTERNS:
@@ -115,13 +88,13 @@ def is_protected_process_py(proc_name: str) -> bool:
     raw_lower = proc_name.strip().lower()
     if not raw_lower:
         return True
-    if raw_lower.startswith(("kworker", "rcu", "mt76")):
+    if raw_lower.startswith(PROTECTED_PREFIXES):
         return True
 
     name_lower = os.path.basename(raw_lower)
     if not name_lower:
         return True
-    if name_lower.startswith(("kworker", "rcu", "mt76")):
+    if name_lower.startswith(PROTECTED_PREFIXES):
         return True
 
     return bool(_COMPILED_PROTECTED_PATTERN.search(name_lower))
