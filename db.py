@@ -1,6 +1,5 @@
 """Shared database schema and read/write interface."""
 from datetime import datetime, timezone
-import json
 import sqlite3
 import time
 import config
@@ -130,48 +129,6 @@ def write_layer2(conn, top_cpu, top_mem):
     conn.execute(f"INSERT INTO layer2_proc VALUES (NULL, {placeholders})", values)
     _prune_layer2_records(conn, latest_timestamp=now_ts, now=now_ts)
     conn.commit()
-
-def init_db():
-    """Initializes the unified process_snapshot table for Layer 2 telemetry."""
-    conn = None
-    try:
-        conn = sqlite3.connect(DB_PATH, timeout=10.0)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS process_snapshot (
-                id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp           REAL    NOT NULL,
-                top_cpu_processes   TEXT    NOT NULL,
-                top_ram_processes   TEXT    NOT NULL
-            )
-        """)
-        conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_snapshot_ts
-            ON process_snapshot (timestamp)
-        """)
-        conn.commit()
-    finally:
-        if conn is not None:
-            conn.close()
-
-
-def insert_process_snapshot(top_cpu, top_ram):
-    """Writes one unified row per 5-second poll — timestamp + two compact JSON arrays."""
-    row = (
-        time.time(),
-        json.dumps(top_cpu, separators=(',', ':')),
-        json.dumps(top_ram, separators=(',', ':'))
-    )
-    conn = None
-    try:
-        conn = sqlite3.connect(DB_PATH, timeout=10.0)
-        conn.execute(
-            "INSERT INTO process_snapshot (timestamp, top_cpu_processes, top_ram_processes) VALUES (?, ?, ?)",
-            row
-        )
-        conn.commit()
-    finally:
-        if conn is not None:
-            conn.close()
 
 # layer 2 db code ends here
 

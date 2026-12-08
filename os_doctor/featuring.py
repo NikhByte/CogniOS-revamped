@@ -897,6 +897,31 @@ def _extract_active_payload(
     return ml_features_df, metadata, None
 
 
+def _has_warmed_up_session(
+    db_path,
+    *,
+    min_sys_rows: int = 120,
+    min_proc_rows: int = 24,
+    now=None,
+) -> bool:
+    """Return True when the active telemetry session satisfies Layer 1 and Layer 2 warm-up counts."""
+    try:
+        row_count_layer1, row_count_layer2 = _count_active_session_rows(
+            db_path,
+            min_sys_rows=min_sys_rows,
+            min_proc_rows=min_proc_rows,
+            now=now,
+        )
+        if row_count_layer1 < min_sys_rows or row_count_layer2 < min_proc_rows:
+            print(f"Pipeline Warm-up Phase: {row_count_layer1}/{min_sys_rows} records collected. Skipping tick.")
+            print(f"Pipeline Warm-up Phase: {row_count_layer2}/{min_proc_rows} records collected. Skipping tick.")
+            return False
+        return True
+    except sqlite3.Error as e:
+        print(f"Database error during warm-up check: {e}")
+        return False
+
+
 def get_inference_payload_predict(db_path, scaler=None, now=None):
     """
     Centralized orchestration function called by the main daemon loop.
