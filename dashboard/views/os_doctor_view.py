@@ -88,7 +88,7 @@ def render():
             height=190,
             margin=dict(l=15, r=15, t=15, b=5)
         )
-        st.plotly_chart(fig, use_container_width=True, config={'displayModeBar': False, 'responsive': True})
+        st.plotly_chart(fig, width="stretch", config={'displayModeBar': False, 'responsive': True})
 
         st.html(f"""
                     </div>

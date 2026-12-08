@@ -1,8 +1,8 @@
 """
-CogniOS - Automatic Dependency Checker and Graceful Installer.
+CogniOS - Automatic Dependency Checker and .venv Installer.
 
-Checks required packages against requirements.txt (or standard spec)
-and gracefully downloads/installs any missing modules automatically.
+Checks required packages directly against requirements.txt and installs
+missing modules strictly inside the project's .venv virtual environment.
 """
 
 import sys
@@ -14,7 +14,6 @@ import importlib.util
 PACKAGE_TO_MODULE_MAP = {
     "scikit-learn": "sklearn",
     "python-dotenv": "dotenv",
-    "streamlit-autorefresh": "streamlit_autorefresh",
     "pyside6": "PySide6",
     "umap-learn": "umap",
     "google-genai": "google.genai",
@@ -71,37 +70,19 @@ def get_requirements_filepath() -> str:
 
 
 def parse_requirements(req_file: str = None) -> list[str]:
-    """Parse requirement lines from requirements.txt file."""
+    """Parse requirement lines directly from requirements.txt."""
     if req_file is None:
         req_file = get_requirements_filepath()
 
+    if not os.path.isfile(req_file):
+        return []
+
     requirements = []
-    if os.path.isfile(req_file):
-        with open(req_file, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#"):
-                    requirements.append(line)
-    else:
-        requirements = [
-            "psutil>=7.0.0",
-            "numpy>=1.26.0",
-            "pandas>=2.2.0",
-            "scikit-learn>=1.4.0",
-            "joblib>=1.4.0",
-            "xgboost>=2.0.0",
-            "sqlalchemy>=2.0.0",
-            "google-genai>=2.16.0",
-            "groq>=1.6.0",
-            "requests>=2.31.0",
-            "python-dotenv>=1.0.0",
-            "streamlit>=1.35.0",
-            "streamlit-autorefresh>=1.0.1",
-            "plotly>=5.20.0",
-            "matplotlib>=3.8.0",
-            "seaborn>=0.13.0",
-            "umap-learn>=0.5.5",
-        ]
+    with open(req_file, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.split("#", 1)[0].strip()
+            if line:
+                requirements.append(line)
     return requirements
 
 
@@ -125,18 +106,40 @@ def check_missing_packages(req_file: str = None) -> list[tuple[str, str]]:
     return missing
 
 
+def _print_setup_instructions(req_file: str | None = None) -> None:
+    """Print manual .venv creation and dependency installation instructions."""
+    base_dir = get_base_dir()
+    venv_dir = os.path.join(base_dir, ".venv")
+    if sys.platform == "win32":
+        venv_py_cmd = os.path.join(venv_dir, "Scripts", "python.exe")
+        py_cmd = "python"
+    else:
+        venv_py_cmd = os.path.join(venv_dir, "bin", "python")
+        py_cmd = "python3"
+    manifest_path = req_file or get_requirements_filepath()
+    print(
+        "\n[!] CogniOS requires a dedicated .venv environment with requirements.txt installed.\n"
+        "    Set up the virtual environment manually:\n"
+        f"      {py_cmd} -m venv {venv_dir}\n"
+        f"      {venv_py_cmd} -m pip install -r {manifest_path}"
+    )
+
+
 def install_packages(packages: list[str]) -> bool:
-    """Gracefully install missing packages using pip with venv/system fallback."""
+    """Install missing packages strictly inside the project's .venv environment."""
     if not packages:
         return True
 
     venv_py = get_venv_python()
-    python_bin = venv_py if venv_py else sys.executable
+    if not venv_py:
+        print("[!] Dedicated .venv virtual environment not found; refusing to modify system Python packages.")
+        _print_setup_instructions()
+        return False
 
     print(f"\n[CogniOS Dependency Manager] Installing missing package(s): {', '.join(packages)}...")
-    print(f"[i] Using Python executable: {python_bin}")
+    print(f"[i] Using .venv Python executable: {venv_py}")
 
-    cmd = [python_bin, "-m", "pip", "install"] + packages
+    cmd = [venv_py, "-m", "pip", "install"] + packages
 
     try:
         process = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -144,30 +147,26 @@ def install_packages(packages: list[str]) -> bool:
             print(f"[✔] Successfully installed: {', '.join(packages)}")
             return True
 
-        # If system python fails due to externally-managed-environment (PEP 668), try with --break-system-packages or user flag
-        if "externally-managed-environment" in process.stderr:
-            print("[i] Retrying installation with --break-system-packages for system Python...")
-            cmd_fallback = [python_bin, "-m", "pip", "install", "--break-system-packages"] + packages
-            process_fb = subprocess.run(cmd_fallback, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            if process_fb.returncode == 0:
-                print(f"[✔] Successfully installed: {', '.join(packages)}")
-                return True
-            else:
-                print(f"[!] Fallback pip install error:\n{process_fb.stderr}")
-                return False
-
-        print(f"[!] Warning: pip installation failed:\n{process.stderr}")
+        print(f"[!] Warning: .venv pip installation failed:\n{process.stderr}")
+        _print_setup_instructions()
         return False
     except Exception as e:
         print(f"[!] Error executing pip install: {e}")
+        _print_setup_instructions()
         return False
 
 
 def ensure_requirements(auto_install: bool = True, quiet: bool = False) -> bool:
     """
-    Main entry point: Checks dependencies and gracefully installs missing packages.
+    Main entry point: Checks dependencies against requirements.txt and installs
+    missing packages into .venv when available.
     """
     req_file = get_requirements_filepath()
+    if not os.path.isfile(req_file):
+        print(f"[!] Requirements file not found: {req_file}")
+        _print_setup_instructions(req_file)
+        return False
+
     missing_items = check_missing_packages(req_file)
 
     if not missing_items:
@@ -186,14 +185,12 @@ def ensure_requirements(auto_install: bool = True, quiet: bool = False) -> bool:
 
     if auto_install:
         if not quiet:
-            print("📦 Attempting graceful auto-installation...")
-        success = install_packages(missing_specs)
-        return success
-    else:
-        if not quiet:
-            print("\nAuto-install disabled. Run manually:")
-            print(f"  pip install {' '.join(missing_pkgs)}")
-        return False
+            print("📦 Attempting installation in .venv...")
+        return install_packages(missing_specs)
+
+    print("\n[!] Auto-install disabled while required modules are missing.")
+    _print_setup_instructions(req_file)
+    return False
 
 
 if __name__ == "__main__":

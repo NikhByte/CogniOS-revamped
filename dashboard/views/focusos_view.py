@@ -344,7 +344,7 @@ def render():
         # Policy Action Control Buttons
         col_act1, col_act2 = st.columns([1, 1])
         with col_act1:
-            if st.button("⚡ Apply Optimization Policy Now", use_container_width=True, key="focus_btn_opt"):
+            if st.button("⚡ Apply Optimization Policy Now", width="stretch", key="focus_btn_opt"):
                 try:
                     from focusos.optimisation import apply_policy
                     conn = sqlite3.connect(DB_PATH, timeout=5.0)
@@ -363,7 +363,7 @@ def render():
                     st.error(f"Error applying policy: {e}")
 
         with col_act2:
-            if st.button("↺ Restore Default Priorities", use_container_width=True, key="focus_btn_restore"):
+            if st.button("↺ Restore Default Priorities", width="stretch", key="focus_btn_restore"):
                 try:
                     from focusos.optimisation import restore_workload_state
                     conn = sqlite3.connect(DB_PATH, timeout=5.0)

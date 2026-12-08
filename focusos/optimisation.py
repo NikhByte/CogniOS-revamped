@@ -5,7 +5,6 @@ import sqlite3
 import time
 import sys
 import json
-import subprocess
 import psutil
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -70,17 +69,6 @@ def get_active_network_interface() -> str:
     except Exception:
         pass
     return "eth0"
-
-
-def set_network_fair_queuing(enable: bool) -> bool:
-    """Configures tc fq_codel fair queuing for network latency optimization."""
-    try:
-        interface = get_active_network_interface()
-        cmd = f"sudo tc qdisc add dev {interface} root fq_codel" if enable else f"sudo tc qdisc del dev {interface} root"
-        subprocess.run(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        return True
-    except Exception:
-        return False
 
 
 def apply_policy(policy_dict: dict, state: dict, conn=None) -> list[dict]:
@@ -200,10 +188,6 @@ def apply_policy(policy_dict: dict, state: dict, conn=None) -> list[dict]:
 
         except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied):
             continue
-
-    # Toggle fair queuing if video call
-    if workload == "VIDEO_CALL":
-        set_network_fair_queuing(True)
 
     return actions_log
 
