@@ -118,6 +118,8 @@ class TestRuntimeHygiene(unittest.TestCase):
             Conn(socket.SOCK_STREAM, Addr("127.0.0.1", 8000 + i), Addr("10.0.0.1", 443), "ESTABLISHED")
             for i in range(6)
         ]
+        if hasattr(dp, "clear_dashboard_caches"):
+            dp.clear_dashboard_caches()
         with patch.object(psutil.Process, "net_connections", return_value=fake_conns) as mock_net_conns:
             result = dp.get_process_drilldown(os.getpid())
             mock_net_conns.assert_called_once_with(kind="inet")
