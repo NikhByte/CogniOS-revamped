@@ -1,6 +1,9 @@
 """Parameterized Linux training-table collector and baseline seeder for OS Doctor (WORKLOADS[0..3])."""
 import argparse
 from datetime import datetime, timedelta, timezone
+import json
+import math
+import os
 import random
 import sqlite3
 import sys
@@ -8,12 +11,345 @@ import time
 
 import pandas as pd
 
+import config
 from config import DB_PATH, OS_DOCTOR_DB_PATH, WORKLOADS
 from os_doctor.featuring import (
     ML_FEATURES,
     PROC_ML_FEATURES,
     get_inference_payload_train,
 )
+
+HOST_RESERVOIR_TABLE = "os_doctor_host_reservoir"
+CALIBRATOR_STATE_TABLE = "os_doctor_calibrator_state"
+DEFAULT_RESERVOIR_CAP = int(getattr(config, "OS_DOCTOR_RESERVOIR_CAP", 1024))
+
+
+def _open_os_doctor_db(os_doctor_db_path: str = OS_DOCTOR_DB_PATH) -> sqlite3.Connection:
+    parent = os.path.dirname(os.path.abspath(os_doctor_db_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    conn = sqlite3.connect(os_doctor_db_path, timeout=5.0)
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    return conn
+
+
+def init_host_persistence_tables(
+    conn_or_path: sqlite3.Connection | str = OS_DOCTOR_DB_PATH,
+) -> None:
+    """Create confirmed healthy host reservoir and calibrator quantile state tables in os_doctor.db."""
+    owns_conn = isinstance(conn_or_path, str)
+    conn = _open_os_doctor_db(conn_or_path) if owns_conn else conn_or_path
+    try:
+        feature_columns = ",\n            ".join(f"{name} REAL NOT NULL" for name in ML_FEATURES)
+        conn.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {HOST_RESERVOIR_TABLE} (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                workload_id INTEGER NOT NULL,
+                timestamp   TEXT NOT NULL,
+                {feature_columns}
+            )
+            """
+        )
+        conn.execute(
+            f"""
+            CREATE INDEX IF NOT EXISTS idx_osd_host_reservoir_wl_id
+            ON {HOST_RESERVOIR_TABLE} (workload_id, id DESC)
+            """
+        )
+        conn.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {CALIBRATOR_STATE_TABLE} (
+                workload_id           INTEGER PRIMARY KEY,
+                sample_count          INTEGER NOT NULL DEFAULT 0,
+                window_json           TEXT NOT NULL,
+                q25_json              TEXT NOT NULL,
+                median_json           TEXT NOT NULL,
+                q75_json              TEXT NOT NULL,
+                iqr_json              TEXT NOT NULL,
+                total_confirmed_ticks INTEGER NOT NULL DEFAULT 0,
+                last_refit_epoch      REAL NOT NULL DEFAULT 0.0,
+                last_refit_row_count  INTEGER NOT NULL DEFAULT 0,
+                updated_at            TEXT NOT NULL
+            )
+            """
+        )
+        conn.commit()
+    finally:
+        if owns_conn:
+            conn.close()
+
+
+def append_host_reservoir_row(
+    os_doctor_db_path: str,
+    workload_id: int,
+    raw_vector,
+    *,
+    timestamp: str | None = None,
+    max_rows: int = DEFAULT_RESERVOIR_CAP,
+) -> int:
+    """
+    Append one confirmed healthy 24-feature host tick to `os_doctor_host_reservoir`
+    and enforce a strict per-workload cap (`<= max_rows`, <= 1024 by default).
+    Returns the current row count for `workload_id`.
+    """
+    wid = resolve_workload_id(workload_id)
+    cap = max(1, min(int(max_rows), DEFAULT_RESERVOIR_CAP))
+    vals = [float(v) for v in raw_vector]
+    if len(vals) != len(ML_FEATURES) or not all(math.isfinite(v) for v in vals):
+        raise ValueError(
+            f"Reservoir row for workload {wid} must contain {len(ML_FEATURES)} finite floats."
+        )
+    ts_str = str(timestamp) if timestamp else datetime.now(timezone.utc).isoformat()
+
+    conn = _open_os_doctor_db(os_doctor_db_path)
+    try:
+        init_host_persistence_tables(conn)
+        col_list = ", ".join(["workload_id", "timestamp", *ML_FEATURES])
+        placeholders = ", ".join("?" for _ in range(2 + len(ML_FEATURES)))
+        conn.execute(
+            f"INSERT INTO {HOST_RESERVOIR_TABLE} ({col_list}) VALUES ({placeholders})",
+            [wid, ts_str, *vals],
+        )
+        conn.execute(
+            f"""
+            DELETE FROM {HOST_RESERVOIR_TABLE}
+            WHERE workload_id = ?
+              AND id NOT IN (
+                  SELECT id FROM {HOST_RESERVOIR_TABLE}
+                  WHERE workload_id = ?
+                  ORDER BY id DESC
+                  LIMIT ?
+              )
+            """,
+            (wid, wid, cap),
+        )
+        row_count = int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM {HOST_RESERVOIR_TABLE} WHERE workload_id = ?",
+                (wid,),
+            ).fetchone()[0]
+        )
+        conn.commit()
+        return row_count
+    finally:
+        conn.close()
+
+
+def get_host_reservoir_count(os_doctor_db_path: str, workload_id: int) -> int:
+    """Return the number of persisted confirmed healthy reservoir rows for `workload_id`."""
+    wid = resolve_workload_id(workload_id)
+    if not os_doctor_db_path or not os.path.exists(os_doctor_db_path):
+        return 0
+    conn = _open_os_doctor_db(os_doctor_db_path)
+    try:
+        tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (HOST_RESERVOIR_TABLE,),
+        ).fetchone()
+        if not tbl:
+            return 0
+        return int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM {HOST_RESERVOIR_TABLE} WHERE workload_id = ?",
+                (wid,),
+            ).fetchone()[0]
+        )
+    finally:
+        conn.close()
+
+
+def load_host_reservoir_dataframe(
+    os_doctor_db_path: str,
+    workload_id: int,
+    *,
+    limit: int = DEFAULT_RESERVOIR_CAP,
+) -> pd.DataFrame:
+    """Load persisted confirmed healthy host feature rows for `workload_id` in ML_FEATURES order."""
+    wid = resolve_workload_id(workload_id)
+    if not os_doctor_db_path or not os.path.exists(os_doctor_db_path):
+        return pd.DataFrame(columns=ML_FEATURES)
+    conn = _open_os_doctor_db(os_doctor_db_path)
+    try:
+        tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (HOST_RESERVOIR_TABLE,),
+        ).fetchone()
+        if not tbl:
+            return pd.DataFrame(columns=ML_FEATURES)
+        cols_sql = ", ".join(ML_FEATURES)
+        rows = conn.execute(
+            f"""
+            SELECT {cols_sql}
+            FROM (
+                SELECT id, {cols_sql}
+                FROM {HOST_RESERVOIR_TABLE}
+                WHERE workload_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+            )
+            ORDER BY id ASC
+            """,
+            (wid, max(1, int(limit))),
+        ).fetchall()
+        return pd.DataFrame(rows, columns=ML_FEATURES)
+    finally:
+        conn.close()
+
+
+def save_calibrator_state(
+    os_doctor_db_path: str,
+    workload_id: int,
+    *,
+    window_rows: list[list[float]],
+    q25: list[float],
+    median: list[float],
+    q75: list[float],
+    iqr: list[float],
+    total_confirmed_ticks: int,
+    last_refit_epoch: float | None = None,
+    last_refit_row_count: int | None = None,
+) -> None:
+    """Upsert RollingIQRCalibrator window and quantile state for `workload_id` in os_doctor.db."""
+    wid = resolve_workload_id(workload_id)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    conn = _open_os_doctor_db(os_doctor_db_path)
+    try:
+        init_host_persistence_tables(conn)
+        existing = conn.execute(
+            f"SELECT last_refit_epoch, last_refit_row_count FROM {CALIBRATOR_STATE_TABLE} WHERE workload_id = ?",
+            (wid,),
+        ).fetchone()
+        refit_ep = (
+            float(last_refit_epoch)
+            if last_refit_epoch is not None
+            else (float(existing[0]) if existing else 0.0)
+        )
+        refit_rows = (
+            int(last_refit_row_count)
+            if last_refit_row_count is not None
+            else (int(existing[1]) if existing else 0)
+        )
+        conn.execute(
+            f"""
+            INSERT INTO {CALIBRATOR_STATE_TABLE} (
+                workload_id, sample_count, window_json, q25_json, median_json,
+                q75_json, iqr_json, total_confirmed_ticks, last_refit_epoch,
+                last_refit_row_count, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(workload_id) DO UPDATE SET
+                sample_count = excluded.sample_count,
+                window_json = excluded.window_json,
+                q25_json = excluded.q25_json,
+                median_json = excluded.median_json,
+                q75_json = excluded.q75_json,
+                iqr_json = excluded.iqr_json,
+                total_confirmed_ticks = excluded.total_confirmed_ticks,
+                last_refit_epoch = excluded.last_refit_epoch,
+                last_refit_row_count = excluded.last_refit_row_count,
+                updated_at = excluded.updated_at
+            """,
+            (
+                wid,
+                len(window_rows),
+                json.dumps(window_rows, separators=(",", ":")),
+                json.dumps([float(v) for v in q25], separators=(",", ":")),
+                json.dumps([float(v) for v in median], separators=(",", ":")),
+                json.dumps([float(v) for v in q75], separators=(",", ":")),
+                json.dumps([float(v) for v in iqr], separators=(",", ":")),
+                int(total_confirmed_ticks),
+                refit_ep,
+                refit_rows,
+                now_iso,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def load_calibrator_state(os_doctor_db_path: str) -> dict[int, dict]:
+    """Load persisted RollingIQRCalibrator state for all workloads from os_doctor.db."""
+    if not os_doctor_db_path or not os.path.exists(os_doctor_db_path):
+        return {}
+    conn = _open_os_doctor_db(os_doctor_db_path)
+    try:
+        tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (CALIBRATOR_STATE_TABLE,),
+        ).fetchone()
+        if not tbl:
+            return {}
+        rows = conn.execute(
+            f"""
+            SELECT workload_id, sample_count, window_json, q25_json, median_json,
+                   q75_json, iqr_json, total_confirmed_ticks, last_refit_epoch,
+                   last_refit_row_count, updated_at
+            FROM {CALIBRATOR_STATE_TABLE}
+            """
+        ).fetchall()
+        out: dict[int, dict] = {}
+        for row in rows:
+            wid = int(row[0])
+            if wid not in WORKLOADS:
+                continue
+            try:
+                out[wid] = {
+                    "sample_count": int(row[1]),
+                    "window": json.loads(row[2]),
+                    "q25": json.loads(row[3]),
+                    "median": json.loads(row[4]),
+                    "q75": json.loads(row[5]),
+                    "iqr": json.loads(row[6]),
+                    "total_confirmed_ticks": int(row[7]),
+                    "last_refit_epoch": float(row[8]),
+                    "last_refit_row_count": int(row[9]),
+                    "updated_at": str(row[10]),
+                }
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+        return out
+    finally:
+        conn.close()
+
+
+def update_refit_metadata(
+    os_doctor_db_path: str,
+    workload_id: int,
+    *,
+    last_refit_epoch: float,
+    last_refit_row_count: int,
+) -> None:
+    """Persist updated background refit timestamp and confirmed-tick watermark for `workload_id`."""
+    wid = resolve_workload_id(workload_id)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    conn = _open_os_doctor_db(os_doctor_db_path)
+    try:
+        init_host_persistence_tables(conn)
+        cur = conn.execute(
+            f"""
+            UPDATE {CALIBRATOR_STATE_TABLE}
+            SET last_refit_epoch = ?, last_refit_row_count = ?, updated_at = ?
+            WHERE workload_id = ?
+            """,
+            (float(last_refit_epoch), int(last_refit_row_count), now_iso, wid),
+        )
+        if cur.rowcount == 0:
+            conn.execute(
+                f"""
+                INSERT INTO {CALIBRATOR_STATE_TABLE} (
+                    workload_id, sample_count, window_json, q25_json, median_json,
+                    q75_json, iqr_json, total_confirmed_ticks, last_refit_epoch,
+                    last_refit_row_count, updated_at
+                ) VALUES (?, 0, '[]', '[]', '[]', '[]', '[]', ?, ?, ?, ?)
+                """,
+                (wid, int(last_refit_row_count), float(last_refit_epoch), int(last_refit_row_count), now_iso),
+            )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def resolve_workload_id(workload) -> int:
@@ -286,28 +622,61 @@ def generate_linux_workload_dataframe(
 
     for i in range(n_rows):
         tier = i % 3
+        tier_shift = float(tier - 1)  # -1.0 (64 GB / 16-core), 0.0 (16 GB), +1.0 (8 GB / 4-core)
         cpu_mu, cpu_sd = p["cpu_tiers"][tier]
         mem_mu, mem_sd = p["mem_tiers"][tier]
 
+        # Latent workload burst factors so pure cold-start baselines accurately capture
+        # coupled CPU+scheduler demand and coupled NVMe throughput+latency+iowait bursts.
+        # Clamp latent factors gently so synthetic healthy cold-start rows avoid spurious
+        # extreme multi-dimensional joint outliers.
+        z_limit = 1.65 if wid == 0 else 1.85
+        z_cpu = max(-z_limit, min(z_limit, rng.gauss(0.0, 1.0)))
+        z_io_indep = max(-z_limit, min(z_limit, rng.gauss(0.0, 1.0)))
+        cpu_io_coupling = 0.45 if wid in (2, 3) else (0.30 if wid == 1 else 0.12)
+        z_io = cpu_io_coupling * z_cpu + math.sqrt(max(0.0, 1.0 - cpu_io_coupling ** 2)) * z_io_indep
+
+        # Mild coupling for idle (where background ticks are mostly uncorrelated) and
+        # strong realistic coupling for active workloads (browsing/coding/gaming).
+        cpu_w = 0.30 if wid == 0 else 0.62
+        io_w = 0.25 if wid == 0 else 0.62
+        tier_k = 0.0 if wid == 0 else 0.22
+
+        def _coupled(
+            mu: float,
+            sd: float,
+            low: float,
+            high: float,
+            latent: float,
+            weight: float,
+            tier_scale: float = 0.0,
+        ) -> float:
+            # Variance of tier_shift over {-1, 0, +1} is 2/3; preserve unit total variance.
+            rem_var = max(0.0, 1.0 - weight * weight - (2.0 / 3.0) * tier_scale * tier_scale)
+            indep = math.sqrt(rem_var)
+            z_total = tier_scale * tier_shift + weight * latent + indep * rng.gauss(0.0, 1.0)
+            val = mu + sd * z_total
+            return round(max(low, min(high, val)), 4)
+
         timestamps.append((start_ts + timedelta(seconds=5 * i)).isoformat())
         rows.append({
-            "nr_running_per_core": _sample_clamped_gauss(rng, *p["nr_run"]),
-            "involuntary_context_switch_rate": _sample_clamped_gauss(rng, *p["ctx_sw"]),
+            "nr_running_per_core": _coupled(*p["nr_run"], z_cpu, cpu_w, tier_k),
+            "involuntary_context_switch_rate": _coupled(*p["ctx_sw"], z_cpu, cpu_w * 0.9, tier_k),
             "uninterruptible_d_state_count": 0.0,
-            "cpu_usage_percent": _sample_clamped_gauss(rng, cpu_mu, cpu_sd, *p["cpu_bounds"]),
+            "cpu_usage_percent": _coupled(cpu_mu, cpu_sd, *p["cpu_bounds"], z_cpu, min(0.85, cpu_w + 0.12)),
             "cpu_usage_percent_gradient": round(rng.gauss(0.0, p["cpu_grad_sigma"]), 4),
-            "cpu_iowait_time": _sample_clamped_gauss(rng, *p["iowait"]),
-            "cpu_psi_some_avg10": _sample_clamped_gauss(rng, *p["cpu_psi"]),
+            "cpu_iowait_time": _coupled(*p["iowait"], z_io, io_w * 0.9),
+            "cpu_psi_some_avg10": _coupled(*p["cpu_psi"], z_cpu, cpu_w * 0.85, tier_k * 0.6),
             "memory_percent": _sample_clamped_gauss(rng, mem_mu, mem_sd, *p["mem_bounds"]),
             "memory_percent_gradient": round(rng.gauss(0.0, p["mem_grad_sigma"]), 4),
             "memory_psi_full_avg10": 0.0,
             "direct_reclaim_rate": 0.0,
-            "major_page_fault_rate": _sample_clamped_gauss(rng, *p["pgmaj"]),
+            "major_page_fault_rate": _coupled(*p["pgmaj"], z_io, io_w * 0.6),
             "swap_out_rate": 0.0,
-            "disk_read_mb_s": _sample_clamped_gauss(rng, *p["d_read"]),
-            "disk_write_mb_s": _sample_clamped_gauss(rng, *p["d_write"]),
-            "io_latency": _sample_clamped_gauss(rng, *p["io_lat"]),
-            "io_psi_some_avg10": _sample_clamped_gauss(rng, *p["io_psi"]),
+            "disk_read_mb_s": _coupled(*p["d_read"], z_io, io_w),
+            "disk_write_mb_s": _coupled(*p["d_write"], z_io, io_w * 0.95),
+            "io_latency": _coupled(*p["io_lat"], z_io, io_w),
+            "io_psi_some_avg10": _coupled(*p["io_psi"], z_io, io_w * 0.95),
             "io_psi_full_avg10": 0.0,
             "open_fds_gradient": round(rng.gauss(0.0, p["fd_grad_sigma"]), 4),
             "thread_count_gradient": round(rng.gauss(0.0, p["thr_grad_sigma"]), 4),

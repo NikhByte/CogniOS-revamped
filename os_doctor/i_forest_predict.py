@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import sqlite3
+import threading
 import time
 import types
 
@@ -21,6 +22,7 @@ from os_doctor.alerts_db import write_to_alerts_table
 from os_doctor.featuring import (
     HOST_CALIBRATED_FEATURES,
     ML_FEATURES,
+    StatefulKernelGuardrails,
     evaluate_kernel_guardrails,
     get_inference_payload_predict,
     load_scaler,
@@ -28,7 +30,17 @@ from os_doctor.featuring import (
 from os_doctor.i_forest_train import (
     MANIFEST_FILENAME,
     MANIFEST_SCHEMA_VERSION,
+    MIN_TRAINING_ROWS,
     extract_isolation_forest_tables,
+    fit_and_export_from_dataframe,
+)
+from os_doctor.os_doctor_db import (
+    append_host_reservoir_row,
+    get_host_reservoir_count,
+    load_calibrator_state,
+    load_host_reservoir_dataframe,
+    save_calibrator_state,
+    update_refit_metadata,
 )
 
 logger = logging.getLogger("os_doctor.predict")
@@ -324,6 +336,13 @@ class RollingIQRCalibrator:
     medians and IQRs into RobustScaler centers/scales for host-dependent features
     (CPU, RAM, scheduler rate, disk throughput/latency).
 
+    Offloads rolling quantile/IQR blending and bidirectional shrinkage math to
+    `focusos_kernel.RustRollingIQRCalibrator` when active, with an exact pure-Python
+    NumPy fallback matching within 1e-6.
+
+    Optionally persists confirmed healthy host feature reservoirs (<= 1024 rows
+    per workload) and rolling quantile state in SQLite (`os_doctor.db`) across restarts.
+
     Anomalous ticks (IsolationForest outliers or kernel guardrail violations) are
     strictly excluded from updating the window so active incidents never corrupt
     baseline centers.
@@ -335,6 +354,9 @@ class RollingIQRCalibrator:
         min_ticks: int | None = None,
         warmup_ticks: int | None = None,
         max_blend: float | None = None,
+        *,
+        db_path: str | None = None,
+        reservoir_cap: int | None = None,
     ):
         self.window_size = int(
             window_size
@@ -359,15 +381,183 @@ class RollingIQRCalibrator:
             if max_blend is not None
             else getattr(config, "OS_DOCTOR_ROLLING_MAX_BLEND", 0.80)
         )
+        self.db_path = db_path
+        self.reservoir_cap = max(
+            1,
+            min(
+                int(
+                    reservoir_cap
+                    if reservoir_cap is not None
+                    else getattr(config, "OS_DOCTOR_RESERVOIR_CAP", 1024)
+                ),
+                1024,
+            ),
+        )
+        self._lock = threading.RLock()
         self._windows: dict[int, deque[np.ndarray]] = {
             wid: deque(maxlen=self.window_size) for wid in WORKLOADS
         }
         self._versions: dict[int, int] = {wid: 0 for wid in WORKLOADS}
-        self._scale_cache: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray]] = {}
+        self._total_confirmed: dict[int, int] = {wid: 0 for wid in WORKLOADS}
+        self._last_refit_epoch: dict[int, float] = {wid: 0.0 for wid in WORKLOADS}
+        self._last_refit_row_count: dict[int, int] = {wid: 0 for wid in WORKLOADS}
+        self._scale_cache: dict[tuple[int, int, int, int], tuple[np.ndarray, np.ndarray]] = {}
+
+        self._rust_calibrator = None
+        rk = get_rust_kernel()
+        if rk is not None and hasattr(rk, "RustRollingIQRCalibrator"):
+            try:
+                self._rust_calibrator = rk.RustRollingIQRCalibrator(
+                    self.window_size,
+                    self.min_ticks,
+                    self.warmup_ticks,
+                    self.max_blend,
+                    list(_HOST_CALIBRATED_INDICES),
+                    [float(v) for v in _HOST_SCALE_FLOORS],
+                    int(_CPU_USAGE_IDX),
+                    int(_MEMORY_PCT_IDX),
+                )
+            except Exception:
+                self._rust_calibrator = None
+
+        if self.db_path:
+            self.load_from_sqlite(self.db_path)
 
     def sample_count(self, workload_id: int) -> int:
-        buf = self._windows.get(workload_id)
-        return len(buf) if buf is not None else 0
+        with self._lock:
+            buf = self._windows.get(workload_id)
+            return len(buf) if buf is not None else 0
+
+    def total_confirmed_ticks(self, workload_id: int) -> int:
+        with self._lock:
+            return int(self._total_confirmed.get(workload_id, 0))
+
+    def refit_metadata(self, workload_id: int) -> tuple[float, int]:
+        with self._lock:
+            return (
+                float(self._last_refit_epoch.get(workload_id, 0.0)),
+                int(self._last_refit_row_count.get(workload_id, 0)),
+            )
+
+    def mark_refit_completed(self, workload_id: int, refit_epoch: float, row_count: int) -> None:
+        with self._lock:
+            self._last_refit_epoch[workload_id] = float(refit_epoch)
+            self._last_refit_row_count[workload_id] = int(row_count)
+            self.invalidate_cache(workload_id)
+        if self.db_path:
+            try:
+                update_refit_metadata(
+                    self.db_path,
+                    workload_id,
+                    last_refit_epoch=refit_epoch,
+                    last_refit_row_count=row_count,
+                )
+            except Exception as exc:
+                logger.warning(f"[calibrator] Failed updating refit metadata for wid={workload_id}: {exc}")
+
+    def invalidate_cache(self, workload_id: int | None = None) -> None:
+        with self._lock:
+            if workload_id is None:
+                self._scale_cache.clear()
+            else:
+                for k in [k for k in self._scale_cache if k[0] == workload_id]:
+                    self._scale_cache.pop(k, None)
+
+    def quantile_summary(self, workload_id: int) -> dict | None:
+        """Return {sample_count, q25, median, q75, iqr} for host-calibrated features."""
+        with self._lock:
+            if self._rust_calibrator is not None and get_rust_kernel() is not None:
+                res = self._rust_calibrator.quantile_summary(int(workload_id))
+                if res is None:
+                    return None
+                cnt, q25, med, q75, iqr = res
+                return {
+                    "sample_count": int(cnt),
+                    "q25": [float(v) for v in q25],
+                    "median": [float(v) for v in med],
+                    "q75": [float(v) for v in q75],
+                    "iqr": [float(v) for v in iqr],
+                }
+            buf = self._windows.get(workload_id)
+            if not buf:
+                return None
+            hist = np.asarray(buf, dtype=np.float64)
+            q25, med, q75 = np.percentile(hist, [25.0, 50.0, 75.0], axis=0)
+            iqr = q75 - q25
+            return {
+                "sample_count": len(buf),
+                "q25": [float(v) for v in q25],
+                "median": [float(v) for v in med],
+                "q75": [float(v) for v in q75],
+                "iqr": [float(v) for v in iqr],
+            }
+
+    def load_from_sqlite(self, db_path: str | None = None) -> dict[int, int]:
+        """Restore persisted rolling windows, quantile metadata, and confirmed tick counts from SQLite."""
+        target_db = db_path or self.db_path
+        if not target_db:
+            return {}
+        loaded_counts: dict[int, int] = {}
+        try:
+            persisted = load_calibrator_state(target_db)
+        except Exception as exc:
+            logger.warning(f"[calibrator] Failed loading SQLite calibrator state from '{target_db}': {exc}")
+            return {}
+
+        with self._lock:
+            n_host = len(_HOST_CALIBRATED_INDICES)
+            for wid, state in persisted.items():
+                raw_rows = state.get("window") or []
+                clean_rows = [
+                    [float(x) for x in r]
+                    for r in raw_rows
+                    if isinstance(r, (list, tuple)) and len(r) == n_host
+                ]
+                buf = deque(maxlen=self.window_size)
+                for r in clean_rows[-self.window_size:]:
+                    buf.append(np.asarray(r, dtype=np.float64))
+                self._windows[wid] = buf
+                if self._rust_calibrator is not None:
+                    self._rust_calibrator.load_window(int(wid), [r.tolist() for r in buf])
+                self._total_confirmed[wid] = max(int(state.get("total_confirmed_ticks", 0)), len(buf))
+                self._last_refit_epoch[wid] = float(state.get("last_refit_epoch", 0.0))
+                self._last_refit_row_count[wid] = int(state.get("last_refit_row_count", 0))
+                self._versions[wid] = self._versions.get(wid, 0) + 1
+                self.invalidate_cache(wid)
+                loaded_counts[wid] = len(buf)
+        return loaded_counts
+
+    def save_to_sqlite(self, workload_id: int, db_path: str | None = None) -> None:
+        """Persist current rolling window and quantile summary for `workload_id` to SQLite."""
+        target_db = db_path or self.db_path
+        if not target_db:
+            return
+        with self._lock:
+            buf = self._windows.get(workload_id)
+            window_rows = [row.tolist() for row in buf] if buf else []
+            summary = self.quantile_summary(workload_id)
+            total_conf = self._total_confirmed.get(workload_id, len(window_rows))
+            last_ep = self._last_refit_epoch.get(workload_id, 0.0)
+            last_cnt = self._last_refit_row_count.get(workload_id, 0)
+        if summary is None:
+            q25 = med = q75 = iqr = []
+        else:
+            q25 = summary["q25"]
+            med = summary["median"]
+            q75 = summary["q75"]
+            iqr = summary["iqr"]
+        save_calibrator_state(
+            target_db,
+            workload_id,
+            window_rows=window_rows,
+            q25=q25,
+            median=med,
+            q75=q75,
+            iqr=iqr,
+            total_confirmed_ticks=total_conf,
+            last_refit_epoch=last_ep,
+            last_refit_row_count=last_cnt,
+        )
 
     def effective_center_and_scale(
         self,
@@ -375,63 +565,258 @@ class RollingIQRCalibrator:
         scaler,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return calibrated (center, scale) vectors in ML_FEATURES order."""
-        ver = self._versions.get(workload_id, 0)
-        cache_key = (workload_id, id(scaler), ver)
-        cached = self._scale_cache.get(cache_key)
-        if cached is not None:
-            return cached
+        with self._lock:
+            ver = self._versions.get(workload_id, 0)
+            use_rust = self._rust_calibrator is not None and get_rust_kernel() is not None
+            cache_key = (workload_id, id(scaler), ver, int(use_rust))
+            cached = self._scale_cache.get(cache_key)
+            if cached is not None:
+                return cached
 
-        if isinstance(scaler, dict):
-            raw_center = scaler["center"]
-            raw_scale = scaler["scale"]
-        else:
-            raw_center = scaler.center_
-            raw_scale = scaler.scale_
-        center = np.array(raw_center, dtype=np.float64, copy=True)
-        scale = np.maximum(np.array(raw_scale, dtype=np.float64, copy=True), 1e-9)
+            if isinstance(scaler, dict):
+                raw_center = scaler["center"]
+                raw_scale = scaler["scale"]
+            else:
+                raw_center = scaler.center_
+                raw_scale = scaler.scale_
 
-        buf = self._windows.get(workload_id)
-        if buf is None or len(buf) < self.min_ticks:
+            buf = self._windows.get(workload_id)
+            if buf is None or len(buf) < self.min_ticks:
+                center = np.array(raw_center, dtype=np.float64, copy=True)
+                scale = np.maximum(np.array(raw_scale, dtype=np.float64, copy=True), 1e-9)
+                return center, scale
+
+            if use_rust:
+                c_list, s_list = self._rust_calibrator.effective_center_and_scale(
+                    int(workload_id),
+                    [float(v) for v in raw_center],
+                    [float(v) for v in raw_scale],
+                )
+                center = np.asarray(c_list, dtype=np.float64)
+                scale = np.asarray(s_list, dtype=np.float64)
+            else:
+                center = np.array(raw_center, dtype=np.float64, copy=True)
+                scale = np.maximum(np.array(raw_scale, dtype=np.float64, copy=True), 1e-9)
+                hist = np.asarray(buf, dtype=np.float64)
+                alpha = min(self.max_blend, len(buf) / float(self.warmup_ticks))
+
+                q25, host_med, q75 = np.percentile(hist, [25.0, 50.0, 75.0], axis=0)
+                host_iqr = q75 - q25
+
+                idx_arr = _HOST_CALIBRATED_INDICES_ARR
+                center[idx_arr] = (1.0 - alpha) * center[idx_arr] + alpha * host_med
+                blended_scale = (1.0 - alpha) * scale[idx_arr] + alpha * host_iqr
+                # Allow bidirectional scale adaptation down to safe host noise floors
+                scale[idx_arr] = np.maximum(blended_scale, _HOST_SCALE_FLOORS)
+
+            # Evict prior cached entries for this workload_id
+            for k in [k for k in self._scale_cache if k[0] == workload_id]:
+                self._scale_cache.pop(k, None)
+            self._scale_cache[cache_key] = (center, scale)
             return center, scale
-
-        hist = np.asarray(buf, dtype=np.float64)
-        alpha = min(self.max_blend, len(buf) / float(self.warmup_ticks))
-
-        q25, host_med, q75 = np.percentile(hist, [25.0, 50.0, 75.0], axis=0)
-        host_iqr = q75 - q25
-
-        idx_arr = _HOST_CALIBRATED_INDICES_ARR
-        center[idx_arr] = (1.0 - alpha) * center[idx_arr] + alpha * host_med
-        blended_scale = (1.0 - alpha) * scale[idx_arr] + alpha * host_iqr
-        # Allow bidirectional scale adaptation down to safe host noise floors
-        scale[idx_arr] = np.maximum(blended_scale, _HOST_SCALE_FLOORS)
-
-        # Evict prior cached entries for this workload_id
-        for k in [k for k in self._scale_cache if k[0] == workload_id]:
-            self._scale_cache.pop(k, None)
-        self._scale_cache[cache_key] = (center, scale)
-        return center, scale
 
     def transform(self, workload_id: int, raw_values: np.ndarray, scaler) -> np.ndarray:
         """Scale a (N, 24) raw array using host-calibrated RobustScaler parameters."""
         center, scale = self.effective_center_and_scale(workload_id, scaler)
         return (np.asarray(raw_values, dtype=np.float64) - center) / scale
 
-    def record_healthy_tick(self, workload_id: int, raw_vector: np.ndarray) -> bool:
+    def record_healthy_tick(
+        self,
+        workload_id: int,
+        raw_vector: np.ndarray,
+        *,
+        timestamp: str | None = None,
+    ) -> bool:
         """
         Append a healthy tick to the workload's bounded rolling window.
         Rejects saturated CPU/RAM readings as an additional cold-start safeguard.
+        When `db_path` is configured, also persists the 24-feature reservoir row
+        (capped at <= 1024 rows/workload) and updated quantile state to SQLite.
         """
-        if workload_id not in self._windows:
-            self._windows[workload_id] = deque(maxlen=self.window_size)
-
         vec = np.asarray(raw_vector, dtype=np.float64).reshape(-1)
+        if not np.isfinite(vec).all():
+            return False
         if vec[_CPU_USAGE_IDX] >= 95.0 or vec[_MEMORY_PCT_IDX] >= 93.0:
             return False
 
-        self._windows[workload_id].append(vec[_HOST_CALIBRATED_INDICES_ARR].copy())
-        self._versions[workload_id] = self._versions.get(workload_id, 0) + 1
+        with self._lock:
+            if workload_id not in self._windows:
+                self._windows[workload_id] = deque(maxlen=self.window_size)
+            self._windows[workload_id].append(vec[_HOST_CALIBRATED_INDICES_ARR].copy())
+            if self._rust_calibrator is not None:
+                self._rust_calibrator.record_healthy_tick(int(workload_id), vec.tolist())
+            self._versions[workload_id] = self._versions.get(workload_id, 0) + 1
+            self._total_confirmed[workload_id] = self._total_confirmed.get(workload_id, 0) + 1
+
+        if self.db_path:
+            try:
+                append_host_reservoir_row(
+                    self.db_path,
+                    workload_id,
+                    vec.tolist(),
+                    timestamp=timestamp,
+                    max_rows=self.reservoir_cap,
+                )
+                self.save_to_sqlite(workload_id, self.db_path)
+            except Exception as exc:
+                logger.warning(f"[calibrator] Failed persisting host tick for wid={workload_id}: {exc}")
         return True
+
+
+class BackgroundHostRefitter:
+    """
+    Rate-limited background IsolationForest + RobustScaler refitter backed by
+    persisted confirmed healthy host reservoirs in `os_doctor.db`.
+
+    Once `>= min_rows` (default 256) confirmed healthy ticks accumulate for a workload,
+    spawns a single background daemon thread per workload to:
+      1. Fit a fresh RobustScaler + IsolationForest on the host reservoir (<= 1024 rows)
+      2. Atomically export `scaler_*.json`, `iso_forest_*.joblib`, `iso_forest_*.json`, and `manifest.json`
+      3. Load a fresh `JsonIsolationForest` (backed by `RustIsolationForest`) and `JsonRobustScaler`
+      4. Atomically swap `models[workload_id]` under `models_lock` and invalidate calibrator caches
+    """
+
+    def __init__(
+        self,
+        *,
+        os_doctor_db_path: str,
+        models: dict[int, dict],
+        calibrator: RollingIQRCalibrator,
+        workloads_cfg: dict | None = None,
+        models_lock=None,
+        min_rows: int | None = None,
+        cooldown_sec: float | None = None,
+        min_new_rows: int | None = None,
+    ):
+        self.os_doctor_db_path = os_doctor_db_path
+        self.models = models
+        self.calibrator = calibrator
+        self.workloads_cfg = workloads_cfg if workloads_cfg is not None else WORKLOADS
+        self.models_lock = models_lock if models_lock is not None else threading.RLock()
+        self.min_rows = max(
+            MIN_TRAINING_ROWS,
+            int(
+                min_rows
+                if min_rows is not None
+                else getattr(config, "OS_DOCTOR_REFIT_MIN_ROWS", MIN_TRAINING_ROWS)
+            ),
+        )
+        self.cooldown_sec = max(
+            0.0,
+            float(
+                cooldown_sec
+                if cooldown_sec is not None
+                else getattr(config, "OS_DOCTOR_REFIT_COOLDOWN_SEC", 1800.0)
+            ),
+        )
+        self.min_new_rows = max(
+            1,
+            int(
+                min_new_rows
+                if min_new_rows is not None
+                else getattr(config, "OS_DOCTOR_REFIT_MIN_NEW_ROWS", 64)
+            ),
+        )
+        self._state_lock = threading.Lock()
+        self._in_flight: dict[int, threading.Thread] = {}
+        self._refit_counts: dict[int, int] = {wid: 0 for wid in self.workloads_cfg}
+
+    def refit_count(self, workload_id: int) -> int:
+        with self._state_lock:
+            return int(self._refit_counts.get(workload_id, 0))
+
+    def should_refit(self, workload_id: int, *, now: float | None = None) -> bool:
+        if workload_id not in self.workloads_cfg:
+            return False
+        now_ts = time.time() if now is None else float(now)
+        last_epoch, last_row_count = self.calibrator.refit_metadata(workload_id)
+        if last_epoch > 0.0 and (now_ts - last_epoch) < self.cooldown_sec:
+            return False
+        total_confirmed = self.calibrator.total_confirmed_ticks(workload_id)
+        if last_row_count > 0 and (total_confirmed - last_row_count) < self.min_new_rows:
+            return False
+        reservoir_rows = get_host_reservoir_count(self.os_doctor_db_path, workload_id)
+        return reservoir_rows >= self.min_rows
+
+    def maybe_schedule_refit(self, workload_id: int, *, now: float | None = None) -> bool:
+        """Schedule a non-blocking background refit if `workload_id` is eligible and not already running."""
+        if not self.should_refit(workload_id, now=now):
+            return False
+        with self._state_lock:
+            existing = self._in_flight.get(workload_id)
+            if existing is not None and existing.is_alive():
+                return False
+            worker = threading.Thread(
+                target=self._run_refit_worker,
+                args=(int(workload_id),),
+                name=f"os-doctor-refit-{workload_id}",
+                daemon=True,
+            )
+            self._in_flight[workload_id] = worker
+            worker.start()
+            return True
+
+    def _run_refit_worker(self, workload_id: int) -> None:
+        try:
+            wl = self.workloads_cfg[workload_id]
+            df = load_host_reservoir_dataframe(
+                self.os_doctor_db_path,
+                workload_id,
+                limit=self.calibrator.reservoir_cap,
+            )
+            if len(df) < self.min_rows:
+                return
+
+            fit_and_export_from_dataframe(
+                workload_id,
+                df,
+                model_path=wl["model_path"],
+                scaler_path=wl["scaler_path"],
+                workload_name=wl["name"],
+                min_rows=self.min_rows,
+            )
+            new_model, new_scaler, name = _load_workload_assets(
+                workload_id, workloads_cfg=self.workloads_cfg
+            )
+
+            with self.models_lock:
+                prev_gen = int(self.models.get(workload_id, {}).get("generation", 0))
+                self.models[workload_id] = {
+                    "model": new_model,
+                    "scaler": new_scaler,
+                    "name": name,
+                    "generation": prev_gen + 1,
+                }
+
+            completed_at = time.time()
+            total_confirmed = max(self.calibrator.total_confirmed_ticks(workload_id), len(df))
+            self.calibrator.mark_refit_completed(workload_id, completed_at, total_confirmed)
+            with self._state_lock:
+                self._refit_counts[workload_id] = self._refit_counts.get(workload_id, 0) + 1
+            logger.info(
+                f"[refit] Atomically swapped host-adapted model+scaler for '{name}' "
+                f"(wid={workload_id}, reservoir_rows={len(df)}, generation={prev_gen + 1})."
+            )
+        except Exception as exc:
+            logger.warning(f"[refit] Background refit failed for workload_id={workload_id}: {exc}")
+        finally:
+            with self._state_lock:
+                cur = self._in_flight.get(workload_id)
+                if cur is threading.current_thread():
+                    self._in_flight.pop(workload_id, None)
+
+    def wait_for_pending(self, timeout: float = 30.0) -> None:
+        """Wait for any in-flight background refit threads to finish."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            with self._state_lock:
+                threads = [t for t in self._in_flight.values() if t.is_alive()]
+            if not threads:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return
+            threads[0].join(timeout=min(remaining, 0.5))
 
 
 def _compute_file_sha256(path: str) -> str:
@@ -625,11 +1010,14 @@ def evaluate_anomaly_tick(
     *,
     persist_alert: bool = True,
     alert_writer=write_to_alerts_table,
+    guardrails: StatefulKernelGuardrails | None = None,
+    models_lock=None,
+    refitter: BackgroundHostRefitter | None = None,
 ) -> dict:
     """
     Score a single telemetry tick for `workload_id` using:
       1. Host-calibrated RobustScaler + workload-specific IsolationForest (never substituting another workload)
-      2. Deterministic Linux kernel guardrails for zero-at-rest and stall/leak counters
+      2. Deterministic Linux kernel guardrails (stateless or stateful multi-tick)
 
     Writes standard {raw, scaled, workload_id, workload_name, focusos_confidence, anomaly_score}
     payloads to alerts.db whenever IsolationForest or kernel guardrails fire.
@@ -650,10 +1038,19 @@ def evaluate_anomaly_tick(
     row0 = raw_array[0].tolist()
     raw_dict = {ML_FEATURES[i]: row0[i] for i in range(len(ML_FEATURES))}
 
-    guardrail_result = evaluate_kernel_guardrails(raw_dict)
+    if guardrails is not None:
+        guardrail_result = guardrails.evaluate(raw_dict)
+    else:
+        guardrail_result = evaluate_kernel_guardrails(raw_dict)
     guardrail_fired = guardrail_result["triggered"]
 
-    if workload_id not in models:
+    if models_lock is not None:
+        with models_lock:
+            assets = models.get(workload_id)
+    else:
+        assets = models.get(workload_id)
+
+    if assets is None:
         expected_name = WORKLOADS.get(workload_id, {}).get("name", f"unknown_{workload_id}")
         msg = (
             f"[predict] DEGRADED STATE: Workload '{expected_name}' (workload_id={workload_id}) "
@@ -699,7 +1096,6 @@ def evaluate_anomaly_tick(
             "payload": None,
         }
 
-    assets = models[workload_id]
     model = assets["model"]
     scaler = assets["scaler"]
     name = assets["name"]
@@ -763,7 +1159,14 @@ def evaluate_anomaly_tick(
         conf_raw = 0.0
     conf_norm = (conf_raw / 100.0) if conf_raw > 1.0 else conf_raw
     if conf_norm >= 0.65:
-        calibrator.record_healthy_tick(workload_id, raw_array[0])
+        ts_val = metadata.get("timestamp") if isinstance(metadata, dict) else None
+        recorded = calibrator.record_healthy_tick(
+            workload_id,
+            raw_array[0],
+            timestamp=str(ts_val) if ts_val is not None else None,
+        )
+        if recorded and refitter is not None:
+            refitter.maybe_schedule_refit(workload_id)
     rounded_score = round(if_score, 4)
     print(f"[{name}] Anomaly score: {rounded_score} (FocusOS conf: {focusos_confidence})")
     return {
@@ -839,10 +1242,15 @@ def flag_anomaly(
     calibrator: RollingIQRCalibrator | None = None,
     alert_writer=write_to_alerts_table,
     scored_sys_ids: set[int] | None = None,
+    os_doctor_db_path: str | None = None,
+    enable_host_refit: bool | None = None,
+    guardrails: StatefulKernelGuardrails | None = None,
 ):
     """
     Continuously predict anomalies using the workload-specific Linux baseline,
-    rolling host IQR calibration, and deterministic kernel guardrails.
+    rolling host IQR calibration (persisted across restarts in os_doctor.db),
+    rate-limited background host refits with atomic model/scaler swaps,
+    and stateful multi-tick deterministic kernel guardrails.
     """
     if get_workload_id is None:
         get_workload_id = _get_default_workload_id
@@ -868,7 +1276,43 @@ def flag_anomaly(
     else:
         print(f"[predict] Anomaly detection started. {len(models)} workload model(s) loaded.")
 
-    host_calibrator = calibrator if calibrator is not None else RollingIQRCalibrator()
+    resolved_osd_db = os_doctor_db_path
+    if resolved_osd_db is None and alert_writer is write_to_alerts_table:
+        resolved_osd_db = getattr(config, "OS_DOCTOR_DB_PATH", None)
+
+    if calibrator is not None:
+        host_calibrator = calibrator
+        if resolved_osd_db is None:
+            resolved_osd_db = host_calibrator.db_path
+    else:
+        host_calibrator = RollingIQRCalibrator(db_path=resolved_osd_db)
+
+    models_lock = threading.RLock()
+    should_enable_refit = (
+        bool(enable_host_refit)
+        if enable_host_refit is not None
+        else bool(resolved_osd_db and alert_writer is write_to_alerts_table)
+    )
+    refitter = (
+        BackgroundHostRefitter(
+            os_doctor_db_path=resolved_osd_db,
+            models=models,
+            calibrator=host_calibrator,
+            workloads_cfg=wl_table,
+            models_lock=models_lock,
+        )
+        if (should_enable_refit and resolved_osd_db)
+        else None
+    )
+    stateful_guardrails = (
+        guardrails
+        if guardrails is not None
+        else StatefulKernelGuardrails(
+            persistence_ticks=int(getattr(config, "OS_DOCTOR_GUARDRAIL_PERSISTENCE_TICKS", 3)),
+            dvfs_thermal_cooldown=int(getattr(config, "OS_DOCTOR_GUARDRAIL_DVFS_THERMAL_COOLDOWN", 3)),
+        )
+    )
+
     seen_sys_ids: set[int] = set(scored_sys_ids) if scored_sys_ids is not None else set()
     seen_timestamps: set[str] = set()
     if alert_writer is write_to_alerts_table:
@@ -924,6 +1368,9 @@ def flag_anomaly(
                             calibrator=host_calibrator,
                             persist_alert=True,
                             alert_writer=alert_writer,
+                            guardrails=stateful_guardrails,
+                            models_lock=models_lock,
+                            refitter=refitter,
                         )
                         if max_ticks is not None:
                             results.append(tick_res)
