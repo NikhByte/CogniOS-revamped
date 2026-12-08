@@ -124,37 +124,52 @@ KERNEL_GUARDRAIL_THRESHOLDS = {
 }
 
 
-def evaluate_kernel_guardrails(raw_features):
-    """
-    Deterministically evaluate Linux kernel stall, pressure, leak, thermal,
-    and retransmission thresholds against a single raw feature mapping or Series.
-
-    Returns
-    -------
-    dict with keys:
-        triggered : bool
-        violations : list[dict]  -- [{feature, value, comparator, threshold, ratio}]
-        guardrail_score : float  -- negative anomaly_score (<= -0.15) if triggered else 0.0
-    """
+def _extract_raw_feature_row_dict(raw_features) -> dict:
     if isinstance(raw_features, pd.DataFrame):
-        row = raw_features.iloc[0].to_dict() if not raw_features.empty else {}
-    elif isinstance(raw_features, pd.Series):
-        row = raw_features.to_dict()
-    else:
-        row = dict(raw_features or {})
+        return raw_features.iloc[0].to_dict() if not raw_features.empty else {}
+    if isinstance(raw_features, pd.Series):
+        return raw_features.to_dict()
+    return dict(raw_features or {})
 
+
+def _row_dict_to_ml_vector(row: dict) -> list[float]:
+    vec: list[float] = []
+    for feat in ML_FEATURES:
+        raw_val = row.get(feat, 0.0)
+        if raw_val is None or isinstance(raw_val, bool):
+            vec.append(0.0)
+            continue
+        try:
+            fval = float(raw_val)
+        except (TypeError, ValueError):
+            vec.append(0.0)
+            continue
+        vec.append(fval if math.isfinite(fval) else 0.0)
+    return vec
+
+
+def _evaluate_kernel_guardrails_py(row: dict, *, thermal_context_active: bool = False) -> dict:
     try:
         thermal_events = float(row.get("thermal_throttling_events") or 0.0)
     except (TypeError, ValueError):
+        thermal_events = 0.0
+    if not math.isfinite(thermal_events):
         thermal_events = 0.0
     try:
         cpu_usage = float(row.get("cpu_usage_percent") or 0.0)
     except (TypeError, ValueError):
         cpu_usage = 0.0
+    if not math.isfinite(cpu_usage):
+        cpu_usage = 0.0
 
     violations = []
     for feat, (op, thresh) in KERNEL_GUARDRAIL_THRESHOLDS.items():
-        if feat == "cpu_frequency_deviation" and thermal_events < 1.0 and cpu_usage < 50.0:
+        if (
+            feat == "cpu_frequency_deviation"
+            and thermal_events < 1.0
+            and cpu_usage < 50.0
+            and not thermal_context_active
+        ):
             # Ignore routine DVFS downclocking during low-load idle cooldown when thermal_throttling_events == 0.
             continue
         raw_val = row.get(feat, 0.0)
@@ -162,7 +177,7 @@ def evaluate_kernel_guardrails(raw_features):
             val = float(raw_val) if raw_val is not None else 0.0
         except (TypeError, ValueError):
             continue
-        if pd.isna(val):
+        if not math.isfinite(val):
             continue
 
         if op == "ge" and val >= thresh:
@@ -189,6 +204,12 @@ def evaluate_kernel_guardrails(raw_features):
         d_state = float(row.get("uninterruptible_d_state_count") or 0.0)
         io_psi_some = float(row.get("io_psi_some_avg10") or 0.0)
         iowait = float(row.get("cpu_iowait_time") or 0.0)
+        if not math.isfinite(d_state):
+            d_state = 0.0
+        if not math.isfinite(io_psi_some):
+            io_psi_some = 0.0
+        if not math.isfinite(iowait):
+            iowait = 0.0
         if (
             d_state >= 1.0
             and (io_psi_some >= 5.0 or iowait >= 10.0)
@@ -217,6 +238,234 @@ def evaluate_kernel_guardrails(raw_features):
         "violations": violations,
         "guardrail_score": round(float(guardrail_score), 4),
     }
+
+
+def evaluate_kernel_guardrails(raw_features):
+    """
+    Deterministically evaluate Linux kernel stall, pressure, leak, thermal,
+    and retransmission thresholds against a single raw feature mapping or Series.
+
+    Dispatches to `focusos_kernel.evaluate_kernel_guardrails_rs` when the Rust
+    PyO3 extension is active, with an exact pure-Python fallback.
+
+    Returns
+    -------
+    dict with keys:
+        triggered : bool
+        violations : list[dict]  -- [{feature, value, comparator, threshold, ratio}]
+        guardrail_score : float  -- negative anomaly_score (<= -0.15) if triggered else 0.0
+    """
+    row = _extract_raw_feature_row_dict(raw_features)
+    rk = get_rust_kernel()
+    if rk is not None and hasattr(rk, "evaluate_kernel_guardrails_rs"):
+        return dict(rk.evaluate_kernel_guardrails_rs(_row_dict_to_ml_vector(row)))
+    return _evaluate_kernel_guardrails_py(row)
+
+
+_SUSTAINED_FD_GRAD_THRESH = 10.0
+_SUSTAINED_SWAP_OUT_THRESH = 0.5
+_SUSTAINED_RAM_SWAP_MEM_THRESH = 85.0
+_SUSTAINED_RAM_SAT_THRESH = 89.0
+_SUSTAINED_D_STATE_THRESH = 1.0
+
+
+class StatefulKernelGuardrails:
+    """
+    Multi-tick stateful Linux kernel guardrail evaluator tracking:
+      - Thermal/load DVFS context (post-throttle thermal cooldown window + active-load DVFS)
+      - Consecutive persistence counters for creeping FD leaks, swap thrashing,
+        sustained RAM saturation, and persistent D-state stalls.
+
+    Offloads evaluation to `focusos_kernel.RustKernelGuardrailEvaluator` when active,
+    with a bit-for-bit parity pure-Python fallback matching within 1e-6.
+    """
+
+    def __init__(
+        self,
+        persistence_ticks: int = 3,
+        dvfs_thermal_cooldown: int = 3,
+    ):
+        self.persistence_ticks = max(1, int(persistence_ticks))
+        self.dvfs_thermal_cooldown = max(0, int(dvfs_thermal_cooldown))
+        self._thermal_cooldown_remaining = 0
+        self._dvfs_load_streak = 0
+        self._fd_leak_streak = 0
+        self._swap_thrash_streak = 0
+        self._ram_swap_streak = 0
+        self._ram_saturation_streak = 0
+        self._d_state_streak = 0
+
+        self._rust_eval = None
+        rk = get_rust_kernel()
+        if rk is not None and hasattr(rk, "RustKernelGuardrailEvaluator"):
+            try:
+                self._rust_eval = rk.RustKernelGuardrailEvaluator(
+                    self.persistence_ticks,
+                    self.dvfs_thermal_cooldown,
+                )
+            except Exception:
+                self._rust_eval = None
+
+    def reset(self) -> None:
+        self._thermal_cooldown_remaining = 0
+        self._dvfs_load_streak = 0
+        self._fd_leak_streak = 0
+        self._swap_thrash_streak = 0
+        self._ram_swap_streak = 0
+        self._ram_saturation_streak = 0
+        self._d_state_streak = 0
+        if self._rust_eval is not None:
+            self._rust_eval.reset()
+
+    def get_persistence_counts(self) -> dict[str, int]:
+        if self._rust_eval is not None and get_rust_kernel() is not None:
+            return dict(self._rust_eval.get_persistence_counts())
+        return {
+            "thermal_cooldown_remaining": self._thermal_cooldown_remaining,
+            "dvfs_load_streak": self._dvfs_load_streak,
+            "fd_leak_streak": self._fd_leak_streak,
+            "swap_thrash_streak": self._swap_thrash_streak,
+            "ram_saturation_streak": self._ram_saturation_streak,
+            "d_state_streak": self._d_state_streak,
+        }
+
+    def _evaluate_py(self, vec24: list[float], row: dict) -> dict:
+        thermal_events = vec24[22]
+        cpu_usage = vec24[3]
+        cpu_psi = vec24[6]
+        freq_dev = vec24[21]
+        fd_grad = vec24[18]
+        swap_out = vec24[12]
+        mem_pct = vec24[7]
+        d_state = vec24[2]
+
+        thermal_context_active = thermal_events >= 1.0 or self._thermal_cooldown_remaining > 0
+        base = _evaluate_kernel_guardrails_py(row, thermal_context_active=thermal_context_active)
+        violations = list(base["violations"])
+
+        if thermal_events >= 1.0:
+            self._thermal_cooldown_remaining = self.dvfs_thermal_cooldown
+        elif self._thermal_cooldown_remaining > 0:
+            self._thermal_cooldown_remaining -= 1
+
+        if freq_dev <= -600.0 and (cpu_usage >= 50.0 or cpu_psi >= 10.0 or thermal_context_active):
+            self._dvfs_load_streak += 1
+        else:
+            self._dvfs_load_streak = 0
+
+        if fd_grad >= _SUSTAINED_FD_GRAD_THRESH:
+            self._fd_leak_streak += 1
+        else:
+            self._fd_leak_streak = 0
+        if self._fd_leak_streak >= self.persistence_ticks and not any(
+            v["feature"] == "open_fds_gradient" for v in violations
+        ):
+            ratio = (fd_grad / _SUSTAINED_FD_GRAD_THRESH) * (
+                1.0 + 0.15 * float(self._fd_leak_streak - self.persistence_ticks)
+            )
+            violations.append({
+                "feature": "open_fds_gradient",
+                "value": round(fd_grad, 4),
+                "comparator": ">=",
+                "threshold": _SUSTAINED_FD_GRAD_THRESH,
+                "ratio": round(ratio, 4),
+                "persistence_ticks": self._fd_leak_streak,
+            })
+
+        if swap_out >= _SUSTAINED_SWAP_OUT_THRESH:
+            self._swap_thrash_streak += 1
+        else:
+            self._swap_thrash_streak = 0
+        if mem_pct >= _SUSTAINED_RAM_SWAP_MEM_THRESH and swap_out >= _SUSTAINED_SWAP_OUT_THRESH:
+            self._ram_swap_streak += 1
+        else:
+            self._ram_swap_streak = 0
+        ram_swap_min = min(2, self.persistence_ticks)
+        if (
+            self._swap_thrash_streak >= self.persistence_ticks
+            or self._ram_swap_streak >= ram_swap_min
+        ) and not any(v["feature"] == "swap_out_rate" for v in violations):
+            streak = max(self._swap_thrash_streak, self._ram_swap_streak)
+            ratio = max(swap_out / _SUSTAINED_SWAP_OUT_THRESH, 1.0)
+            violations.append({
+                "feature": "swap_out_rate",
+                "value": round(swap_out, 4),
+                "comparator": ">=",
+                "threshold": _SUSTAINED_SWAP_OUT_THRESH,
+                "ratio": round(ratio, 4),
+                "persistence_ticks": streak,
+            })
+
+        if mem_pct >= _SUSTAINED_RAM_SAT_THRESH:
+            self._ram_saturation_streak += 1
+        else:
+            self._ram_saturation_streak = 0
+        if self._ram_saturation_streak >= self.persistence_ticks and not any(
+            v["feature"] == "memory_percent" for v in violations
+        ):
+            ratio = (mem_pct / _SUSTAINED_RAM_SAT_THRESH) * (
+                1.0 + 0.1 * float(self._ram_saturation_streak - self.persistence_ticks)
+            )
+            violations.append({
+                "feature": "memory_percent",
+                "value": round(mem_pct, 4),
+                "comparator": ">=",
+                "threshold": _SUSTAINED_RAM_SAT_THRESH,
+                "ratio": round(ratio, 4),
+                "persistence_ticks": self._ram_saturation_streak,
+            })
+
+        if d_state >= _SUSTAINED_D_STATE_THRESH:
+            self._d_state_streak += 1
+        else:
+            self._d_state_streak = 0
+        if self._d_state_streak >= self.persistence_ticks and not any(
+            v["feature"] == "uninterruptible_d_state_count" for v in violations
+        ):
+            ratio = (d_state / _SUSTAINED_D_STATE_THRESH) * (
+                1.0 + 0.15 * float(self._d_state_streak - self.persistence_ticks)
+            )
+            violations.append({
+                "feature": "uninterruptible_d_state_count",
+                "value": round(d_state, 4),
+                "comparator": ">=",
+                "threshold": _SUSTAINED_D_STATE_THRESH,
+                "ratio": round(ratio, 4),
+                "persistence_ticks": self._d_state_streak,
+            })
+
+        counts = {
+            "thermal_cooldown_remaining": self._thermal_cooldown_remaining,
+            "dvfs_load_streak": self._dvfs_load_streak,
+            "fd_leak_streak": self._fd_leak_streak,
+            "swap_thrash_streak": self._swap_thrash_streak,
+            "ram_saturation_streak": self._ram_saturation_streak,
+            "d_state_streak": self._d_state_streak,
+        }
+        if not violations:
+            return {
+                "triggered": False,
+                "violations": [],
+                "guardrail_score": 0.0,
+                "persistence_counts": counts,
+            }
+
+        violations.sort(key=lambda item: item["ratio"], reverse=True)
+        max_ratio = violations[0]["ratio"]
+        guardrail_score = -min(0.35, max(0.15, 0.08 + 0.07 * max_ratio))
+        return {
+            "triggered": True,
+            "violations": violations,
+            "guardrail_score": round(float(guardrail_score), 4),
+            "persistence_counts": counts,
+        }
+
+    def evaluate(self, raw_features) -> dict:
+        row = _extract_raw_feature_row_dict(raw_features)
+        vec24 = _row_dict_to_ml_vector(row)
+        if self._rust_eval is not None and get_rust_kernel() is not None:
+            return dict(self._rust_eval.evaluate(vec24))
+        return self._evaluate_py(vec24, row)
 
 # layer1_sys column -> ML feature, taken as the latest value
 _LATEST_VALUE_FEATURES = {
@@ -643,11 +892,21 @@ class JsonRobustScaler:
         }
 
     def save_json(self, scaler_path: str) -> None:
-        parent = os.path.dirname(scaler_path)
+        parent = os.path.dirname(os.path.abspath(scaler_path))
         if parent:
             os.makedirs(parent, exist_ok=True)
-        with open(scaler_path, "w", encoding="utf-8") as fh:
-            json.dump(self.to_dict(), fh, indent=2)
+        tmp_path = f"{scaler_path}.tmp.{os.getpid()}.{time.time_ns()}"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(self.to_dict(), fh, indent=2)
+                fh.flush()
+            os.replace(tmp_path, scaler_path)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
     @classmethod
     def from_sklearn(

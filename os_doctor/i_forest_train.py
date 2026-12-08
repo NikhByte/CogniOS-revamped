@@ -5,6 +5,8 @@ import json
 import os
 import sqlite3
 import sys
+import threading
+import time
 
 import joblib
 import numpy as np
@@ -26,6 +28,42 @@ MANIFEST_SCHEMA_VERSION = 1
 MANIFEST_FORMAT = "cognios.os_doctor.forest_manifest"
 FOREST_JSON_SCHEMA_VERSION = 1
 FOREST_JSON_FORMAT = "cognios.os_doctor.isolation_forest"
+
+_MANIFEST_LOCK = threading.Lock()
+
+
+def _atomic_write_text(target_path: str, text: str) -> None:
+    parent = os.path.dirname(os.path.abspath(target_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{target_path}.tmp.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+        os.replace(tmp_path, target_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _atomic_joblib_dump(obj, target_path: str) -> None:
+    parent = os.path.dirname(os.path.abspath(target_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{target_path}.tmp.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}"
+    try:
+        joblib.dump(obj, tmp_path)
+        os.replace(tmp_path, target_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def extract_isolation_forest_tables(model: IsolationForest) -> dict:
@@ -110,11 +148,7 @@ def export_forest_json(model: IsolationForest, json_path: str) -> str:
         "model_threshold": tables["model_threshold"],
         "trees": trees_payload,
     }
-    parent = os.path.dirname(os.path.abspath(json_path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    with open(json_path, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, separators=(",", ":"))
+    _atomic_write_text(json_path, json.dumps(payload, separators=(",", ":")))
     return json_path
 
 
@@ -140,58 +174,58 @@ def write_forest_manifest_entry(
     os.makedirs(models_dir, exist_ok=True)
     manifest_path = os.path.join(models_dir, MANIFEST_FILENAME)
 
-    existing: dict = {}
-    if os.path.exists(manifest_path):
-        try:
-            with open(manifest_path, "r", encoding="utf-8") as fh:
-                loaded = json.load(fh)
-            if isinstance(loaded, dict):
-                existing = loaded
-        except (OSError, json.JSONDecodeError):
-            existing = {}
+    with _MANIFEST_LOCK:
+        existing: dict = {}
+        if os.path.exists(manifest_path):
+            try:
+                with open(manifest_path, "r", encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except (OSError, json.JSONDecodeError):
+                existing = {}
 
-    models_map = existing.get("models")
-    if not isinstance(models_map, dict):
-        models_map = {}
+        models_map = existing.get("models")
+        if not isinstance(models_map, dict):
+            models_map = {}
 
-    resolved_json_path = json_path
-    if resolved_json_path is None:
-        candidate = os.path.splitext(model_path)[0] + ".json"
-        if os.path.exists(candidate):
-            resolved_json_path = candidate
+        resolved_json_path = json_path
+        if resolved_json_path is None:
+            candidate = os.path.splitext(model_path)[0] + ".json"
+            if os.path.exists(candidate):
+                resolved_json_path = candidate
 
-    model_file = os.path.basename(model_path)
-    entry = {
-        "workload_id": int(workload_id),
-        "workload_name": str(workload_name),
-        "model_file": model_file,
-        "scaler_file": os.path.basename(scaler_path),
-        "sklearn_version": str(sklearn.__version__),
-        "joblib_version": str(joblib.__version__),
-        "n_features_in": int(getattr(model, "n_features_in_", len(ML_FEATURES))),
-        "feature_names": list(ML_FEATURES),
-        "n_estimators": int(getattr(model, "n_estimators", 100)),
-        "max_samples": int(getattr(model, "max_samples_", MIN_TRAINING_ROWS)),
-        "contamination": float(getattr(model, "contamination", 0.002)),
-        "offset": float(getattr(model, "offset_", 0.0)),
-        "threshold": float(getattr(model, "threshold_", 0.0)),
-        "sha256": _compute_file_sha256(model_path),
-    }
-    if resolved_json_path and os.path.exists(resolved_json_path):
-        entry["json_file"] = os.path.basename(resolved_json_path)
-        entry["json_sha256"] = _compute_file_sha256(resolved_json_path)
-    models_map[model_file] = entry
+        model_file = os.path.basename(model_path)
+        entry = {
+            "workload_id": int(workload_id),
+            "workload_name": str(workload_name),
+            "model_file": model_file,
+            "scaler_file": os.path.basename(scaler_path),
+            "sklearn_version": str(sklearn.__version__),
+            "joblib_version": str(joblib.__version__),
+            "n_features_in": int(getattr(model, "n_features_in_", len(ML_FEATURES))),
+            "feature_names": list(ML_FEATURES),
+            "n_estimators": int(getattr(model, "n_estimators", 100)),
+            "max_samples": int(getattr(model, "max_samples_", MIN_TRAINING_ROWS)),
+            "contamination": float(getattr(model, "contamination", 0.002)),
+            "offset": float(getattr(model, "offset_", 0.0)),
+            "threshold": float(getattr(model, "threshold_", 0.0)),
+            "sha256": _compute_file_sha256(model_path),
+        }
+        if resolved_json_path and os.path.exists(resolved_json_path):
+            entry["json_file"] = os.path.basename(resolved_json_path)
+            entry["json_sha256"] = _compute_file_sha256(resolved_json_path)
+        models_map[model_file] = entry
 
-    manifest_payload = {
-        "schema_version": MANIFEST_SCHEMA_VERSION,
-        "format": MANIFEST_FORMAT,
-        "sklearn_version": str(sklearn.__version__),
-        "joblib_version": str(joblib.__version__),
-        "feature_names": list(ML_FEATURES),
-        "models": models_map,
-    }
-    with open(manifest_path, "w", encoding="utf-8") as fh:
-        json.dump(manifest_payload, fh, indent=2)
+        manifest_payload = {
+            "schema_version": MANIFEST_SCHEMA_VERSION,
+            "format": MANIFEST_FORMAT,
+            "sklearn_version": str(sklearn.__version__),
+            "joblib_version": str(joblib.__version__),
+            "feature_names": list(ML_FEATURES),
+            "models": models_map,
+        }
+        _atomic_write_text(manifest_path, json.dumps(manifest_payload, indent=2))
     return manifest_path
 
 
@@ -203,6 +237,108 @@ def count_feature_splits(model: IsolationForest) -> dict[str, int]:
             if tree_feat_idx >= 0:
                 splits[est_features[tree_feat_idx]] += 1
     return {ML_FEATURES[i]: int(splits[i]) for i in range(len(ML_FEATURES))}
+
+
+def fit_and_export_from_dataframe(
+    workload_id: int,
+    raw_df: pd.DataFrame,
+    *,
+    model_path: str,
+    scaler_path: str,
+    workload_name: str | None = None,
+    min_rows: int = MIN_TRAINING_ROWS,
+):
+    """
+    Validate a Linux feature DataFrame (>= min_rows, zero NULL /proc columns),
+    fit RobustScaler + IsolationForest, and atomically export `.joblib`, `.json`,
+    `scaler_*.json`, and `manifest.json`.
+    """
+    if sys.platform != "linux":
+        raise RuntimeError(
+            f"Refusing to export OS Doctor model on '{sys.platform}': "
+            "Linux (/proc + PSI telemetry) is required."
+        )
+
+    if workload_id not in WORKLOADS:
+        raise ValueError(f"Unknown workload_id {workload_id}. Must be 0-3.")
+
+    name = workload_name or WORKLOADS[workload_id]["name"]
+    missing_cols = [col for col in ML_FEATURES if col not in raw_df.columns]
+    if missing_cols:
+        raise ValueError(
+            f"Refusing to export model for '{name}': missing feature column(s): "
+            f"{', '.join(missing_cols)}"
+        )
+
+    # Select the 24 features BY NAME without filling NULLs so missing /proc columns are caught.
+    df = raw_df[ML_FEATURES].apply(pd.to_numeric, errors="coerce")
+
+    null_proc_cols = [col for col in PROC_ML_FEATURES if df[col].isna().any()]
+    if null_proc_cols:
+        raise ValueError(
+            f"Refusing to export model for '{name}': Linux /proc column(s) read NULL/NaN: "
+            f"{', '.join(null_proc_cols)}"
+        )
+
+    other_null_cols = [col for col in ML_FEATURES if df[col].isna().any()]
+    if other_null_cols:
+        raise ValueError(
+            f"Refusing to export model for '{name}': feature column(s) contain NULL/NaN: "
+            f"{', '.join(other_null_cols)}"
+        )
+
+    required_rows = max(MIN_TRAINING_ROWS, int(min_rows))
+    if len(df) < required_rows:
+        raise ValueError(
+            f"Refusing to export model for '{name}': requires at least {required_rows} "
+            f"Linux training rows, got {len(df)}."
+        )
+
+    constant_continuous = [col for col in CONTINUOUS_LINUX_FEATURES if df[col].nunique() <= 1]
+    if constant_continuous:
+        print(
+            "Warning: continuous Linux features had zero variance in training data:\n  "
+            + ", ".join(constant_continuous)
+        )
+
+    # Scaling: RobustScaler, fitted and saved per workload only after all validation passes.
+    scaler, scaled_df = fit_and_save_scaler(df, scaler_path=scaler_path)
+
+    # Hyperparameters: 256-row subsample depth across all 24 features so every continuous
+    # Linux feature participates in random isolation splits without false-positive tail spam.
+    model = IsolationForest(
+        n_estimators=100,
+        contamination=0.002,
+        max_samples=MIN_TRAINING_ROWS,
+        random_state=42,
+        max_features=1.0,
+    )
+    model.fit(scaled_df.values)
+
+    scaler.threshold_ = float(getattr(model, "threshold_", 0.0))
+    scaler.offset_ = float(getattr(model, "offset_", 0.0))
+    scaler.save_json(scaler_path)
+
+    legacy_scaler_joblib = os.path.splitext(scaler_path)[0] + ".joblib"
+    if legacy_scaler_joblib != scaler_path and os.path.exists(legacy_scaler_joblib):
+        os.remove(legacy_scaler_joblib)
+
+    _atomic_joblib_dump(model, model_path)
+    target_json_path = os.path.splitext(model_path)[0] + ".json"
+    export_forest_json(model, target_json_path)
+    manifest_path = write_forest_manifest_entry(
+        model_path=model_path,
+        scaler_path=scaler_path,
+        workload_id=workload_id,
+        workload_name=name,
+        model=model,
+        json_path=target_json_path,
+    )
+    print(
+        f"[{name}] Model saved to {model_path}. "
+        f"Scaler saved to {scaler_path}. Manifest updated at {manifest_path}."
+    )
+    return model, scaler
 
 
 def train_isolation_forest_model(
@@ -248,84 +384,13 @@ def train_isolation_forest_model(
     finally:
         conn.close()
 
-    missing_cols = [col for col in ML_FEATURES if col not in raw_table_df.columns]
-    if missing_cols:
-        raise ValueError(
-            f"Refusing to export model for '{name}': missing feature column(s): "
-            f"{', '.join(missing_cols)}"
-        )
-
-    # Select the 24 features BY NAME without filling NULLs so missing /proc columns are caught.
-    df = raw_table_df[ML_FEATURES].apply(pd.to_numeric, errors="coerce")
-
-    null_proc_cols = [col for col in PROC_ML_FEATURES if df[col].isna().any()]
-    if null_proc_cols:
-        raise ValueError(
-            f"Refusing to export model for '{name}': Linux /proc column(s) read NULL/NaN: "
-            f"{', '.join(null_proc_cols)}"
-        )
-
-    other_null_cols = [col for col in ML_FEATURES if df[col].isna().any()]
-    if other_null_cols:
-        raise ValueError(
-            f"Refusing to export model for '{name}': feature column(s) contain NULL/NaN: "
-            f"{', '.join(other_null_cols)}"
-        )
-
-    if len(df) < MIN_TRAINING_ROWS:
-        raise ValueError(
-            f"Refusing to export model for '{name}': requires at least {MIN_TRAINING_ROWS} "
-            f"Linux training rows, got {len(df)}."
-        )
-
-    constant_continuous = [col for col in CONTINUOUS_LINUX_FEATURES if df[col].nunique() <= 1]
-    if constant_continuous:
-        print(
-            "Warning: continuous Linux features had zero variance in training data:\n  "
-            + ", ".join(constant_continuous)
-        )
-
-    # Scaling: RobustScaler, fitted and saved per workload only after all validation passes.
-    scaler, scaled_df = fit_and_save_scaler(df, scaler_path=target_scaler_path)
-
-    # Hyperparameters: 256-row subsample depth across all 24 features so every continuous
-    # Linux feature participates in random isolation splits without false-positive tail spam.
-    model = IsolationForest(
-        n_estimators=100,
-        contamination=0.002,
-        max_samples=MIN_TRAINING_ROWS,
-        random_state=42,
-        max_features=1.0,
-    )
-    model.fit(scaled_df.values)
-
-    scaler.threshold_ = float(getattr(model, "threshold_", 0.0))
-    scaler.offset_ = float(getattr(model, "offset_", 0.0))
-    scaler.save_json(target_scaler_path)
-
-    legacy_scaler_joblib = os.path.splitext(target_scaler_path)[0] + ".joblib"
-    if legacy_scaler_joblib != target_scaler_path and os.path.exists(legacy_scaler_joblib):
-        os.remove(legacy_scaler_joblib)
-
-    model_parent = os.path.dirname(target_model_path)
-    if model_parent:
-        os.makedirs(model_parent, exist_ok=True)
-    joblib.dump(model, target_model_path)
-    target_json_path = os.path.splitext(target_model_path)[0] + ".json"
-    export_forest_json(model, target_json_path)
-    manifest_path = write_forest_manifest_entry(
+    return fit_and_export_from_dataframe(
+        workload_id,
+        raw_table_df,
         model_path=target_model_path,
         scaler_path=target_scaler_path,
-        workload_id=workload_id,
         workload_name=name,
-        model=model,
-        json_path=target_json_path,
     )
-    print(
-        f"[{name}] Model saved to {target_model_path}. "
-        f"Scaler saved to {target_scaler_path}. Manifest updated at {manifest_path}."
-    )
-    return model, scaler
 
 
 def train_all_workloads(os_doctor_db_path: str = OS_DOCTOR_DB_PATH) -> dict[int, tuple]:
