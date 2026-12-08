@@ -1,8 +1,12 @@
-"""Resource and latency profiler for OS Doctor runtime inference."""
+"""Unified resource and latency benchmark for OS Doctor, FocusOS, and BlackBox."""
+import argparse
 import cProfile
+from datetime import datetime, timedelta, timezone
 import io
+import json
 import os
 import pstats
+import tempfile
 import threading
 import time
 import warnings
@@ -630,7 +634,305 @@ def profile_focusos_hotspots(iterations: int = 50, sqlite_rows: int = 50_000) ->
     return report
 
 
+def run_focusos(num_ticks: int = 40) -> dict:
+    """
+    Profile FocusOS startup warning count and per-tick live inference + hybrid
+    rule-engine latency against an isolated temporary SQLite telemetry database.
+    """
+    import db
+    from focusos.models.classifier import (
+        WorkloadPredictor,
+        predict_live_workload,
+        reset_predictor,
+    )
+    from focusos.rules.rule_engine import evaluate
+    from focusos.sliding_window import close_cached_read_connections
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        reset_predictor()
+        t_load_start = time.perf_counter()
+        predictor = WorkloadPredictor()
+        startup_ms = (time.perf_counter() - t_load_start) * 1000.0
+
+    warning_messages = [str(w.message) for w in caught]
+
+    sample_procs = [
+        {"pid": 2001, "name": "rustc", "cpu_percent": 38.0, "memory_rss_mb": 420.0},
+        {"pid": 2002, "name": "code", "cpu_percent": 14.0, "memory_rss_mb": 650.0},
+        {"pid": 2003, "name": "firefox", "cpu_percent": 6.5, "memory_rss_mb": 520.0},
+        {"pid": 2004, "name": "bash", "cpu_percent": 0.4, "memory_rss_mb": 12.0},
+    ]
+    sys_metrics = {"cpu_usage_percent": 58.0, "memory_used": 6144.0, "core_count": 8}
+
+    tick_latencies_ms: list[float] = []
+    base_ts = datetime.now(timezone.utc) - timedelta(seconds=120)
+    proc_json = json.dumps([["rustc", 38.0, 5.1], ["code", 14.0, 8.0], ["firefox", 6.5, 6.4]])
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        foc_db = os.path.join(tmpdir, "focusos_bench.db")
+        conn = db.create_connection(foc_db)
+        try:
+            for i in range(60):
+                ts = (base_ts + timedelta(seconds=i * 2)).isoformat()
+                conn.execute(
+                    """
+                    INSERT INTO layer1_sys (
+                        timestamp, cpu_usage_percent, memory_percent, swap_percent,
+                        net_bytes_sent, net_bytes_recv, net_rate_mb_s, udp_tcp_ratio,
+                        disk_read_mb_s, disk_write_mb_s, total_processes, num_threads,
+                        load_avg_1, cpu_ctx_switches, cpu_user_time, cpu_system_time,
+                        cpu_psi_some_avg10, memory_psi_some_avg10, memory_psi_full_avg10,
+                        io_psi_some_avg10, process_data
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ts,
+                        42.0 + (i % 10),
+                        48.0 + i * 0.05,
+                        2.0,
+                        1_000_000 + i * 120_000,
+                        2_000_000 + i * 240_000,
+                        0.45,
+                        0.12,
+                        3.2,
+                        4.8,
+                        380,
+                        1150,
+                        2.1,
+                        50_000 + i * 1500,
+                        200.0 + i * 1.4,
+                        40.0 + i * 0.3,
+                        4.5,
+                        0.6,
+                        0.1,
+                        1.8,
+                        proc_json,
+                    ),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        ref_now = (base_ts + timedelta(seconds=59 * 2)).isoformat()
+        try:
+            for _ in range(num_ticks):
+                t0 = time.perf_counter()
+                pred = predict_live_workload(db_path=foc_db, now=ref_now)
+                evaluate(sample_procs, sys_metrics)
+                tick_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+                if not pred.get("is_valid"):
+                    raise RuntimeError(f"FocusOS benchmark tick failed: {pred}")
+        finally:
+            close_cached_read_connections()
+
+    mean_ms = sum(tick_latencies_ms) / len(tick_latencies_ms) if tick_latencies_ms else 0.0
+    max_ms = max(tick_latencies_ms) if tick_latencies_ms else 0.0
+    sorted_ms = sorted(tick_latencies_ms)
+    p95_ms = sorted_ms[int(0.95 * (len(sorted_ms) - 1))] if sorted_ms else 0.0
+
+    summary = {
+        "subsystem": "focusos",
+        "classes_loaded": len(predictor.label_encoder.classes_),
+        "startup_ms": round(startup_ms, 3),
+        "warning_count": len(warning_messages),
+        "warnings": warning_messages,
+        "ticks": num_ticks,
+        "mean_tick_ms": round(mean_ms, 3),
+        "p95_tick_ms": round(p95_ms, 3),
+        "max_tick_ms": round(max_ms, 3),
+    }
+    print(
+        f"[overhead:focusos] Classes: {summary['classes_loaded']} | "
+        f"Startup: {summary['startup_ms']:.2f} ms | "
+        f"warnings: {summary['warning_count']} | "
+        f"Tick latency mean={summary['mean_tick_ms']:.2f} ms, "
+        f"p95={summary['p95_tick_ms']:.2f} ms, max={summary['max_tick_ms']:.2f} ms"
+    )
+    return summary
+
+
+def run_blackbox(num_ticks: int = 40) -> dict:
+    """
+    Profile BlackBox rolling SQLite telemetry writes and post-crash replay/context
+    generation against an isolated temporary database.
+    """
+    from blackbox import recorder, replay
+
+    orig_prune_time = recorder._last_prune_time
+    tick_latencies_ms: list[float] = []
+    replay_ms = 0.0
+    base_epoch = time.time() - max(num_ticks, 20) * 5.0
+
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bb_db = os.path.join(tmpdir, "blackbox_bench.db")
+            conn = recorder.get_blackbox_conn(bb_db)
+            try:
+                recorder.create_blackbox_table(conn)
+                for i in range(max(num_ticks, 1)):
+                    row = {
+                        "timestamp": base_epoch + i * 5.0,
+                        "cpu_usage_percent": 22.0 + (70.0 if i == num_ticks - 1 else (i % 6)),
+                        "cpu_ctx_switches": 1800.0 + i * 40.0,
+                        "cpu_busy_time": 150.0 + i * 2.5,
+                        "cpu_iowait_time": 0.6,
+                        "memory_percent": 46.0 + i * 0.25,
+                        "memory_used": 4_800_000_000,
+                        "swap_percent": 4.0,
+                        "disk_read": 2.4,
+                        "disk_write": 1.6,
+                        "net_rate_mb_s": 0.35,
+                        "net_bytes_sent": 200_000 + i * 5000,
+                        "net_bytes_received": 450_000 + i * 8000,
+                        "total_processes": 280 + (35 if i == num_ticks - 1 else 0),
+                        "running_processes": 3,
+                        "zombie_processes": 0,
+                        "load_avg1": 1.15,
+                        "load_avg5": 0.95,
+                        "avg_temp": 55.0,
+                    }
+                    t0 = time.perf_counter()
+                    recorder.write_telemetry(conn, row)
+                    tick_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+
+                crash_ts = base_epoch + max(num_ticks - 1, 0) * 5.0
+                t_rep = time.perf_counter()
+                rep = replay.replay(conn, crash_time=crash_ts, window_minutes=30)
+                replay.build_llm_context(conn, crash_time=crash_ts, heartbeat_gap=42.0, systemd_crash=True)
+                replay_ms = (time.perf_counter() - t_rep) * 1000.0
+            finally:
+                conn.close()
+    finally:
+        recorder._last_prune_time = orig_prune_time
+
+    mean_ms = sum(tick_latencies_ms) / len(tick_latencies_ms) if tick_latencies_ms else 0.0
+    max_ms = max(tick_latencies_ms) if tick_latencies_ms else 0.0
+    sorted_ms = sorted(tick_latencies_ms)
+    p95_ms = sorted_ms[int(0.95 * (len(sorted_ms) - 1))] if sorted_ms else 0.0
+
+    summary = {
+        "subsystem": "blackbox",
+        "ticks": num_ticks,
+        "rows_replayed": rep["total_rows"],
+        "mean_tick_ms": round(mean_ms, 3),
+        "p95_tick_ms": round(p95_ms, 3),
+        "max_tick_ms": round(max_ms, 3),
+        "replay_ms": round(replay_ms, 3),
+    }
+    print(
+        f"[overhead:blackbox] Ticks: {summary['ticks']} | "
+        f"Write latency mean={summary['mean_tick_ms']:.2f} ms, "
+        f"p95={summary['p95_tick_ms']:.2f} ms, max={summary['max_tick_ms']:.2f} ms | "
+        f"Replay+context={summary['replay_ms']:.2f} ms"
+    )
+    return summary
+
+
+def run_unified_benchmark(
+    num_ticks: int = 40,
+    subsystems: list[str] | None = None,
+    *,
+    include_cprofile: bool = False,
+    include_hotspots: bool = False,
+) -> dict:
+    """
+    Run isolated resource + latency benchmarks across OS Doctor, FocusOS, and BlackBox
+    without touching live SQLite databases.
+    """
+    selected = subsystems or ["os_doctor", "focusos", "blackbox"]
+    runners = {
+        "os_doctor": calculate_overhead if include_cprofile else run_osd,
+        "focusos": run_focusos,
+        "blackbox": run_blackbox,
+    }
+
+    profiler = ResourceProfiler(interval=0.01)
+    results: dict[str, dict] = {}
+    for name in selected:
+        runner = runners[name]
+        prof = profiler.run_profile(runner, num_ticks)
+        sub_summary = dict(prof["result"] or {})
+        sub_summary.update({
+            "duration_sec": round(prof["duration_sec"], 4),
+            "initial_ram_mb": round(prof["initial_ram_mb"], 3),
+            "peak_ram_mb": round(prof["peak_ram_mb"], 3),
+            "ram_overhead_mb": round(prof["ram_overhead_mb"], 3),
+            "avg_cpu_pct": round(prof["avg_cpu_pct"], 2),
+            "peak_cpu_pct": round(prof["peak_cpu_pct"], 2),
+        })
+        results[name] = sub_summary
+
+    if include_hotspots:
+        results["focusos_hotspots"] = profile_focusos_hotspots(iterations=50, sqlite_rows=50_000)
+
+    print("\n" + "=" * 78)
+    print("                 COGNIOS UNIFIED SUBSYSTEM BENCHMARK SUMMARY")
+    print("=" * 78)
+    print(
+        f"{'Subsystem':<14} {'Ticks':>6} {'Mean (ms)':>10} {'P95 (ms)':>10} "
+        f"{'Max (ms)':>10} {'Avg CPU%':>9} {'RAM Δ (MB)':>11}"
+    )
+    print("-" * 78)
+    for name in selected:
+        entry = results[name]
+        print(
+            f"{name:<14} {entry['ticks']:>6d} {entry['mean_tick_ms']:>10.3f} "
+            f"{entry['p95_tick_ms']:>10.3f} {entry['max_tick_ms']:>10.3f} "
+            f"{entry['avg_cpu_pct']:>8.1f}% {entry['ram_overhead_mb']:>+10.2f}"
+        )
+    print("=" * 78)
+    return results
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Unified latency, CPU, and memory benchmark for OS Doctor, FocusOS, and BlackBox."
+    )
+    parser.add_argument(
+        "--subsystem",
+        choices=("all", "os_doctor", "focusos", "blackbox"),
+        default="all",
+        help="Subsystem(s) to benchmark (default: all).",
+    )
+    parser.add_argument(
+        "--ticks",
+        type=int,
+        default=40,
+        help="Number of benchmark ticks per subsystem (default: 40).",
+    )
+    parser.add_argument(
+        "--cprofile",
+        action="store_true",
+        help="Include cProfile top-20 cumulative call breakdown for OS Doctor.",
+    )
+    parser.add_argument(
+        "--hotspots",
+        action="store_true",
+        help="Also run the 50k-row FocusOS Rust vs Python hotspot benchmark.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print final benchmark report as JSON.",
+    )
+    args = parser.parse_args(argv)
+
+    subsystems = (
+        ["os_doctor", "focusos", "blackbox"]
+        if args.subsystem == "all"
+        else [args.subsystem]
+    )
+    results = run_unified_benchmark(
+        num_ticks=max(1, args.ticks),
+        subsystems=subsystems,
+        include_cprofile=args.cprofile,
+        include_hotspots=args.hotspots,
+    )
+    if args.json:
+        print(json.dumps(results, indent=2))
+    return 0
+
+
 if __name__ == "__main__":
-    profiler = ResourceProfiler(interval=0.02)
-    profiler.run_profile(calculate_overhead, 40)
-    profile_focusos_hotspots(iterations=50, sqlite_rows=50_000)
+    raise SystemExit(main())
