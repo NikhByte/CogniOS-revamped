@@ -20,6 +20,11 @@ try:
 except (AttributeError, ValueError, OSError):
     _CLK_TCK = 100.0
 
+try:
+    _PAGE_SIZE = max(1, int(os.sysconf("SC_PAGE_SIZE")))
+except (AttributeError, ValueError, OSError):
+    _PAGE_SIZE = 4096
+
 # ---------------------------------------------------------------------------
 # CogniOS internal self-telemetry noise suppression
 # Exclude the background daemon and dashboard runner so internal scripts
@@ -264,7 +269,8 @@ def publish_layer1_snapshot(metrics: dict, *, meta: dict | None = None, captured
 
 def get_cached_layer1_snapshot(max_age_sec: float | None = 5.0, *, include_meta: bool = False):
     """Returns a copy of the latest atomically published Layer 1 snapshot if fresh, else None."""
-    entry = _LATEST_SNAPSHOT
+    with _SNAPSHOT_LOCK:
+        entry = _LATEST_SNAPSHOT
     if entry is None:
         return None
     ts_mono, metrics, meta = entry
@@ -355,6 +361,7 @@ def _collect_layer1_rust(snap):
         prime_interval_sec=0.05,
         cores=os.cpu_count() or 1,
         clk_tck=_CLK_TCK,
+        swap_page_bytes=_PAGE_SIZE,
     )
     timestamp = format_utc_iso(datetime.now(timezone.utc))
     disk_usage, temp_avg, temp_max, battery_percent = _read_non_proc_sensors()

@@ -13,6 +13,7 @@ use pyo3::types::{PyDict, PyList};
 use crate::round_places;
 
 const DISK_SECTOR_SIZE: u64 = 512;
+#[cfg(test)]
 const SWAP_PAGE_BYTES: u64 = 4096;
 const CPU_STALE_THRESHOLD_SEC: f64 = 4.0;
 
@@ -341,10 +342,14 @@ fn parse_psi(proc_root: &Path, resource: &str) -> (Option<f64>, Option<f64>) {
     (some_val, full_val)
 }
 
-fn parse_vmstat(proc_root: &Path) -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
+fn parse_vmstat(
+    proc_root: &Path,
+    swap_page_bytes: u64,
+) -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
     let Ok(content) = fs::read_to_string(proc_root.join("vmstat")) else {
         return (None, None, None, None);
     };
+    let page_bytes = swap_page_bytes.max(1);
     let mut allocstall: Option<u64> = None;
     let mut pgmajfault: Option<u64> = None;
     let mut pswpin: Option<u64> = None;
@@ -365,11 +370,11 @@ fn parse_vmstat(proc_root: &Path) -> (Option<u64>, Option<u64>, Option<u64>, Opt
             }
         } else if k == "pswpin" {
             if let Ok(v) = v_str.parse::<u64>() {
-                pswpin = Some(v.saturating_mul(SWAP_PAGE_BYTES));
+                pswpin = Some(v.saturating_mul(page_bytes));
             }
         } else if k == "pswpout" {
             if let Ok(v) = v_str.parse::<u64>() {
-                pswpout = Some(v.saturating_mul(SWAP_PAGE_BYTES));
+                pswpout = Some(v.saturating_mul(page_bytes));
             }
         }
     }
@@ -708,6 +713,7 @@ fn collect_into_store(
     prime_interval_sec: f64,
     cores_override: Option<usize>,
     clk_tck: f64,
+    swap_page_bytes: u64,
 ) -> Arc<Layer1ProcSnapshot> {
     let mut guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -859,7 +865,7 @@ fn collect_into_store(
 
     // 2. Parse remaining /proc and /sys files
     let mem = parse_meminfo(proc_root);
-    let (allocstall, pgmajfault, swap_sin, swap_sout) = parse_vmstat(proc_root);
+    let (allocstall, pgmajfault, swap_sin, swap_sout) = parse_vmstat(proc_root, swap_page_bytes);
     let (load_avg1, load_avg5, load_avg15) = parse_loadavg(proc_root);
     let (cpu_psi_some, _) = parse_psi(proc_root, "cpu");
     let (mem_psi_some, mem_psi_full) = parse_psi(proc_root, "memory");
@@ -1104,7 +1110,8 @@ fn convert_invol_entries(invol_by_pid: Option<Vec<(i64, f64, u64)>>) -> Option<V
     now_mono=None,
     prime_interval_sec=0.05,
     cores=None,
-    clk_tck=100.0
+    clk_tck=100.0,
+    swap_page_bytes=4096
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn sample_linux_layer1_rs(
@@ -1116,6 +1123,7 @@ pub fn sample_linux_layer1_rs(
     prime_interval_sec: f64,
     cores: Option<usize>,
     clk_tck: f64,
+    swap_page_bytes: u64,
 ) -> PyResult<Py<PyDict>> {
     let p_root = PathBuf::from(proc_root);
     let s_root = PathBuf::from(sys_root);
@@ -1130,6 +1138,7 @@ pub fn sample_linux_layer1_rs(
             prime_interval_sec,
             cores,
             clk_tck,
+            swap_page_bytes,
         )
     });
     snapshot_to_pydict(py, &snap)
@@ -1161,19 +1170,27 @@ pub struct RustLayer1Collector {
     sys_root: PathBuf,
     clk_tck: f64,
     cores: Option<usize>,
+    swap_page_bytes: u64,
     store: SnapshotStore,
 }
 
 #[pymethods]
 impl RustLayer1Collector {
     #[new]
-    #[pyo3(signature = (proc_root="/proc", sys_root="/sys", clk_tck=100.0, cores=None))]
-    fn new(proc_root: &str, sys_root: &str, clk_tck: f64, cores: Option<usize>) -> Self {
+    #[pyo3(signature = (proc_root="/proc", sys_root="/sys", clk_tck=100.0, cores=None, swap_page_bytes=4096))]
+    fn new(
+        proc_root: &str,
+        sys_root: &str,
+        clk_tck: f64,
+        cores: Option<usize>,
+        swap_page_bytes: u64,
+    ) -> Self {
         Self {
             proc_root: PathBuf::from(proc_root),
             sys_root: PathBuf::from(sys_root),
             clk_tck,
             cores,
+            swap_page_bytes,
             store: SnapshotStore::new(),
         }
     }
@@ -1197,6 +1214,7 @@ impl RustLayer1Collector {
                 prime_interval_sec,
                 self.cores,
                 self.clk_tck,
+                self.swap_page_bytes,
             )
         });
         snapshot_to_pydict(py, &snap)
@@ -1384,6 +1402,7 @@ mod tests {
             0.0,
             Some(2),
             100.0,
+            SWAP_PAGE_BYTES,
         );
         assert_eq!(s0.seq, 1);
         assert!(s0.direct_reclaim_rate.is_none());
@@ -1405,6 +1424,7 @@ mod tests {
             0.0,
             Some(2),
             100.0,
+            SWAP_PAGE_BYTES,
         );
         assert_eq!(s1.seq, 2);
         // dt = 2.0s; d_busy = 80, d_total = 200 -> 40.0%

@@ -463,7 +463,8 @@ class TestRustParityAndInsights(unittest.TestCase):
         # install.sh syntax is valid and packages Rust focusos_kernel with fallback
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         install_path = os.path.join(repo_root, "install.sh")
-        install_txt = open(install_path, "r", encoding="utf-8").read()
+        with open(install_path, "r", encoding="utf-8") as fh:
+            install_txt = fh.read()
         self.assertIn("focusos_kernel", install_txt)
         self.assertIn("maturin", install_txt)
         chk = subprocess.run(["bash", "-n", install_path], capture_output=True, text=True)
