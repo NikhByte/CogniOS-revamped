@@ -1,5 +1,6 @@
 import os
 import json
+import math
 import time
 import hashlib
 import sqlite3
@@ -18,6 +19,7 @@ except ImportError:
     types = None
 
 from os_doctor.alerts_db import create_connection, ensure_wal_mode, init_alerts_db
+from os_doctor.featuring import ML_FEATURES
 import config
 from config import ALERTS_DB_PATH, ALERTS_TABLE_NAME
 
@@ -80,63 +82,117 @@ out, base "cause" on the system-level metrics instead and say so plainly.
 # Process <-> metric correlation (unchanged from the Ollama version)
 # ---------------------------------------------------------------------------
 
+MIN_ACTIVE_CPU_PCT = 5.0
+MIN_ACTIVE_RAM_MB = 256.0
+SLEEPING_IDLE_RAM_MB = 512.0
+RAM_MB_PER_100_CPU_PCT = 4096.0
+
+
+def _pick_proc_field(metadata_row: dict, raw_row: dict, key: str):
+    if metadata_row and metadata_row.get(key) is not None:
+        return metadata_row.get(key)
+    if raw_row:
+        return raw_row.get(key)
+    return None
+
+
 def build_process_table(metadata_row: dict, raw_row: dict) -> list:
     """
-    metadata_row: {"cpu_1_pid": ..., "cpu_1_name": ..., "ram_2_status": ..., ...}
-    raw_row:      {"cpu_1_cpu_peak": 91.2, "ram_2_peak": 512.0, ...}
+    metadata_row: {"cpu_1_pid": ..., "cpu_1_name": ..., "cpu_1_cpu_peak": 91.2, ...}
+    raw_row:      legacy fallback {"cpu_1_cpu_peak": 91.2, "ram_2_peak": 512.0, ...}
 
-    Both are flat dicts keyed by the same slot prefix (cpu_1, cpu_2, ...,
-    ram_1, ram_2, ...). This re-groups them per slot AND attaches the real
-    metric value for that slot, so each process record is self-contained:
-    name + pid + the number that made it stand out.
+    Both are flat dicts keyed by the same slot prefix (cpu_1..5, ram_1..5).
+    Reads process peaks, gradients, and open_fds from metadata_row first with
+    a fallback to raw_row for historical alerts.db rows.
     """
+    metadata_row = metadata_row or {}
+    raw_row = raw_row or {}
     slots = {}
-    for key, value in metadata_row.items():
-        parts = key.split("_")
-        if len(parts) < 3:
-            continue
-        prefix, idx, field = parts[0], parts[1], "_".join(parts[2:])
-        slot_key = f"{prefix}_{idx}"
-        slots.setdefault(slot_key, {"slot": slot_key, "kind": prefix})[field] = value
+
+    for source in (metadata_row, raw_row):
+        for key, value in source.items():
+            parts = key.split("_")
+            if len(parts) < 3:
+                continue
+            prefix, idx, field = parts[0], parts[1], "_".join(parts[2:])
+            if prefix not in ("cpu", "ram") or not idx.isdigit():
+                continue
+            slot_key = f"{prefix}_{idx}"
+            slot = slots.setdefault(slot_key, {"slot": slot_key, "kind": prefix})
+            if field not in slot or slot[field] is None:
+                slot[field] = value
 
     for slot_key, fields in slots.items():
         prefix, idx = slot_key.split("_")
         if prefix == "cpu":
             fields["metric_label"] = "CPU peak %"
-            fields["metric_value"] = raw_row.get(f"cpu_{idx}_cpu_peak")
-            fields["metric_gradient"] = raw_row.get(f"cpu_{idx}_cpu_peak_gradient")
+            fields["metric_value"] = _pick_proc_field(metadata_row, raw_row, f"cpu_{idx}_cpu_peak")
+            fields["metric_gradient"] = _pick_proc_field(metadata_row, raw_row, f"cpu_{idx}_cpu_peak_gradient")
         elif prefix == "ram":
             fields["metric_label"] = "RAM peak (MB)"
-            fields["metric_value"] = raw_row.get(f"ram_{idx}_peak")
-            fields["metric_gradient"] = raw_row.get(f"ram_{idx}_peak_gradient")
-            fields["open_fds"] = raw_row.get(f"ram_{idx}_open_fds")
+            fields["metric_value"] = _pick_proc_field(metadata_row, raw_row, f"ram_{idx}_peak")
+            fields["metric_gradient"] = _pick_proc_field(metadata_row, raw_row, f"ram_{idx}_peak_gradient")
+            fields["open_fds"] = _pick_proc_field(metadata_row, raw_row, f"ram_{idx}_open_fds")
 
     return list(slots.values())
 
 
 def get_top_process(process_table: list) -> Optional[dict]:
     """
-    Picks the single worst offender by metric_value, skipping empty slots
-    (name is blank/0 when fewer than 5 processes were captured that tick).
-    Returns None if nothing usable was found — caller falls back to
-    system-level metrics only.
+    Picks the single worst offender across active CPU and RAM process slots,
+    ignoring empty/idle entries and normalizing CPU% against RAM (MB) so
+    dormant resident memory cannot drown out active CPU hogs or system stalls.
     """
     candidates = []
-    for record in process_table:
+    for record in process_table or []:
         name = record.get("name")
         if name in (None, "", 0, 0.0):
             continue
+        name_clean = str(name).strip().lower()
+        if name_clean in ("", "0", "0.0", "nan", "none", "idle", "system idle process", "swapper") or name_clean.startswith("swapper/"):
+            continue
+
+        status_clean = str(record.get("status") or "").strip().lower()
+        if status_clean == "idle":
+            continue
+
         try:
             value = float(record.get("metric_value"))
         except (TypeError, ValueError):
             continue
-        candidates.append((value, record))
+        if not math.isfinite(value) or value <= 0.0:
+            continue
+
+        grad_raw = record.get("metric_gradient")
+        try:
+            gradient = float(grad_raw) if grad_raw is not None else None
+            if gradient is not None and not math.isfinite(gradient):
+                gradient = None
+        except (TypeError, ValueError):
+            gradient = None
+
+        kind = record.get("kind")
+        if kind == "cpu":
+            if value < MIN_ACTIVE_CPU_PCT:
+                continue
+            normalized_score = value / 100.0
+        elif kind == "ram":
+            actively_growing = gradient is not None and gradient >= 10.0
+            if value < MIN_ACTIVE_RAM_MB and not actively_growing:
+                continue
+            if status_clean == "sleeping" and gradient is not None and gradient <= 0.0 and value < SLEEPING_IDLE_RAM_MB:
+                continue
+            normalized_score = value / RAM_MB_PER_100_CPU_PCT
+        else:
+            continue
+
+        candidates.append((normalized_score, value, record))
 
     if not candidates:
         return None
 
-    candidates.sort(key=lambda pair: pair[0], reverse=True)
-    return candidates[0][1]
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return candidates[0][2]
 
 
 def get_top_system_metrics(raw_row: dict, scaled_row: dict, top_n: int = TOP_N_METRICS) -> list:
@@ -161,35 +217,92 @@ def get_top_system_metrics(raw_row: dict, scaled_row: dict, top_n: int = TOP_N_M
 # Deterministic severity / confidence (unchanged — not left to the LLM)
 # ---------------------------------------------------------------------------
 
+ISSUE_LABELS_BY_FEATURE: Dict[str, str] = {
+    # A. Scheduler / CPU contention
+    "nr_running_per_core": "Scheduler congestion (run queue saturation)",
+    "involuntary_context_switch_rate": "Scheduler congestion (context switch storm)",
+    "uninterruptible_d_state_count": "Disk I/O stall (blocked D-state tasks)",
+    # B. CPU
+    "cpu_usage_percent": "High CPU utilization",
+    "cpu_usage_percent_gradient": "CPU usage spike",
+    "cpu_iowait_time": "High disk I/O (CPU I/O wait)",
+    "cpu_psi_some_avg10": "CPU pressure stall",
+    # C. Memory
+    "memory_percent": "High memory utilization",
+    "memory_percent_gradient": "Memory usage spike",
+    "memory_psi_full_avg10": "Memory pressure stall",
+    "direct_reclaim_rate": "Memory pressure (direct page reclaim)",
+    "major_page_fault_rate": "Memory pressure (major page faults)",
+    "swap_out_rate": "Memory pressure (high swap usage)",
+    # D. Storage / I/O
+    "disk_read_mb_s": "High disk read I/O",
+    "disk_write_mb_s": "High disk write I/O",
+    "io_latency": "High disk I/O latency",
+    "io_psi_some_avg10": "Disk I/O pressure stall",
+    "io_psi_full_avg10": "Severe disk I/O pressure stall",
+    # E. Resource leaks
+    "open_fds_gradient": "Resource leak (open file descriptors)",
+    "thread_count_gradient": "Resource leak (rapid thread growth)",
+    "zombie_process_count": "Resource leak (zombie process accumulation)",
+    # F. Hardware / thermal
+    "cpu_frequency_deviation": "Thermal throttling (CPU frequency drop)",
+    "thermal_throttling_events": "Thermal throttling",
+    # G. Network
+    "tcp_retrans_rate": "Network anomaly (TCP retransmissions)",
+}
+
+# Non-CPU/non-memory domains (disk I/O, scheduler, leak, thermal, network)
+# take precedence over resident CPU/RAM processes so system-level stalls are never masked.
+PRIORITY_METRIC_FEATURES = frozenset({
+    "nr_running_per_core",
+    "involuntary_context_switch_rate",
+    "uninterruptible_d_state_count",
+    "cpu_iowait_time",
+    "disk_read_mb_s",
+    "disk_write_mb_s",
+    "io_latency",
+    "io_psi_some_avg10",
+    "io_psi_full_avg10",
+    "open_fds_gradient",
+    "thread_count_gradient",
+    "zombie_process_count",
+    "cpu_frequency_deviation",
+    "thermal_throttling_events",
+    "tcp_retrans_rate",
+})
+
+
 def determine_issue_label(top_process: Optional[dict], top_metrics: list) -> str:
     """
-    Short human-readable label for what KIND of anomaly this is — the
-    "Detected Issue" line on the report card. Derived from whichever
-    signal is strongest, same rule-based reasoning as severity: this
-    needs to be consistent every time, not left to the LLM to phrase
-    differently on each call.
+    Deterministic human-readable label for all 24 ML_FEATURES.
+    Prioritizes the top deviating metric when it signals disk I/O, scheduler,
+    resource leak, thermal, or network anomalies (or strong baseline deviation),
+    falling back to the top active CPU/RAM process when appropriate.
     """
+    if top_metrics:
+        top_entry = top_metrics[0]
+        worst_name = top_entry[0] if isinstance(top_entry, (tuple, list)) and top_entry else str(top_entry)
+        try:
+            worst_dev = abs(float(top_entry[2])) if isinstance(top_entry, (tuple, list)) and len(top_entry) >= 3 else float("inf")
+        except (TypeError, ValueError):
+            worst_dev = float("inf")
+
+        if worst_name in PRIORITY_METRIC_FEATURES:
+            return ISSUE_LABELS_BY_FEATURE[worst_name]
+
+        if worst_name in ISSUE_LABELS_BY_FEATURE and (top_process is None or worst_dev >= 1.0):
+            return ISSUE_LABELS_BY_FEATURE[worst_name]
+
     if top_process and top_process.get("kind") == "cpu":
         return "High CPU utilization"
     if top_process and top_process.get("kind") == "ram":
         return "High memory utilization"
 
-    # No single process stood out — fall back to whichever system metric
-    # deviated most (top_metrics is already sorted by |deviation|).
     if top_metrics:
-        worst_name = top_metrics[0][0]
-        if "swap" in worst_name:
-            return "Memory pressure (high swap usage)"
-        if "disk" in worst_name:
-            return "High disk I/O"
-        if "net" in worst_name:
-            return "Network anomaly"
-        if "cpu" in worst_name:
-            return "High CPU utilization"
-        if "memory" in worst_name:
-            return "High memory utilization"
-        if "load_avg" in worst_name or "ctx_switches" in worst_name:
-            return "Scheduler congestion"
+        top_entry = top_metrics[0]
+        worst_name = top_entry[0] if isinstance(top_entry, (tuple, list)) and top_entry else str(top_entry)
+        if worst_name in ISSUE_LABELS_BY_FEATURE:
+            return ISSUE_LABELS_BY_FEATURE[worst_name]
 
     return "Unclassified anomaly"
 
@@ -307,9 +420,14 @@ def call_llm(user_prompt: str, retries: int = 2) -> Optional[str]:
         or getattr(config, "GROQ_API_KEY", "")
     )
     if effective_groq_key and effective_groq_key != "your_groq_api_key_here" and Groq is not None:
-        configured_model = (
+        raw_model = (
             os.environ.get("GROQ_MODEL")
             or getattr(config, "GROQ_MODEL", "llama-3.3-70b-versatile")
+        )
+        configured_model = (
+            config._normalize_groq_model(raw_model)
+            if hasattr(config, "_normalize_groq_model")
+            else (raw_model or "llama-3.3-70b-versatile")
         )
         models_to_try = [configured_model]
         for fallback in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant"):
@@ -356,17 +474,24 @@ def call_llm(user_prompt: str, retries: int = 2) -> Optional[str]:
         except Exception as exc:
             print(f"[llm_layer] Groq initialization error: {exc}")
 
-    # 2. Secondary fallback: Gemini API if GEMMA_API_KEY is configured
-    if GEMMA_API_KEY and genai is not None:
+    # 2. Secondary fallback: Gemini API if GEMMA_API_KEY / GEMINI_API_KEY is configured
+    effective_gemma_key = (
+        os.environ.get("GEMMA_API_KEY")
+        or os.environ.get("GEMINI_API_KEY")
+        or os.environ.get("gem_api_key")
+        or GEMMA_API_KEY
+    )
+    effective_gemma_model = os.environ.get("GEMMA_MODEL") or os.environ.get("GEMINI_MODEL") or GEMMA_MODEL
+    if effective_gemma_key and genai is not None:
         last_error = None
         for attempt in range(retries + 1):
             try:
                 client = genai.Client(
-                    api_key=GEMMA_API_KEY,
+                    api_key=effective_gemma_key,
                     http_options=types.HttpOptions(timeout=REQUEST_TIMEOUT_MS),
                 )
                 response = client.models.generate_content(
-                    model=GEMMA_MODEL,
+                    model=effective_gemma_model,
                     contents=user_prompt,
                     config=types.GenerateContentConfig(
                         system_instruction=SYSTEM_PROMPT,

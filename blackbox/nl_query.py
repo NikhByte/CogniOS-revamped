@@ -12,9 +12,12 @@ load_dotenv(dotenv_path=Path(__file__).resolve().parent.parent / ".env")
 from groq import Groq
 from blackbox.recorder import get_blackbox_conn
 from blackbox.replay import build_llm_context
+import config
 from config import GROQ_API_KEY, GROQ_MODEL
 
 load_dotenv()
+
+MAX_CHAT_HISTORY = 10
 
 
 # ============================================================================
@@ -225,16 +228,20 @@ def query_telemetry(
             f"{context_str}\n\n"
             f"User Question: {user_query}"
         )
-        _chat_history.append({"role": "user", "content": full_user_content})
+        user_msg = {"role": "user", "content": full_user_content}
+        bounded_history = (_chat_history + [user_msg])[-MAX_CHAT_HISTORY:]
         response = ask_groq(
             user_content='',
             system_prompt=SYSTEM_PROMPT,
             model=model,
             stream=stream,
             api_key=api_key,
-            history=_chat_history
+            history=bounded_history
         )
+        _chat_history.append(user_msg)
         _chat_history.append({"role": "assistant", "content": response})
+        if len(_chat_history) > MAX_CHAT_HISTORY:
+            del _chat_history[:-MAX_CHAT_HISTORY]
         
         # Output validation - check if response stayed on topic
         is_valid, validation_reason = _validate_response_on_topic(response)
@@ -248,8 +255,16 @@ def query_telemetry(
             conn.close()
 
 
+def _resolve_groq_model(model: str | None) -> str:
+    candidate = model or os.environ.get("GROQ_MODEL") or getattr(config, "GROQ_MODEL", "llama-3.3-70b-versatile")
+    if hasattr(config, "_normalize_groq_model"):
+        return config._normalize_groq_model(candidate)
+    return str(candidate).strip() or "llama-3.3-70b-versatile"
+
+
 def _groq_chat_completion(client, model, messages, stream, max_tokens, temperature):
-    models_to_try = [model]
+    resolved_model = _resolve_groq_model(model)
+    models_to_try = [resolved_model]
     for fb in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant"):
         if fb not in models_to_try:
             models_to_try.append(fb)
@@ -294,27 +309,28 @@ def ask_groq(
     api_key: str | None = None,
     history: list | None = None
 ) -> str:
-    effective_api_key = api_key or os.environ.get("GROQ_API_KEY") or GROQ_API_KEY
+    effective_api_key = api_key or os.environ.get("GROQ_API_KEY") or getattr(config, "GROQ_API_KEY", "") or GROQ_API_KEY
     if not effective_api_key or effective_api_key == "your_groq_api_key_here":
         raise ValueError(
             "GROQ_API_KEY is not set or contains the default placeholder. "
             "Please set your GROQ_API_KEY in the .env file."
         )
 
+    effective_model = _resolve_groq_model(model)
     client = Groq(api_key=effective_api_key)
 
     messages = []
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})
     if history:
-        messages += history
+        messages += list(history)[-MAX_CHAT_HISTORY:]
     elif user_content:
         messages.append({"role": "user", "content": user_content})
 
     if stream:
         completion = _groq_chat_completion(
             client=client,
-            model=model,
+            model=effective_model,
             messages=messages,
             stream=True,
             max_tokens=3000,
@@ -331,11 +347,11 @@ def ask_groq(
     else:
         completion = _groq_chat_completion(
             client=client,
-            model=model,
+            model=effective_model,
             messages=messages,
             stream=False,
             max_tokens=1500,
-            temperature=1.0,
+            temperature=0.3,
         )
         response_text = completion.choices[0].message.content or ""
         return response_text

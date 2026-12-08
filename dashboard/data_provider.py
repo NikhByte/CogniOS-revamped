@@ -16,9 +16,11 @@ import math
 import random
 import re
 import signal
+import socket
 import sqlite3
 import subprocess
 from datetime import datetime
+from urllib.parse import urlparse
 import pandas as pd
 import psutil
 
@@ -789,6 +791,74 @@ def get_os_doctor_diagnoses(limit=20, severity_filter=None, search_query=None):
     return diagnoses
 
 
+def _is_ollama_reachable(ollama_url: str | None = None, timeout: float = 0.15) -> bool:
+    """Fast local socket probe to check whether an Ollama daemon is listening."""
+    raw_url = (
+        ollama_url
+        or os.environ.get("OLLAMA_HOST")
+        or os.environ.get("OLLAMA_URL")
+        or "http://127.0.0.1:11434"
+    ).strip()
+    if "://" not in raw_url:
+        raw_url = f"http://{raw_url}"
+    parsed = urlparse(raw_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 11434
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def detect_active_llm_provider() -> str:
+    """Dynamically detects the active OS Doctor LLM provider (Groq, Gemini, or Ollama)."""
+    groq_key = (
+        os.environ.get("GROQ_API_KEY")
+        or getattr(config, "GROQ_API_KEY", "")
+        or ""
+    ).strip()
+    if groq_key and groq_key != "your_groq_api_key_here":
+        raw_model = (
+            os.environ.get("GROQ_MODEL")
+            or getattr(config, "GROQ_MODEL", "llama-3.3-70b-versatile")
+        )
+        groq_model = (
+            config._normalize_groq_model(raw_model)
+            if hasattr(config, "_normalize_groq_model")
+            else (str(raw_model or "").strip() or "llama-3.3-70b-versatile")
+        )
+        return f"Groq ({groq_model})"
+
+    gemini_key = (
+        os.environ.get("GEMMA_API_KEY")
+        or os.environ.get("GEMINI_API_KEY")
+        or os.environ.get("gem_api_key")
+        or getattr(config, "GEMMA_API_KEY", "")
+        or getattr(config, "GEMINI_API_KEY", "")
+        or ""
+    ).strip()
+    if gemini_key and gemini_key not in ("your_gemini_api_key_here", "your_gemma_api_key_here"):
+        gemini_model = (
+            os.environ.get("GEMMA_MODEL")
+            or os.environ.get("GEMINI_MODEL")
+            or getattr(config, "GEMMA_MODEL", "")
+            or getattr(config, "GEMINI_MODEL", "")
+            or "gemma-4-26b-a4b-it"
+        ).strip()
+        return f"Gemini ({gemini_model})"
+
+    ollama_model = (
+        os.environ.get("OLLAMA_MODEL")
+        or getattr(config, "OLLAMA_MODEL", "gemma2:2b")
+        or "gemma2:2b"
+    ).strip()
+    if _is_ollama_reachable():
+        return f"Ollama ({ollama_model})"
+
+    return "Offline (No LLM)"
+
+
 def get_os_doctor_summary_stats():
     """Calculates summary statistics for OS Doctor AI diagnoses."""
     stats = {
@@ -796,7 +866,7 @@ def get_os_doctor_summary_stats():
         "critical_high_count": 0,
         "avg_confidence": 0.0,
         "latest_issue": "None",
-        "provider": "Ollama (gemma2:2b)"
+        "provider": detect_active_llm_provider(),
     }
     try:
         if os.path.exists(ALERTS_DB_PATH):
