@@ -213,8 +213,10 @@ class WorkloadStateManager:
         # 1. If no rule bucket met RULE_ATTRIBUTION_THRESHOLD / RULE_MIN_EVIDENCE_SCORE (or score < 0.30)
         #    and the 7-class XGBoost model is confident, adopt ML's predicted 7-class workload.
         # 2. If Rule Engine only matched BROWSING via browser tabs while 7-class ML confidently detects
-        #    WebRTC VIDEO_CALL (symmetric UDP stream inside browser), disambiguate to VIDEO_CALL.
+        #    WebRTC VIDEO_CALL (symmetric UDP stream inside browser), disambiguate to VIDEO_CALL and
+        #    carry forward the active BROWSING host carrier processes so the call browser is prioritized.
         # 3. If both Rule Engine and 7-class ML agree on the same workload, fuse confidence.
+        webrtc_carrier_res = None
         if (
             (candidate_workload == "UNKNOWN" or top_score < 0.30)
             and ml_valid
@@ -224,13 +226,15 @@ class WorkloadStateManager:
             candidate_workload = ml_workload
             score_to_use = ml_conf
             score_source = "XGBoost ML Model"
+            if candidate_workload == "VIDEO_CALL" and scored_buckets.get("BROWSING", {}).get("matched_processes"):
+                webrtc_carrier_res = scored_buckets["BROWSING"]
         elif (
             candidate_workload == "BROWSING"
             and ml_valid
             and ml_workload == "VIDEO_CALL"
             and ml_conf >= 0.75
-            and (top_res is None or float(top_res.get("cpu_attribution", 0.0)) < attribution_threshold)
         ):
+            webrtc_carrier_res = top_res
             candidate_workload = "VIDEO_CALL"
             score_to_use = ml_conf
             score_source = "XGBoost ML Model"
@@ -241,8 +245,17 @@ class WorkloadStateManager:
             score_to_use = max(0.0, top_score)
             score_source = "Rule Engine"
 
-        # Resolve bucket metrics strictly for the winning candidate_workload (never leak another bucket's PIDs!)
+        # Resolve bucket metrics strictly for the winning candidate_workload, preserving
+        # qualified BROWSING carrier PIDs only when WebRTC promotes a browser session to VIDEO_CALL.
         winning_res = scored_buckets.get(candidate_workload) if candidate_workload in scored_buckets else None
+        carrier_bucket = None
+        if (
+            candidate_workload == "VIDEO_CALL"
+            and (not winning_res or not winning_res.get("matched_processes"))
+            and webrtc_carrier_res is not None
+        ):
+            winning_res = webrtc_carrier_res
+            carrier_bucket = "BROWSING"
         winning_pers = persistence_map.get(candidate_workload, 0.0)
         self.history.append({"workload": candidate_workload, "score": score_to_use})
 
@@ -257,13 +270,14 @@ class WorkloadStateManager:
                     f"XGBoost Network Signature: {ml_workload} ({ml_conf * 100:.1f}%) — overridden by active {candidate_workload} process load"
                 )
 
-        target_pids = self._filter_bucket_pids(candidate_workload, winning_res)
+        pid_filter_bucket = carrier_bucket or candidate_workload
+        target_pids = self._filter_bucket_pids(pid_filter_bucket, winning_res)
 
         if winning_res and winning_res.get("matched_processes"):
             matched_procs = [
                 p for p in winning_res["matched_processes"]
-                if candidate_workload not in WORKLOAD_BUCKETS
-                or match_process_to_bucket(str(p.get("name") or "")) == candidate_workload
+                if pid_filter_bucket not in WORKLOAD_BUCKETS
+                or match_process_to_bucket(str(p.get("name") or "")) == pid_filter_bucket
             ]
             top_proc_name = matched_procs[0]["name"] if matched_procs else "system"
             for p in matched_procs[:5]:

@@ -56,13 +56,6 @@ WORKLOADS = {
     },
 }
 
-# FocusOS config
-COMPILERS = ["gcc", "g++", "clang", "make", "ninja", "rustc", "javac"]
-BROWSERS = ["chrome", "firefox", "brave", "msedge"]
-CALLS = ["zoom", "teams", "slack", "discord", "skype", "webex"]
-IDES = ["code", "code-insiders", "sublime", "vim", "nvim"]
-GAMES = ["steam", "csgo", "dota2", "hl2_linux", "minecraft"]
-
 # FocusOS Rule Engine Config
 RULE_CPU_ACTIVE_THRESHOLD = 2.0   # process CPU% to be "relevant"
 RULE_RAM_ACTIVE_THRESHOLD = 150.0  # process RAM RSS in MB to be "relevant"

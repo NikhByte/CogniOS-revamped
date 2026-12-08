@@ -22,9 +22,15 @@ import pandas as pd
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config import DB_PATH, SLIDING_WIND_N
 from focusos.kernel import get_rust_kernel
+from focusos.rules.process_vocab import (
+    FEATURE_TOKENS,
+    _is_dynamic_linker_or_excluded,
+)
 from focusos.sliding_window import (
     MAX_SESSION_GAP_SEC,
     MAX_WINDOW_STALE_SEC,
+    MONOTONIC_FEATURE_COUNTERS,
+    contiguous_counter_cut_index,
     get_cached_read_connection,
     get_window_from_db,
 )
@@ -32,23 +38,8 @@ from utils.helpers import contiguous_suffix_start_index, to_utc_epoch
 
 MAX_FEATURE_GAP_SEC = MAX_SESSION_GAP_SEC
 
-# Monotonic cumulative kernel counters that reset on OS reboot or interface reset.
-MONOTONIC_COUNTER_COLUMNS = (
-    "net_bytes_sent",
-    "net_bytes_recv",
-    "net_bytes_received",
-    "net_packets_sent",
-    "net_packets_recv",
-    "disk_read_time",
-    "disk_write_time",
-    "disk_read_bytes",
-    "disk_write_bytes",
-    "cpu_ctx_switches",
-    "cpu_user_time",
-    "cpu_system_time",
-    "cpu_idle_time",
-    "cpu_busy_time",
-)
+# Monotonic cumulative kernel counters actively consumed by the 22-feature vector.
+MONOTONIC_COUNTER_COLUMNS = MONOTONIC_FEATURE_COUNTERS
 
 # Canonical 22-Feature Schema aligned with live layer1_sys units and 7-class dataset
 FEATURE_COLUMNS = [
@@ -76,55 +67,10 @@ FEATURE_COLUMNS = [
     "compiler_active",
 ]
 
-_VSCODE_TOKENS = (
-    "code",
-    "code-insiders",
-    "vsls-agent",
-    "antigravity",
-    "antigravity-ide",
-    "sublime",
-    "sublime_text",
-    "pycharm",
-    "cursor",
-    "idea",
-    "nvim",
-    "vim",
-)
-_BROWSER_TOKENS = (
-    "chrome",
-    "chromium",
-    "google-chrome",
-    "google-chrome-stable",
-    "firefox",
-    "brave",
-    "msedge",
-    "opera",
-    "vivaldi",
-)
-_COMPILER_TOKENS = (
-    "gcc",
-    "cc1",
-    "cc1plus",
-    "g++",
-    "clang",
-    "clang++",
-    "rustc",
-    "javac",
-    "make",
-    "ninja",
-    "cargo",
-    "ld",
-    "as",
-    "collect2",
-    "cmake",
-)
-_INFRA_EXCLUDE = (
-    "python",
-    "python3",
-    "cognios",
-    "streamlit",
-    "cognios_as_daemon",
-)
+_VSCODE_TOKENS = tuple(FEATURE_TOKENS["vscode"])
+_BROWSER_TOKENS = tuple(FEATURE_TOKENS["browser"])
+_COMPILER_TOKENS = tuple(FEATURE_TOKENS["compiler"])
+_INFRA_EXCLUDE = tuple(FEATURE_TOKENS["infra_exclude"])
 
 
 def _compile_delimited_regex(tokens: tuple[str, ...]) -> re.Pattern:
@@ -159,19 +105,13 @@ SELECT
     cpu_system_time,
     cpu_psi_some_avg10,
     COALESCE(memory_psi_some_avg10, memory_psi_full_avg10),
-    io_psi_some_avg10,
-    net_packets_sent,
-    net_packets_recv,
-    disk_read_time,
-    disk_write_time,
-    cpu_idle_time,
-    cpu_busy_time
+    io_psi_some_avg10
 FROM layer1_sys
 ORDER BY id DESC
 LIMIT ?
 """
 
-_FAST_DB_MONOTONIC_COL_INDICES = (5, 6, 14, 15, 16, 20, 21, 22, 23, 24, 25)
+_FAST_DB_MONOTONIC_COL_INDICES = (5, 6, 14, 15, 16)
 
 
 def _raw_col_to_float_list(df: pd.DataFrame, idx: int) -> list[float]:
@@ -238,22 +178,18 @@ def _compute_contiguous_cut(
         elif any(e is not None for e in epochs):
             cut_idx = n_rows
 
-    if n_rows > 1 and cut_idx < n_rows:
-        isfinite = math.isfinite
+    if n_rows > 1 and cut_idx < n_rows - 1:
+        counter_series = []
         for col in MONOTONIC_COUNTER_COLUMNS:
             idx = col_map.get(col)
-            if idx is None or cut_idx >= n_rows - 1:
+            if idx is None:
                 continue
             vals = _raw_col_to_float_list(df, idx)
             if extracted_cache is not None:
                 extracted_cache[idx] = vals
-            stop_i = max(0, cut_idx)
-            for i in range(n_rows - 1, stop_i, -1):
-                curr = vals[i]
-                prev = vals[i - 1]
-                if (curr < prev - 1e-9) and isfinite(curr) and isfinite(prev):
-                    cut_idx = i
-                    break
+            counter_series.append(vals)
+        if counter_series:
+            cut_idx = max(cut_idx, contiguous_counter_cut_index(counter_series, stop_idx=cut_idx))
 
     return cut_idx, epochs
 
@@ -377,7 +313,7 @@ def _scan_process_flags_py(process_strings: list[str]) -> tuple[float, float, fl
                 if not name_str:
                     continue
                 name_lower = os.path.basename(name_str.strip().lower())
-                if not name_lower:
+                if not name_lower or _is_dynamic_linker_or_excluded(name_lower):
                     continue
 
                 if not vscode_active and _VSCODE_RE.search(name_lower):
@@ -385,13 +321,15 @@ def _scan_process_flags_py(process_strings: list[str]) -> tuple[float, float, fl
                 if not browser_active and _BROWSER_RE.search(name_lower):
                     browser_active = True
                 if not compiler_active and not any(ex in name_lower for ex in _INFRA_EXCLUDE):
-                    if _COMPILER_RE.search(name_lower) or ("code" in name_lower and cpu_val > 50.0):
+                    if _COMPILER_RE.search(name_lower):
                         compiler_active = True
 
                 if vscode_active and browser_active and compiler_active:
                     return 1.0, 1.0, 1.0
         else:
             lower = trimmed.lower()
+            if _is_dynamic_linker_or_excluded(lower):
+                continue
             if not vscode_active and _VSCODE_RE.search(lower):
                 vscode_active = True
             if not browser_active and _BROWSER_RE.search(lower):
@@ -589,6 +527,15 @@ def extract_features_py(df: pd.DataFrame, cpu_cores: int | None = None) -> pd.Da
         return None
 
 
+def _extract_rust_feature_vector(rk, dt: float, cores: int, float_cols, proc_list: list[str], n_rows: int) -> list[float]:
+    if hasattr(rk, "extract_features_packed_rs") and n_rows > 0:
+        packed_arr = np.asarray(float_cols, dtype=np.float64)
+        return rk.extract_features_packed_rs(
+            float(dt), int(cores), int(n_rows), packed_arr.tobytes(), proc_list
+        )
+    return rk.extract_features_rs(float(dt), int(cores), *float_cols, proc_list)
+
+
 def extract_features(df: pd.DataFrame, cpu_cores: int | None = None) -> pd.DataFrame | None:
     """
     Extracts the 22-feature statistical vector from a sliding window telemetry DataFrame.
@@ -603,7 +550,10 @@ def extract_features(df: pd.DataFrame, cpu_cores: int | None = None) -> pd.DataF
             return None
         rk = get_rust_kernel()
         if rk is not None:
-            values = rk.extract_features_rs(*args)
+            dt, cores = args[0], args[1]
+            float_cols = args[2:20]
+            proc_list = args[20]
+            values = _extract_rust_feature_vector(rk, dt, cores, float_cols, proc_list, len(float_cols[0]))
         else:
             values = _extract_feature_vector_py(*args)
         return _values_to_dataframe(values)
@@ -650,21 +600,14 @@ def extract_features_from_db_with_status(
         if row_count > 1:
             if any(e is not None for e in epochs):
                 cut_idx = max(cut_idx, contiguous_suffix_start_index(epochs, max_gap_sec=max_gap_sec))
-            for col_i in _FAST_DB_MONOTONIC_COL_INDICES:
-                if cut_idx >= row_count - 1:
-                    break
-                c_vals = cols_uz[col_i]
-                stop_i = max(0, cut_idx)
-                for i in range(row_count - 1, stop_i, -1):
-                    curr_raw = c_vals[i]
-                    prev_raw = c_vals[i - 1]
-                    if curr_raw is None or prev_raw is None:
-                        continue
-                    curr = float(curr_raw)
-                    prev = float(prev_raw)
-                    if math.isfinite(curr) and math.isfinite(prev) and (curr < prev - 1e-9):
-                        cut_idx = max(cut_idx, i)
-                        break
+            if cut_idx < row_count - 1:
+                cut_idx = max(
+                    cut_idx,
+                    contiguous_counter_cut_index(
+                        (cols_uz[col_i] for col_i in _FAST_DB_MONOTONIC_COL_INDICES),
+                        stop_idx=cut_idx,
+                    ),
+                )
 
         eff_count = row_count - cut_idx
         if eff_count <= 0:
@@ -684,17 +627,26 @@ def extract_features_from_db_with_status(
             v if isinstance(v, str) else ("" if v is None else str(v))
             for v in proc_slice
         ]
-        nan = float("nan")
-        float_cols = [
-            [nan if v is None else float(v) for v in (col[cut_idx:] if cut_idx > 0 else col)]
-            for col in cols_uz[2:20]
-        ]
 
         rk = get_rust_kernel()
-        if rk is not None:
-            values = rk.extract_features_rs(dt, cores, *float_cols, proc_list)
+        if rk is not None and hasattr(rk, "extract_features_packed_rs"):
+            packed = np.empty((18, eff_count), dtype=np.float64)
+            for k, col in enumerate(cols_uz[2:20]):
+                col_slice = col[cut_idx:] if cut_idx > 0 else col
+                packed[k] = np.asarray(col_slice, dtype=np.float64)
+            values = rk.extract_features_packed_rs(
+                float(dt), int(cores), int(eff_count), packed.tobytes(), proc_list
+            )
         else:
-            values = _extract_feature_vector_py(dt, cores, *float_cols, proc_list)
+            nan = float("nan")
+            float_cols = [
+                [nan if v is None else float(v) for v in (col[cut_idx:] if cut_idx > 0 else col)]
+                for col in cols_uz[2:20]
+            ]
+            if rk is not None:
+                values = rk.extract_features_rs(dt, cores, *float_cols, proc_list)
+            else:
+                values = _extract_feature_vector_py(dt, cores, *float_cols, proc_list)
         return _values_to_dataframe(values), eff_count, "ok"
     except sqlite3.OperationalError:
         # Legacy DB table missing newer columns: fall back cleanly to generic DataFrame path

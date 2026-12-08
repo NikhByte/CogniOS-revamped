@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 
@@ -11,6 +12,14 @@ import config
 from focusos.kernel import get_rust_kernel
 
 
+def _finite_or_zero(val: float) -> float:
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    return f if math.isfinite(f) else 0.0
+
+
 def compute_cpu_attribution_py(
     bucket_cpu_sum: float,
     system_cpu_used: float,
@@ -18,16 +27,18 @@ def compute_cpu_attribution_py(
     denominator: str = "active_load",
 ) -> float:
     """Pure-Python reference implementation of CPU Resource Attribution Score."""
-    if system_cpu_used <= 0.1 or bucket_cpu_sum <= 0.0:
+    b_cpu = _finite_or_zero(bucket_cpu_sum)
+    s_cpu = _finite_or_zero(system_cpu_used)
+    if s_cpu <= 0.1 or b_cpu <= 0.0:
         return 0.0
 
     cores = max(1, int(total_cores))
-    bucket_norm_cpu = float(bucket_cpu_sum) / cores
+    bucket_norm_cpu = b_cpu / cores
 
     if denominator == "host_capacity":
         attr = bucket_norm_cpu / 100.0
     else:
-        attr = bucket_norm_cpu / max(float(system_cpu_used), 0.1)
+        attr = bucket_norm_cpu / max(s_cpu, 0.1)
 
     return min(1.0, max(0.0, round(attr, 4)))
 
@@ -38,11 +49,23 @@ def compute_ram_attribution_py(
     denominator: str = "used_memory",
 ) -> float:
     """Pure-Python reference implementation of RAM Resource Attribution Score."""
-    if system_rss_used_mb <= 1.0 or bucket_rss_mb <= 0.0:
+    b_ram = _finite_or_zero(bucket_rss_mb)
+    s_ram = _finite_or_zero(system_rss_used_mb)
+    if s_ram <= 1.0 or b_ram <= 0.0:
         return 0.0
 
-    attr = float(bucket_rss_mb) / float(system_rss_used_mb)
+    attr = b_ram / s_ram
     return min(1.0, max(0.0, round(attr, 4)))
+
+
+_EVIDENCE_WEIGHTS = {
+    "COMPILATION": 1.0,
+    "GAMING": 0.9,
+    "MEDIA_PROCESSING": 0.85,
+    "VIDEO_CALL": 0.80,
+    "CODING": 0.7,
+    "BROWSING": 0.7,
+}
 
 
 def compute_evidence_score_py(matched_proc_count: int, bucket: str) -> float:
@@ -50,12 +73,7 @@ def compute_evidence_score_py(matched_proc_count: int, bucket: str) -> float:
     if matched_proc_count <= 0:
         return 0.0
 
-    weight = (
-        1.0
-        if bucket == "COMPILATION"
-        else (0.9 if bucket == "GAMING" else (0.7 if bucket in ("CODING", "BROWSING") else 0.6))
-    )
-
+    weight = _EVIDENCE_WEIGHTS.get(bucket, 0.6)
     score = int(matched_proc_count) * weight
     return round(score, 2)
 
@@ -68,7 +86,12 @@ def compute_workload_score_py(
     weights: dict | None = None,
 ) -> float:
     """Pure-Python reference implementation of multi-dimensional Workload Dominance Score."""
-    if cpu_attr <= 0.0 and ram_attr <= 0.0 and evidence_score <= 0.0:
+    c_attr = _finite_or_zero(cpu_attr)
+    r_attr = _finite_or_zero(ram_attr)
+    ev = _finite_or_zero(evidence_score)
+    p_ratio = min(1.0, max(0.0, _finite_or_zero(persistence_ratio)))
+
+    if c_attr <= 0.0 and r_attr <= 0.0 and ev <= 0.0:
         return 0.0
 
     if weights is None:
@@ -79,13 +102,13 @@ def compute_workload_score_py(
             "persistence": float(getattr(config, "RULE_SCORE_WEIGHT_PERSISTENCE", 0.10)),
         }
 
-    norm_evidence = min(1.0, float(evidence_score) / 3.0)
+    norm_evidence = min(1.0, max(0.0, ev / 3.0))
 
     score = (
-        float(weights["cpu"]) * float(cpu_attr)
-        + float(weights["ram"]) * float(ram_attr)
-        + float(weights["evidence"]) * norm_evidence
-        + float(weights["persistence"]) * min(1.0, max(0.0, float(persistence_ratio)))
+        _finite_or_zero(weights["cpu"]) * c_attr
+        + _finite_or_zero(weights["ram"]) * r_attr
+        + _finite_or_zero(weights["evidence"]) * norm_evidence
+        + _finite_or_zero(weights["persistence"]) * p_ratio
     )
 
     return round(score, 4)
@@ -142,9 +165,14 @@ def compute_persistence_ratio_py(
     window_size: int = getattr(config, "PERSISTENCE_WINDOW", 8),
 ) -> float:
     """Pure-Python reference implementation of rolling persistence ratio."""
-    if window_size <= 0 or active_cycles <= 0:
+    try:
+        ac = float(active_cycles)
+        ws = float(window_size)
+    except (TypeError, ValueError):
         return 0.0
-    ratio = float(active_cycles) / float(window_size)
+    if not math.isfinite(ac) or not math.isfinite(ws) or ws <= 0.0 or ac <= 0.0:
+        return 0.0
+    ratio = ac / ws
     return min(1.0, max(0.0, round(ratio, 4)))
 
 
