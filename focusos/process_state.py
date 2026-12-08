@@ -229,7 +229,7 @@ def save_original(
     """
     target_db = _ensure_loaded(db_path)
     try:
-        proc = proc_or_pid if isinstance(proc_or_pid, psutil.Process) else psutil.Process(proc_or_pid)
+        proc = psutil.Process(proc_or_pid) if isinstance(proc_or_pid, int) else proc_or_pid
         pid = proc.pid
 
         # If already tracked, preserve original initial parameters
@@ -237,7 +237,11 @@ def save_original(
             return True
 
         create_time = proc.create_time()
-        name = proc.name()
+        name = (
+            proc.name()
+            if callable(getattr(proc, "name", None))
+            else str((getattr(proc, "info", None) or {}).get("name", ""))
+        )
 
         # Capture original parameters safely
         nice = proc.nice()

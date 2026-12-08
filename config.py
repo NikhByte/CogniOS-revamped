@@ -119,9 +119,14 @@ def _normalize_override_value(key: str, val):
         return os.path.join(BASE_DIR, val)
     return val
 
+_LAST_OVERRIDES_MTIME: float | None = None
+
+
 def load_config_overrides():
+    global _LAST_OVERRIDES_MTIME
     if os.path.exists(CONFIG_OVERRIDES_PATH):
         try:
+            _LAST_OVERRIDES_MTIME = os.path.getmtime(CONFIG_OVERRIDES_PATH)
             import json
             with open(CONFIG_OVERRIDES_PATH, "r") as f:
                 overrides = json.load(f)
@@ -131,6 +136,20 @@ def load_config_overrides():
                 globals()[k] = _normalize_override_value(k, v)
         except Exception:
             pass
+
+
+def reload_config_overrides_if_changed() -> bool:
+    """Reload config_overrides.json if modified since last load."""
+    try:
+        if not os.path.exists(CONFIG_OVERRIDES_PATH):
+            return False
+        mtime = os.path.getmtime(CONFIG_OVERRIDES_PATH)
+        if _LAST_OVERRIDES_MTIME is None or mtime > _LAST_OVERRIDES_MTIME:
+            load_config_overrides()
+            return True
+    except Exception:
+        pass
+    return False
 
 def save_config_overrides(updates: dict):
     """Saves user config changes from UI to config_overrides.json and updates current module globals."""

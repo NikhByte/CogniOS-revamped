@@ -16,6 +16,7 @@ from sklearn.ensemble._iforest import _average_path_length
 
 import config
 from config import ALERTS_TABLE_NAME, ANOMALY_CHECK_INTERVAL_SEC, DB_PATH, WORKLOADS
+from focusos.kernel import get_rust_kernel
 from os_doctor import alerts_db
 from os_doctor.alerts_db import write_to_alerts_table
 from os_doctor.featuring import (
@@ -31,6 +32,18 @@ logger = logging.getLogger("os_doctor.predict")
 
 _HOST_CALIBRATED_INDICES = tuple(ML_FEATURES.index(f) for f in HOST_CALIBRATED_FEATURES)
 _HOST_CALIBRATED_INDICES_ARR = np.array(_HOST_CALIBRATED_INDICES, dtype=np.intp)
+_HOST_SCALE_FLOORS = np.array(
+    [
+        1.5,   # cpu_usage_percent
+        2.0,   # memory_percent
+        0.10,  # nr_running_per_core
+        25.0,  # involuntary_context_switch_rate
+        0.25,  # disk_read_mb_s
+        0.25,  # disk_write_mb_s
+        0.25,  # io_latency
+    ],
+    dtype=np.float64,
+)
 _CPU_USAGE_IDX = ML_FEATURES.index("cpu_usage_percent")
 _MEMORY_PCT_IDX = ML_FEATURES.index("memory_percent")
 _ML_FEATURES_TUPLE = tuple(ML_FEATURES)
@@ -38,9 +51,9 @@ _ML_FEATURES_TUPLE = tuple(ML_FEATURES)
 
 def _bind_fast_single_row_scoring(model) -> None:
     """
-    Vectorize 100-tree IsolationForest leaf-depth traversal in NumPy for single-row
-    live ticks (8 depth steps across packed 2D arrays instead of 100 joblib.Parallel
-    wrappers), preserving 1-ULP (~3e-16) parity with sklearn IsolationForest.
+    Accelerate 100-tree IsolationForest leaf-depth traversal via Rust PyO3
+    (`RustIsolationForest`) with automatic NumPy vectorized fallback when
+    `force_python_fallback()` is active, preserving ~3e-16 parity with sklearn.
     """
     orig_compute = getattr(model, "_compute_score_samples", None)
     if orig_compute is None or getattr(model, "_fast_scoring_bound", False):
@@ -52,6 +65,7 @@ def _bind_fast_single_row_scoring(model) -> None:
     denom = float(n_trees) * avg_max_samples
     max_nodes = max(t.tree_.node_count for t in model.estimators_)
     max_depth = max(t.tree_.max_depth for t in model.estimators_)
+    n_features_expected = int(getattr(model, "n_features_in_", 0))
 
     c_left = np.zeros((n_trees, max_nodes), dtype=np.intp)
     c_right = np.zeros((n_trees, max_nodes), dtype=np.intp)
@@ -71,6 +85,26 @@ def _bind_fast_single_row_scoring(model) -> None:
             model._decision_path_lengths[i] + model._average_path_length_per_tree[i] - 1.0
         )
 
+    rust_forest = None
+    rk = get_rust_kernel()
+    if rk is not None and hasattr(rk, "RustIsolationForest") and n_features_expected > 0:
+        try:
+            rust_forest = rk.RustIsolationForest(
+                np.ascontiguousarray(c_left, dtype="<i4").tobytes(),
+                np.ascontiguousarray(c_right, dtype="<i4").tobytes(),
+                np.ascontiguousarray(t_feat, dtype="<i4").tobytes(),
+                np.ascontiguousarray(t_thresh, dtype="<f8").tobytes(),
+                np.ascontiguousarray(t_contrib, dtype="<f8").tobytes(),
+                int(n_trees),
+                int(max_nodes),
+                int(n_features_expected),
+                float(denom),
+                float(getattr(model, "offset_", -0.5)),
+            )
+        except Exception:
+            rust_forest = None
+    model._rust_forest = rust_forest
+
     t_idx = np.arange(n_trees, dtype=np.intp)
     estimators_and_feats = tuple(zip(model.estimators_, model.estimators_features_))
     dpl = model._decision_path_lengths
@@ -79,6 +113,10 @@ def _bind_fast_single_row_scoring(model) -> None:
     def _fast_compute_score_samples(self, X, subsample_features):
         n_samples = X.shape[0]
         if n_samples == 1 and denom != 0.0 and np.isfinite(X).all():
+            rf = getattr(self, "_rust_forest", None)
+            if rf is not None and get_rust_kernel() is not None:
+                row_f64 = np.ascontiguousarray(X[0], dtype="<f8")
+                return np.array([rf.compute_score_sample_row_rs(row_f64.tobytes())], dtype=np.float64)
             xr = X[0]
             nodes = np.zeros(n_trees, dtype=np.intp)
             for _ in range(max_depth):
@@ -104,7 +142,6 @@ def _bind_fast_single_row_scoring(model) -> None:
         return orig_compute(X, subsample_features)
 
     orig_score_samples = getattr(model, "score_samples", None)
-    n_features_expected = int(getattr(model, "n_features_in_", 0))
     subsample_flag = bool(model._max_features != n_features_expected)
 
     def _fast_score_samples(self, X):
@@ -114,6 +151,10 @@ def _bind_fast_single_row_scoring(model) -> None:
             and X.shape[0] == 1
             and X.shape[1] == n_features_expected
         ):
+            rf = getattr(self, "_rust_forest", None)
+            if rf is not None and get_rust_kernel() is not None and np.isfinite(X).all():
+                row_f64 = np.ascontiguousarray(X[0], dtype="<f8")
+                return np.array([-rf.compute_score_sample_row_rs(row_f64.tobytes())], dtype=np.float64)
             X_f32 = X if X.dtype == np.float32 else X.astype(np.float32)
             return -_fast_compute_score_samples(self, X_f32, subsample_flag)
         return orig_score_samples(X)
@@ -209,8 +250,8 @@ class RollingIQRCalibrator:
         idx_arr = _HOST_CALIBRATED_INDICES_ARR
         center[idx_arr] = (1.0 - alpha) * center[idx_arr] + alpha * host_med
         blended_scale = (1.0 - alpha) * scale[idx_arr] + alpha * host_iqr
-        # Never collapse scale below the static baseline IQR on steady-state hosts
-        scale[idx_arr] = np.maximum(np.maximum(scale[idx_arr], blended_scale), 1e-9)
+        # Allow bidirectional scale adaptation down to safe host noise floors
+        scale[idx_arr] = np.maximum(blended_scale, _HOST_SCALE_FLOORS)
 
         # Evict prior cached entries for this workload_id
         for k in [k for k in self._scale_cache if k[0] == workload_id]:
@@ -559,8 +600,14 @@ def evaluate_anomaly_tick(
             "payload": payload,
         }
 
-    # Healthy tick: update per-workload rolling IQR calibration window.
-    calibrator.record_healthy_tick(workload_id, raw_array[0])
+    # Healthy tick: update per-workload rolling IQR window only on confirmed high-confidence ticks.
+    try:
+        conf_raw = float(focusos_confidence) if focusos_confidence is not None else 0.0
+    except (TypeError, ValueError):
+        conf_raw = 0.0
+    conf_norm = (conf_raw / 100.0) if conf_raw > 1.0 else conf_raw
+    if conf_norm >= 0.65:
+        calibrator.record_healthy_tick(workload_id, raw_array[0])
     rounded_score = round(if_score, 4)
     print(f"[{name}] Anomaly score: {rounded_score} (FocusOS conf: {focusos_confidence})")
     return {
@@ -722,7 +769,8 @@ def flag_anomaly(
                             persist_alert=True,
                             alert_writer=alert_writer,
                         )
-                        results.append(tick_res)
+                        if max_ticks is not None:
+                            results.append(tick_res)
             except Exception as exc:
                 print(f"[predict] Error in flag_anomaly: {exc}")
 

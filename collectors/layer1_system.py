@@ -2,6 +2,7 @@ import enum
 import glob
 import logging
 import psutil
+import threading
 import time
 from datetime import datetime,timezone
 import sys
@@ -37,6 +38,8 @@ def _is_excluded_process(name: str) -> bool:
     return any(sub in n for sub in _EXCLUDE_SUBSTRINGS)
 
 logger = logging.getLogger(__name__)
+
+_LAST_LOCK = threading.Lock()
 
 # a dictionary to store previous values
 _last = {
@@ -206,13 +209,7 @@ def _counter_rate(current, key, elapsed):
         return None
     return max(0.0, (current - previous) / elapsed)
 # collects metriics 
-def collect_layer1_metrics(process_snapshot=None):
-    now = time.time()
-    timestamp = format_utc_iso(datetime.now(timezone.utc))
-    # seconds since the previous tick; None on the first tick after start.
-    # Computed here because _last["time"] is overwritten in the network section.
-    elapsed = (now - _last["time"]) if _last["time"] else None
-
+def _collect_layer1_unlocked(process_snapshot=None):
     snap = process_snapshot
     if snap is None:
         publisher = get_process_publisher()
@@ -223,6 +220,21 @@ def collect_layer1_metrics(process_snapshot=None):
                 snap = publisher.tick(collect_layer1_status=True)
             except Exception:
                 snap = None
+
+    with _LAST_LOCK:
+        return _collect_layer1_with_lock(snap)
+
+
+def collect_layer1_metrics(process_snapshot=None):
+    return _collect_layer1_unlocked(process_snapshot=process_snapshot)
+
+
+def _collect_layer1_with_lock(snap):
+    now = time.time()
+    timestamp = format_utc_iso(datetime.now(timezone.utc))
+    # seconds since the previous tick; None on the first tick after start.
+    # Computed here because _last["time"] is overwritten in the network section.
+    elapsed = (now - _last["time"]) if _last["time"] else None
 
     if snap is not None:
         process_data = list(snap.get("process_data") or [])

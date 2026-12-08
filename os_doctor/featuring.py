@@ -5,7 +5,6 @@ import json
 import math
 import os
 import sys
-import threading
 import time
 import numpy as np
 import pandas as pd
@@ -13,7 +12,8 @@ import pandas as pd
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # single source of truth for where the fitted scaler lives (absolute path)
 from config import DB_PATH
-from utils.helpers import contiguous_suffix_start_index, to_utc_epoch
+from focusos.kernel import get_rust_kernel
+from utils.helpers import ReadOnlySqlitePool, contiguous_suffix_start_index, to_utc_epoch
 
 MAX_SYS_GAP_SEC = 5.0
 MAX_PROC_GAP_SEC = 15.0
@@ -105,6 +105,7 @@ HOST_CALIBRATED_FEATURES = (
 # and single-feature faults regardless of random subspace sampling in IsolationForest.
 KERNEL_GUARDRAIL_THRESHOLDS = {
     "uninterruptible_d_state_count":   ("ge", 2.0),
+    "memory_percent":                  ("ge", 93.0),
     "memory_psi_full_avg10":           ("ge", 2.0),
     "direct_reclaim_rate":             ("ge", 10.0),
     "swap_out_rate":                   ("ge", 2.0),
@@ -142,8 +143,20 @@ def evaluate_kernel_guardrails(raw_features):
     else:
         row = dict(raw_features or {})
 
+    try:
+        thermal_events = float(row.get("thermal_throttling_events") or 0.0)
+    except (TypeError, ValueError):
+        thermal_events = 0.0
+    try:
+        cpu_usage = float(row.get("cpu_usage_percent") or 0.0)
+    except (TypeError, ValueError):
+        cpu_usage = 0.0
+
     violations = []
     for feat, (op, thresh) in KERNEL_GUARDRAIL_THRESHOLDS.items():
+        if feat == "cpu_frequency_deviation" and thermal_events < 1.0 and cpu_usage < 50.0:
+            # Ignore routine DVFS downclocking during low-load idle cooldown when thermal_throttling_events == 0.
+            continue
         raw_val = row.get(feat, 0.0)
         try:
             val = float(raw_val) if raw_val is not None else 0.0
@@ -252,71 +265,20 @@ def _to_epoch_seconds(ts_value):
     return epoch if epoch is not None else float("nan")
 
 
-_OSD_TLS = threading.local()
-_OSD_CONNS_LOCK = threading.Lock()
-_OSD_ALL_CONNS: set[sqlite3.Connection] = set()
+_OSD_READ_POOL = ReadOnlySqlitePool(max_handles_per_thread=4)
 
 
 def close_cached_os_doctor_connections() -> None:
     """Close all cached thread-local OS Doctor SQLite read connections cleanly."""
-    cache: dict | None = getattr(_OSD_TLS, "conn_cache", None)
-    if cache is not None:
-        cache.clear()
-    with _OSD_CONNS_LOCK:
-        conns = list(_OSD_ALL_CONNS)
-        _OSD_ALL_CONNS.clear()
-    for c in conns:
-        try:
-            c.close()
-        except Exception:
-            pass
+    _OSD_READ_POOL.close_all()
 
 
 atexit.register(close_cached_os_doctor_connections)
 
 
 def get_cached_os_doctor_connection(db_path: str) -> sqlite3.Connection:
-    """Return a thread-local SQLite connection keyed by (abs_path, st_dev, st_ino)."""
-    cache: dict | None = getattr(_OSD_TLS, "conn_cache", None)
-    if cache is None:
-        cache = {}
-        _OSD_TLS.conn_cache = cache
-
-    abs_path = os.path.abspath(db_path)
-    try:
-        st = os.stat(abs_path)
-        key = (abs_path, st.st_dev, st.st_ino)
-    except OSError:
-        key = (abs_path, 0, 0)
-
-    conn = cache.get(key)
-    if conn is not None:
-        return conn
-
-    stale_keys = [k for k in cache if k[0] == abs_path]
-    for sk in stale_keys:
-        old = cache.pop(sk)
-        with _OSD_CONNS_LOCK:
-            _OSD_ALL_CONNS.discard(old)
-        try:
-            old.close()
-        except Exception:
-            pass
-    while len(cache) >= 4:
-        oldest_key = next(iter(cache))
-        old = cache.pop(oldest_key)
-        with _OSD_CONNS_LOCK:
-            _OSD_ALL_CONNS.discard(old)
-        try:
-            old.close()
-        except Exception:
-            pass
-
-    conn = sqlite3.connect(abs_path, timeout=10.0)
-    cache[key] = conn
-    with _OSD_CONNS_LOCK:
-        _OSD_ALL_CONNS.add(conn)
-    return conn
+    """Return a thread-local read-only SQLite connection keyed by (abs_path, st_dev, st_ino)."""
+    return _OSD_READ_POOL.get(db_path)
 
 
 _SYS_SOURCE_COLS: tuple[str, ...] = tuple(
@@ -392,6 +354,49 @@ def _build_ml_features_df(row_values: list[float]) -> pd.DataFrame:
     return df
 
 
+_LATEST_COL_INDICES = tuple(_SYS_COL_OFFSET[src] for src in _LATEST_VALUE_FEATURES)
+_GRADIENT_COL_INDICES = tuple(_SYS_COL_OFFSET[src] for src in _GRADIENT_FEATURES)
+_CPU_FREQ_COL_OFFSET = _SYS_COL_OFFSET["cpu_freq"]
+
+
+def _compute_sys_vector_from_rows_py(
+    last_row: tuple,
+    prev_row: tuple,
+    tail_rows: list[tuple],
+    gap: float,
+    coerce_nulls: bool,
+) -> list[float]:
+    features: dict[str, float] = {}
+    for src, name in _LATEST_VALUE_FEATURES.items():
+        features[name] = _to_float_or_nan(last_row[_SYS_COL_OFFSET[src]])
+
+    valid_gap = math.isfinite(gap) and gap > 0.0
+    for src, name in _GRADIENT_FEATURES.items():
+        idx = _SYS_COL_OFFSET[src]
+        change = _to_float_or_nan(last_row[idx]) - _to_float_or_nan(prev_row[idx])
+        features[name] = (change / gap) if valid_gap else float("nan")
+
+    for src, name in _DEVIATION_FEATURES.items():
+        idx = _SYS_COL_OFFSET[src]
+        valid_vals = [
+            fv for r in tail_rows if math.isfinite(fv := _to_float_or_nan(r[idx]))
+        ]
+        last_val = _to_float_or_nan(last_row[idx])
+        mean_val = (sum(valid_vals) / len(valid_vals)) if valid_vals else float("nan")
+        features[name] = last_val - mean_val
+
+    row_values: list[float] = []
+    for name in ML_FEATURES:
+        val = features[name]
+        if math.isfinite(val):
+            row_values.append(round(val, 4))
+        elif coerce_nulls or name not in _PROC_ML_FEATURES_SET:
+            row_values.append(0.0)
+        else:
+            row_values.append(float("nan"))
+    return row_values
+
+
 def _compute_sys_vector_from_rows(
     rows_chronological: list[tuple],
     epochs_chronological: list[float | None] | None,
@@ -418,42 +423,28 @@ def _compute_sys_vector_from_rows(
 
     last_row = rows[-1]
     prev_row = rows[-2]
-    features: dict[str, float] = {}
-
-    for src, name in _LATEST_VALUE_FEATURES.items():
-        features[name] = _to_float_or_nan(last_row[_SYS_COL_OFFSET[src]])
-
-    # Gradients are per SECOND, using the real gap between the last two rows.
     gap = (
-        (epochs[-1] - epochs[-2])
+        float(epochs[-1] - epochs[-2])
         if (epochs[-1] is not None and epochs[-2] is not None)
         else float("nan")
     )
-    valid_gap = math.isfinite(gap) and gap > 0.0
-    for src, name in _GRADIENT_FEATURES.items():
-        idx = _SYS_COL_OFFSET[src]
-        change = _to_float_or_nan(last_row[idx]) - _to_float_or_nan(prev_row[idx])
-        features[name] = (change / gap) if valid_gap else float("nan")
-
     tail_rows = rows[-120:] if len(rows) > 120 else rows
-    for src, name in _DEVIATION_FEATURES.items():
-        idx = _SYS_COL_OFFSET[src]
-        valid_vals = [
-            fv for r in tail_rows if math.isfinite(fv := _to_float_or_nan(r[idx]))
-        ]
-        last_val = _to_float_or_nan(last_row[idx])
-        mean_val = (sum(valid_vals) / len(valid_vals)) if valid_vals else float("nan")
-        features[name] = last_val - mean_val
 
-    row_values: list[float] = []
-    for name in ML_FEATURES:
-        val = features[name]
-        if math.isfinite(val):
-            row_values.append(round(val, 4))
-        elif coerce_nulls or name not in _PROC_ML_FEATURES_SET:
-            row_values.append(0.0)
-        else:
-            row_values.append(float("nan"))
+    rk = get_rust_kernel()
+    if rk is not None and hasattr(rk, "engineer_os_doctor_sys_rs"):
+        latest_19 = [_to_float_or_nan(last_row[i]) for i in _LATEST_COL_INDICES]
+        latest_grad_4 = [_to_float_or_nan(last_row[i]) for i in _GRADIENT_COL_INDICES]
+        prev_grad_4 = [_to_float_or_nan(prev_row[i]) for i in _GRADIENT_COL_INDICES]
+        freq_tail = [_to_float_or_nan(r[_CPU_FREQ_COL_OFFSET]) for r in tail_rows]
+        row_values = list(
+            rk.engineer_os_doctor_sys_rs(
+                latest_19, latest_grad_4, prev_grad_4, gap, freq_tail, bool(coerce_nulls)
+            )
+        )
+    else:
+        row_values = _compute_sys_vector_from_rows_py(
+            last_row, prev_row, tail_rows, gap, coerce_nulls
+        )
 
     return row_values, last_row[1], int(last_row[0])
 
