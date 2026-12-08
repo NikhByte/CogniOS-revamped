@@ -1,13 +1,18 @@
-"""Workload State Manager implementing state machine, temporal persistence, and cooldown hysteresis."""
+"""Workload State Manager implementing state machine, 8-cycle temporal persistence,
+hybrid 7-class ML + rule fusion, config threshold gating, and strict per-bucket target_pids isolation."""
 
-import time
+from __future__ import annotations
+
 from collections import deque
-import sys
 import os
+import sys
+import time
+
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
 from focusos.rules.process_vocab import (
+    ALL_WORKLOAD_CLASSES,
     WORKLOAD_BUCKETS,
     is_protected_process,
     match_process_to_bucket,
@@ -57,19 +62,27 @@ class WorkloadState:
     RESTORING = "RESTORING"
 
 
+def _normalize_wl(name: str | None) -> str:
+    cleaned = str(name or "IDLE").strip().upper().replace(" ", "_").replace("-", "_")
+    if cleaned == "COMPILING":
+        return "COMPILATION"
+    return cleaned
+
+
 class WorkloadStateManager:
-    """Manages workload transitions using temporal history, hysteresis, and cooldown rules."""
+    """Manages workload transitions using 8-cycle temporal history, config thresholds, and hybrid ML+Rule fusion."""
 
     def __init__(self, history_len: int = None, persistence_count: int = None, cooldown_sec: int = None):
         self._custom_history_len = history_len
         self._custom_persistence_count = persistence_count
         self._custom_cooldown_sec = cooldown_sec
 
-        self.history_len = history_len or int(getattr(config, "RULE_HISTORY_LEN", 8))
-        self.persistence_count = persistence_count or int(getattr(config, "RULE_PERSISTENCE_COUNT", 3))
-        self.cooldown_sec = cooldown_sec or int(getattr(config, "RULE_COOLDOWN_SEC", 45))
+        self.history_len = max(1, int(history_len or getattr(config, "RULE_HISTORY_LEN", 8)))
+        self.persistence_count = max(1, int(persistence_count or getattr(config, "RULE_PERSISTENCE_COUNT", 3)))
+        self.cooldown_sec = max(1, int(cooldown_sec or getattr(config, "RULE_COOLDOWN_SEC", 45)))
 
         self.history = deque(maxlen=self.history_len)
+        self.bucket_history: deque[set[str]] = deque(maxlen=self.history_len)
         self.current_state = WorkloadState.IDLE
         self.current_workload = "IDLE"
         self.consecutive_count = 0
@@ -77,11 +90,11 @@ class WorkloadStateManager:
         self.last_optimized_time = 0.0
         self._has_external_ml = False
         self._last_valid_ml = (0.0, "IDLE", {})
-        
-        # Last confirmed workload snapshot details
+
         self.latest_metrics = {
             "cpu_attribution": 0.0,
             "ram_attribution": 0.0,
+            "persistence_ratio": 0.0,
             "score": 0.0,
             "confidence": 100.0,
             "top_process": "N/A",
@@ -92,6 +105,31 @@ class WorkloadStateManager:
             "ml_probabilities": _build_probabilities({}, "IDLE", 1.0),
             "score_source": "Rule Engine",
         }
+
+    def _sync_live_config(self) -> None:
+        if self._custom_persistence_count is None:
+            self.persistence_count = max(1, int(getattr(config, "RULE_PERSISTENCE_COUNT", 3)))
+        if self._custom_cooldown_sec is None:
+            self.cooldown_sec = max(1, int(getattr(config, "RULE_COOLDOWN_SEC", 45)))
+        if self._custom_history_len is None:
+            cfg_len = max(1, int(getattr(config, "RULE_HISTORY_LEN", 8)))
+            if cfg_len != self.history_len:
+                self.history_len = cfg_len
+                self.history = deque(self.history, maxlen=self.history_len)
+                self.bucket_history = deque(self.bucket_history, maxlen=self.history_len)
+
+    def get_persistence_ratios(self, extra_active: set[str] | None = None) -> dict[str, float]:
+        """Compute 8-cycle rolling persistence_ratio = active_cycles / RULE_HISTORY_LEN per bucket."""
+        window = max(1, self.history_len)
+        snapshots = list(self.bucket_history)
+        if extra_active is not None:
+            snapshots = (snapshots + [extra_active])[-window:]
+        ratios: dict[str, float] = {}
+        tracked = set(ALL_WORKLOAD_CLASSES) | {"UNKNOWN"}
+        for b in tracked:
+            active_cycles = sum(1 for snap in snapshots if b in snap)
+            ratios[b] = round(min(1.0, max(0.0, active_cycles / float(window))), 4)
+        return ratios
 
     @staticmethod
     def _effective_bucket_metrics(bucket: str, data: dict, system_metrics: dict) -> tuple[float, float]:
@@ -140,7 +178,7 @@ class WorkloadStateManager:
         """Updates temporal state with the latest deterministic rule engine evaluation snapshot."""
         if hasattr(config, "reload_config_overrides_if_changed"):
             config.reload_config_overrides_if_changed()
-
+        self._sync_live_config()
         now = time.time()
         self.persistence_count = (
             self._custom_persistence_count
@@ -168,9 +206,18 @@ class WorkloadStateManager:
                 ml_inference.get("probabilities", {}),
             )
 
-        # Check system IDLE: go IDLE if CPU is below idle threshold and no active process bucket exists
+        # Record active buckets in 8-cycle rolling window and compute persistence_ratio
+        active_now: set[str] = {
+            bucket
+            for bucket, res in evaluation_scores.items()
+            if res.get("process_count", 0) > 0 or float(res.get("cpu_attribution", 0.0)) > 0.0
+        }
+        self.bucket_history.append(active_now)
+        persistence_map = self.get_persistence_ratios()
+
+        # Check system IDLE: go IDLE if CPU is below idle threshold and no qualifying/active process bucket exists
         has_active_workload = any(
-            res.get("process_count", 0) > 0 and res.get("score", 0.0) > 0.05
+            res.get("process_count", 0) > 0 and (res.get("qualifies", False) or res.get("score", 0.0) > 0.2)
             for res in evaluation_scores.values()
         )
 
@@ -189,6 +236,7 @@ class WorkloadStateManager:
             self.latest_metrics = {
                 "cpu_attribution": 0.0,
                 "ram_attribution": 0.0,
+                "persistence_ratio": persistence_map.get("IDLE", 0.0),
                 "score": 0.0,
                 "confidence": 100.0,
                 "score_source": "Rule Engine",
@@ -224,7 +272,7 @@ class WorkloadStateManager:
                     candidate_workload = bucket
                     top_res = data
                     top_eff_cpu_attr = eff_cpu_attr
-            elif not top_qualifies and score_val > top_score:
+            elif not top_qualifies and score_val > 0.2 and score_val > top_score:
                 top_score = score_val
                 candidate_workload = bucket
                 top_res = data
@@ -242,6 +290,7 @@ class WorkloadStateManager:
         else:
             out_ml_conf, out_ml_workload, out_ml_probs = confidence_pct, candidate_workload, probs
 
+        winning_pers = persistence_map.get(candidate_workload, 0.0)
         self.history.append({"workload": candidate_workload, "score": score_to_use})
 
         evidence_items = []
@@ -291,6 +340,7 @@ class WorkloadStateManager:
             self.latest_metrics = {
                 "cpu_attribution": top_eff_cpu_attr,
                 "ram_attribution": top_res["ram_attribution"],
+                "persistence_ratio": winning_pers,
                 "score": score_to_use,
                 "confidence": confidence_pct,
                 "score_source": score_source,
@@ -305,6 +355,7 @@ class WorkloadStateManager:
             self.latest_metrics = {
                 "cpu_attribution": 0.0,
                 "ram_attribution": 0.0,
+                "persistence_ratio": winning_pers,
                 "score": score_to_use,
                 "confidence": confidence_pct,
                 "score_source": score_source,
@@ -346,7 +397,6 @@ class WorkloadStateManager:
                 self.last_state_change = now
 
         elif self.current_state == WorkloadState.OPTIMIZED:
-            # Cooldown check: preserve optimization state unless cooldown expired or workload changed
             time_in_opt = now - self.last_optimized_time
             if not top_qualifies and time_in_opt >= self.cooldown_sec:
                 self.current_state = WorkloadState.OBSERVING
@@ -371,6 +421,7 @@ class WorkloadStateManager:
             "consecutive_cycles": self.consecutive_count,
             "cpu_attribution": self.latest_metrics.get("cpu_attribution", 0.0),
             "ram_attribution": self.latest_metrics.get("ram_attribution", 0.0),
+            "persistence_ratio": self.latest_metrics.get("persistence_ratio", 0.0),
             "score": self.latest_metrics.get("score", 0.0),
             "confidence": self.latest_metrics.get("confidence", 0.0),
             "score_source": self.latest_metrics.get("score_source", "Rule Engine"),
@@ -392,22 +443,19 @@ if __name__ == "__main__":
             "evidence_score": 2.0,
             "score": 0.75,
             "process_count": 2,
-            "matched_processes": [{"pid": 123, "name": "gcc", "cpu_percent": 60.0, "memory_rss_mb": 100.0}]
+            "matched_processes": [{"pid": 123, "name": "gcc", "cpu_percent": 60.0, "memory_rss_mb": 100.0}],
         }
     }
     dummy_sys = {"cpu_usage_percent": 85.0}
 
-    # Cycle 1 -> OBSERVING
     st1 = sm.update(dummy_eval, dummy_sys)
     assert st1["state"] == WorkloadState.OBSERVING
     assert st1["consecutive_cycles"] == 1
 
-    # Cycle 2 -> OBSERVING
     st2 = sm.update(dummy_eval, dummy_sys)
     assert st2["state"] == WorkloadState.OBSERVING
     assert st2["consecutive_cycles"] == 2
 
-    # Cycle 3 -> CONFIRMED
     st3 = sm.update(dummy_eval, dummy_sys)
     assert st3["state"] == WorkloadState.CONFIRMED
     assert st3["consecutive_cycles"] == 3

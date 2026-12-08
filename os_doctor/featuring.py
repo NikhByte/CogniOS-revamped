@@ -1,20 +1,19 @@
 """ featuring raw data to useful data."""
+import atexit
 import sqlite3
 import json
 import math
 import os
 import sys
 import time
+import numpy as np
 import pandas as pd
-
-#scaling
-from sklearn.preprocessing import RobustScaler
-import joblib
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # single source of truth for where the fitted scaler lives (absolute path)
 from config import DB_PATH
-from utils.helpers import contiguous_suffix_start_index, to_utc_epoch
+from focusos.kernel import get_rust_kernel
+from utils.helpers import ReadOnlySqlitePool, contiguous_suffix_start_index, to_utc_epoch
 
 MAX_SYS_GAP_SEC = 5.0
 MAX_PROC_GAP_SEC = 15.0
@@ -106,6 +105,7 @@ HOST_CALIBRATED_FEATURES = (
 # and single-feature faults regardless of random subspace sampling in IsolationForest.
 KERNEL_GUARDRAIL_THRESHOLDS = {
     "uninterruptible_d_state_count":   ("ge", 2.0),
+    "memory_percent":                  ("ge", 93.0),
     "memory_psi_full_avg10":           ("ge", 2.0),
     "direct_reclaim_rate":             ("ge", 10.0),
     "swap_out_rate":                   ("ge", 2.0),
@@ -143,8 +143,20 @@ def evaluate_kernel_guardrails(raw_features):
     else:
         row = dict(raw_features or {})
 
+    try:
+        thermal_events = float(row.get("thermal_throttling_events") or 0.0)
+    except (TypeError, ValueError):
+        thermal_events = 0.0
+    try:
+        cpu_usage = float(row.get("cpu_usage_percent") or 0.0)
+    except (TypeError, ValueError):
+        cpu_usage = 0.0
+
     violations = []
     for feat, (op, thresh) in KERNEL_GUARDRAIL_THRESHOLDS.items():
+        if feat == "cpu_frequency_deviation" and thermal_events < 1.0 and cpu_usage < 50.0:
+            # Ignore routine DVFS downclocking during low-load idle cooldown when thermal_throttling_events == 0.
+            continue
         raw_val = row.get(feat, 0.0)
         try:
             val = float(raw_val) if raw_val is not None else 0.0
@@ -253,159 +265,263 @@ def _to_epoch_seconds(ts_value):
     return epoch if epoch is not None else float("nan")
 
 
-def extract_and_engineer_sys(db_path, window_size=120, coerce_nulls=True, max_gap_sec=MAX_SYS_GAP_SEC):
-    source_cols = sorted(set(_LATEST_VALUE_FEATURES) | set(_GRADIENT_FEATURES) | set(_DEVIATION_FEATURES))
-    # ORDER BY id (insert order), not timestamp: a backwards clock jump (NTP)
-    # would otherwise shuffle the rows.
-    query = f"""
-        SELECT id, timestamp, {', '.join(source_cols)}
-        FROM layer1_sys
-        ORDER BY id DESC
-        LIMIT ?
-    """
+_OSD_READ_POOL = ReadOnlySqlitePool(max_handles_per_thread=4)
 
-    conn = sqlite3.connect(db_path)
+
+def close_cached_os_doctor_connections() -> None:
+    """Close all cached thread-local OS Doctor SQLite read connections cleanly."""
+    _OSD_READ_POOL.close_all()
+
+
+atexit.register(close_cached_os_doctor_connections)
+
+
+def get_cached_os_doctor_connection(db_path: str) -> sqlite3.Connection:
+    """Return a thread-local read-only SQLite connection keyed by (abs_path, st_dev, st_ino)."""
+    return _OSD_READ_POOL.get(db_path)
+
+
+_SYS_SOURCE_COLS: tuple[str, ...] = tuple(
+    sorted(set(_LATEST_VALUE_FEATURES) | set(_GRADIENT_FEATURES) | set(_DEVIATION_FEATURES))
+)
+_SYS_COL_OFFSET: dict[str, int] = {col: idx + 2 for idx, col in enumerate(_SYS_SOURCE_COLS)}
+_SYS_SELECT_QUERY = f"""
+    SELECT id, timestamp, {', '.join(_SYS_SOURCE_COLS)}
+    FROM layer1_sys
+    ORDER BY id DESC
+    LIMIT ?
+"""
+_PROC_COLS: tuple[str, ...] = (
+    'cpu_1_pid', 'cpu_1_ppid', 'cpu_1_name', 'cpu_1_status', 'cpu_1_cpu_peak',
+    'cpu_2_pid', 'cpu_2_ppid', 'cpu_2_name', 'cpu_2_status', 'cpu_2_cpu_peak',
+    'cpu_3_pid', 'cpu_3_ppid', 'cpu_3_name', 'cpu_3_status', 'cpu_3_cpu_peak',
+    'cpu_4_pid', 'cpu_4_ppid', 'cpu_4_name', 'cpu_4_status', 'cpu_4_cpu_peak',
+    'cpu_5_pid', 'cpu_5_ppid', 'cpu_5_name', 'cpu_5_status', 'cpu_5_cpu_peak',
+    'ram_1_pid', 'ram_1_ppid', 'ram_1_name', 'ram_1_status', 'ram_1_peak', 'ram_1_open_fds',
+    'ram_2_pid', 'ram_2_ppid', 'ram_2_name', 'ram_2_status', 'ram_2_peak', 'ram_2_open_fds',
+    'ram_3_pid', 'ram_3_ppid', 'ram_3_name', 'ram_3_status', 'ram_3_peak', 'ram_3_open_fds',
+    'ram_4_pid', 'ram_4_ppid', 'ram_4_name', 'ram_4_status', 'ram_4_peak', 'ram_4_open_fds',
+    'ram_5_pid', 'ram_5_ppid', 'ram_5_name', 'ram_5_status', 'ram_5_peak', 'ram_5_open_fds',
+)
+_PROC_TEXT_COLS_SET: frozenset[str] = frozenset(
+    col for col in _PROC_COLS if col.endswith('_name') or col.endswith('_status')
+)
+_PROC_SELECT_LIMIT_1_QUERY = f"""
+    SELECT timestamp, {', '.join(_PROC_COLS)}
+    FROM layer2_proc
+    ORDER BY id DESC
+    LIMIT 1
+"""
+_ML_FEATURES_INDEX = pd.Index(ML_FEATURES)
+_PROC_ML_FEATURES_SET = frozenset(PROC_ML_FEATURES)
+
+
+def _to_float_or_nan(val) -> float:
+    if val is None or isinstance(val, bool):
+        return float("nan")
+    if isinstance(val, (int, float)):
+        return float(val)
     try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        df_sys = pd.read_sql_query(query, conn, params=(window_size,))
-    finally:
-        conn.close()
+        return float(val)
+    except (TypeError, ValueError):
+        return float("nan")
 
-    if len(df_sys) < 2:
-        return pd.DataFrame()
 
-    # Data comes back newest-first (DESC); flip to chronological order so
-    # diff()/rolling() see the correct time direction and .iloc[-1] is "now".
-    df_sys = df_sys.iloc[::-1].reset_index(drop=True)
+try:
+    from pandas._libs.internals import BlockPlacement as _BlockPlacement
+    from pandas.core.internals.blocks import new_block_2d as _new_block_2d
+    from pandas.core.internals.managers import BlockManager as _BlockManager
 
-    # Restrict 2-row gradients and rolling cpu_freq baseline to contiguous session rows
-    epochs = [to_utc_epoch(ts) for ts in df_sys["timestamp"]]
+    _ML_BLOCK_PLACEMENT = _BlockPlacement(slice(0, len(ML_FEATURES)))
+    _ML_AXES = [_ML_FEATURES_INDEX, pd.RangeIndex(0, 1)]
+    _FAST_ML_DF_AVAILABLE = True
+except Exception:  # pragma: no cover
+    _FAST_ML_DF_AVAILABLE = False
+
+
+def _build_ml_features_df(row_values: list[float]) -> pd.DataFrame:
+    arr = np.ascontiguousarray([row_values], dtype=np.float64)
+    if _FAST_ML_DF_AVAILABLE:
+        try:
+            blk = _new_block_2d(arr.T, placement=_ML_BLOCK_PLACEMENT)
+            df = pd.DataFrame._from_mgr(_BlockManager((blk,), _ML_AXES), axes=_ML_AXES)
+            df.attrs["_raw_row"] = arr
+            return df
+        except Exception:
+            pass
+    df = pd.DataFrame(arr, columns=_ML_FEATURES_INDEX, copy=False)
+    df.attrs["_raw_row"] = arr
+    return df
+
+
+_LATEST_COL_INDICES = tuple(_SYS_COL_OFFSET[src] for src in _LATEST_VALUE_FEATURES)
+_GRADIENT_COL_INDICES = tuple(_SYS_COL_OFFSET[src] for src in _GRADIENT_FEATURES)
+_CPU_FREQ_COL_OFFSET = _SYS_COL_OFFSET["cpu_freq"]
+
+
+def _compute_sys_vector_from_rows_py(
+    last_row: tuple,
+    prev_row: tuple,
+    tail_rows: list[tuple],
+    gap: float,
+    coerce_nulls: bool,
+) -> list[float]:
+    features: dict[str, float] = {}
+    for src, name in _LATEST_VALUE_FEATURES.items():
+        features[name] = _to_float_or_nan(last_row[_SYS_COL_OFFSET[src]])
+
+    valid_gap = math.isfinite(gap) and gap > 0.0
+    for src, name in _GRADIENT_FEATURES.items():
+        idx = _SYS_COL_OFFSET[src]
+        change = _to_float_or_nan(last_row[idx]) - _to_float_or_nan(prev_row[idx])
+        features[name] = (change / gap) if valid_gap else float("nan")
+
+    for src, name in _DEVIATION_FEATURES.items():
+        idx = _SYS_COL_OFFSET[src]
+        valid_vals = [
+            fv for r in tail_rows if math.isfinite(fv := _to_float_or_nan(r[idx]))
+        ]
+        last_val = _to_float_or_nan(last_row[idx])
+        mean_val = (sum(valid_vals) / len(valid_vals)) if valid_vals else float("nan")
+        features[name] = last_val - mean_val
+
+    row_values: list[float] = []
+    for name in ML_FEATURES:
+        val = features[name]
+        if math.isfinite(val):
+            row_values.append(round(val, 4))
+        elif coerce_nulls or name not in _PROC_ML_FEATURES_SET:
+            row_values.append(0.0)
+        else:
+            row_values.append(float("nan"))
+    return row_values
+
+
+def _compute_sys_vector_from_rows(
+    rows_chronological: list[tuple],
+    epochs_chronological: list[float | None] | None,
+    *,
+    coerce_nulls: bool = True,
+    max_gap_sec: float = MAX_SYS_GAP_SEC,
+) -> tuple[list[float], object, int] | None:
+    if len(rows_chronological) < 2:
+        return None
+
+    rows = rows_chronological
+    epochs = (
+        epochs_chronological
+        if epochs_chronological is not None
+        else [to_utc_epoch(r[1]) for r in rows]
+    )
     start_idx = contiguous_suffix_start_index(epochs, max_gap_sec=max_gap_sec)
     if start_idx > 0:
-        df_sys = df_sys.iloc[start_idx:].reset_index(drop=True)
+        rows = rows[start_idx:]
         epochs = epochs[start_idx:]
 
-    if len(df_sys) < 2:
-        return pd.DataFrame()
+    if len(rows) < 2:
+        return None
 
-    # All-NULL columns load as dtype=object with None; coerce to numeric (NaN).
-    for col in source_cols:
-        df_sys[col] = pd.to_numeric(df_sys[col], errors='coerce')
-
-    features = {}
-
-    for src, name in _LATEST_VALUE_FEATURES.items():
-        features[name] = df_sys[src].iloc[-1]
-
-    # Gradients are per SECOND, using the real gap between the last two rows.
-    # Rows are ~1.2-1.5 s apart (work + 1 s sleep), not exactly 1 s.
+    last_row = rows[-1]
+    prev_row = rows[-2]
     gap = (
-        (epochs[-1] - epochs[-2])
+        float(epochs[-1] - epochs[-2])
         if (epochs[-1] is not None and epochs[-2] is not None)
         else float("nan")
     )
-    for src, name in _GRADIENT_FEATURES.items():
-        change = df_sys[src].iloc[-1] - df_sys[src].iloc[-2]
-        features[name] = change / gap if (math.isfinite(gap) and gap > 0) else float("nan")
+    tail_rows = rows[-120:] if len(rows) > 120 else rows
 
-    for src, name in _DEVIATION_FEATURES.items():
-        rolling_baseline = df_sys[src].rolling(window=120, min_periods=1).mean()
-        features[name] = df_sys[src].iloc[-1] - rolling_baseline.iloc[-1]
-
-    # Single-row frame [1, 24] in the fixed ML_FEATURES order.
-    # At runtime inference (coerce_nulls=True), optional missing counters default to 0.0.
-    # During strict Linux baseline collection (coerce_nulls=False), NULL /proc columns
-    # remain NaN so i_forest_train.py blocks incomplete or non-Linux training sets.
-    sys_vec = pd.DataFrame([{name: features[name] for name in ML_FEATURES}]).astype(float)
-    if coerce_nulls:
-        sys_vec = sys_vec.fillna(0.0)
+    rk = get_rust_kernel()
+    if rk is not None and hasattr(rk, "engineer_os_doctor_sys_rs"):
+        latest_19 = [_to_float_or_nan(last_row[i]) for i in _LATEST_COL_INDICES]
+        latest_grad_4 = [_to_float_or_nan(last_row[i]) for i in _GRADIENT_COL_INDICES]
+        prev_grad_4 = [_to_float_or_nan(prev_row[i]) for i in _GRADIENT_COL_INDICES]
+        freq_tail = [_to_float_or_nan(r[_CPU_FREQ_COL_OFFSET]) for r in tail_rows]
+        row_values = list(
+            rk.engineer_os_doctor_sys_rs(
+                latest_19, latest_grad_4, prev_grad_4, gap, freq_tail, bool(coerce_nulls)
+            )
+        )
     else:
-        non_proc_cols = [c for c in ML_FEATURES if c not in PROC_ML_FEATURES]
-        sys_vec[non_proc_cols] = sys_vec[non_proc_cols].fillna(0.0)
-    sys_vec = sys_vec.round(4)
-    sys_vec['timestamp'] = df_sys['timestamp'].iloc[-1]   # metadata, not a feature
-    sys_vec.attrs['sys_id'] = int(df_sys['id'].iloc[-1])
+        row_values = _compute_sys_vector_from_rows_py(
+            last_row, prev_row, tail_rows, gap, coerce_nulls
+        )
+
+    return row_values, last_row[1], int(last_row[0])
+
+
+def _extract_latest_process_dict(
+    active_conn: sqlite3.Connection,
+) -> tuple[dict, object] | None:
+    row = active_conn.execute(_PROC_SELECT_LIMIT_1_QUERY).fetchone()
+    if row is None:
+        return None
+
+    latest_proc_ts = row[0]
+    flat_proc_dict: dict = {}
+    for idx, col in enumerate(_PROC_COLS, start=1):
+        raw_val = row[idx]
+        if col in _PROC_TEXT_COLS_SET:
+            flat_proc_dict[col] = raw_val
+        else:
+            fval = _to_float_or_nan(raw_val)
+            flat_proc_dict[col] = round(fval, 2) if math.isfinite(fval) else 0.0
+    return flat_proc_dict, latest_proc_ts
+
+
+def extract_and_engineer_sys(
+    db_path,
+    window_size=120,
+    coerce_nulls=True,
+    max_gap_sec=MAX_SYS_GAP_SEC,
+    conn: sqlite3.Connection | None = None,
+):
+    active_conn = conn if conn is not None else get_cached_os_doctor_connection(db_path)
+    rows = active_conn.execute(_SYS_SELECT_QUERY, (int(window_size),)).fetchall()
+    if len(rows) < 2:
+        return pd.DataFrame()
+
+    # Data comes back newest-first (DESC); flip to chronological order so
+    # gradients/rolling mean see the correct time direction and rows[-1] is "now".
+    rows.reverse()
+    computed = _compute_sys_vector_from_rows(
+        rows,
+        None,
+        coerce_nulls=coerce_nulls,
+        max_gap_sec=max_gap_sec,
+    )
+    if computed is None:
+        return pd.DataFrame()
+
+    row_values, latest_ts, sys_id = computed
+    ml_df = _build_ml_features_df(row_values)
+    sys_vec = pd.DataFrame(
+        np.asarray([row_values], dtype=np.float64),
+        columns=_ML_FEATURES_INDEX,
+        copy=True,
+    )
+    sys_vec["timestamp"] = latest_ts
+    sys_vec.attrs["sys_id"] = sys_id
+    sys_vec.attrs["_ml_df"] = ml_df
     return sys_vec
 
-def extract_and_engineer_processes(db_path, window_size=24, max_gap_sec=MAX_PROC_GAP_SEC):
 
-    query = """
-            SELECT timestamp,
-            cpu_1_pid, cpu_1_ppid, cpu_1_name, cpu_1_status, cpu_1_cpu_peak, 
-            cpu_2_pid, cpu_2_ppid, cpu_2_name, cpu_2_status, cpu_2_cpu_peak,
-            cpu_3_pid, cpu_3_ppid, cpu_3_name, cpu_3_status, cpu_3_cpu_peak,
-            cpu_4_pid, cpu_4_ppid, cpu_4_name, cpu_4_status, cpu_4_cpu_peak,
-            cpu_5_pid, cpu_5_ppid, cpu_5_name, cpu_5_status, cpu_5_cpu_peak,    
-            ram_1_pid, ram_1_ppid, ram_1_name, ram_1_status, ram_1_peak, ram_1_open_fds,
-            ram_2_pid, ram_2_ppid, ram_2_name, ram_2_status, ram_2_peak, ram_2_open_fds,
-            ram_3_pid, ram_3_ppid, ram_3_name, ram_3_status, ram_3_peak, ram_3_open_fds,
-            ram_4_pid, ram_4_ppid, ram_4_name, ram_4_status, ram_4_peak, ram_4_open_fds,
-            ram_5_pid, ram_5_ppid, ram_5_name, ram_5_status, ram_5_peak, ram_5_open_fds
-
-            FROM layer2_proc
-            ORDER BY id DESC
-            LIMIT ?
-        """
-    
-    conn = sqlite3.connect(db_path)
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        df_raw = pd.read_sql_query(query, conn, params=(window_size,))
-    finally:
-        conn.close()
-
-    if df_raw.empty:
+def extract_and_engineer_processes(
+    db_path,
+    window_size=1,
+    max_gap_sec=MAX_PROC_GAP_SEC,
+    conn: sqlite3.Connection | None = None,
+):
+    del window_size, max_gap_sec  # Retained for caller backwards compatibility
+    active_conn = conn if conn is not None else get_cached_os_doctor_connection(db_path)
+    extracted = _extract_latest_process_dict(active_conn)
+    if extracted is None:
         return pd.DataFrame()
 
-    df_raw = df_raw.iloc[::-1].reset_index(drop=True)
-    proc_epochs = [to_utc_epoch(ts) for ts in df_raw["timestamp"]]
-    proc_start_idx = contiguous_suffix_start_index(proc_epochs, max_gap_sec=max_gap_sec)
-    if proc_start_idx >= len(df_raw):
-        return pd.DataFrame()
-    if proc_start_idx > 0:
-        df_raw = df_raw.iloc[proc_start_idx:].reset_index(drop=True)
-
-    latest_proc_ts = df_raw["timestamp"].iloc[-1]
-
-    cols = ['cpu_1_pid', 'cpu_1_ppid', 'cpu_1_name', 'cpu_1_status', 'cpu_1_cpu_peak',
-           'cpu_2_pid', 'cpu_2_ppid', 'cpu_2_name', 'cpu_2_status', 'cpu_2_cpu_peak',
-           'cpu_3_pid', 'cpu_3_ppid', 'cpu_3_name', 'cpu_3_status', 'cpu_3_cpu_peak',
-           'cpu_4_pid', 'cpu_4_ppid', 'cpu_4_name', 'cpu_4_status', 'cpu_4_cpu_peak',
-           'cpu_5_pid', 'cpu_5_ppid', 'cpu_5_name', 'cpu_5_status', 'cpu_5_cpu_peak',
-           'ram_1_pid', 'ram_1_ppid', 'ram_1_name', 'ram_1_status', 'ram_1_peak', 'ram_1_open_fds',
-           'ram_2_pid', 'ram_2_ppid', 'ram_2_name', 'ram_2_status', 'ram_2_peak', 'ram_2_open_fds',
-           'ram_3_pid', 'ram_3_ppid', 'ram_3_name', 'ram_3_status', 'ram_3_peak', 'ram_3_open_fds',
-           'ram_4_pid', 'ram_4_ppid', 'ram_4_name', 'ram_4_status', 'ram_4_peak', 'ram_4_open_fds',
-           'ram_5_pid', 'ram_5_ppid', 'ram_5_name', 'ram_5_status', 'ram_5_peak', 'ram_5_open_fds']
-
-    flat_proc_dict = {}
-
-    # Names and statuses are text. Before, they were coerced to numbers too,
-    # so every process name in the metadata became 0.0.
-    text_cols = [col for col in cols if col.endswith('_name') or col.endswith('_status')]
-    numeric_cols = [col for col in cols if col not in text_cols]
-
-    for col in numeric_cols:
-        if col in df_raw.columns:
-            df_raw[col] = pd.to_numeric(df_raw[col], errors='coerce').fillna(0.0)
-
-    df_raw = df_raw.copy()
-    for col in numeric_cols:
-            df_raw[f'{col}_gradient'] = df_raw[col].diff(periods=1).fillna(0.0)
-    
-    for col in numeric_cols:
-        flat_proc_dict[f'{col}_gradient'] = round(df_raw[f'{col}_gradient'].iloc[-1], 2)
-        flat_proc_dict[f'{col}'] = round(df_raw[f'{col}'].iloc[-1], 2)
-
-    for col in text_cols:
-        flat_proc_dict[col] = df_raw[col].iloc[-1]
-
-    
+    flat_proc_dict, latest_proc_ts = extracted
     proc_vec = pd.DataFrame([flat_proc_dict])
     proc_vec.attrs["has_timestamp"] = True
     proc_vec.attrs["timestamp"] = latest_proc_ts
-    # Return single row vector for cpu and ram
-    # print(proc_vec)
+    proc_vec.attrs["_flat_dict"] = flat_proc_dict
     return proc_vec
 
 #   Separates the Isolation Forest input (the 24 ML_FEATURES) from
@@ -413,8 +529,11 @@ def extract_and_engineer_processes(db_path, window_size=24, max_gap_sec=MAX_PROC
 #   it is kept in the metadata for diagnosis after an anomaly is found.
     
 def build_unified_vector(sys_vec, proc_vec, max_proc_lag_sec=MAX_PROC_LAG_SEC):
-
-    ml_features_df = sys_vec[ML_FEATURES].astype(float)
+    cached_ml_df = sys_vec.attrs.get("_ml_df")
+    if cached_ml_df is not None:
+        ml_features_df = cached_ml_df
+    else:
+        ml_features_df = sys_vec[ML_FEATURES].astype(float)
 
     sys_ts = sys_vec['timestamp'].iloc[0]
     metadata_payload = {"timestamp": sys_ts}
@@ -437,7 +556,10 @@ def build_unified_vector(sys_vec, proc_vec, max_proc_lag_sec=MAX_PROC_LAG_SEC):
         if proc_epoch is None or (sys_epoch is not None and (sys_epoch - proc_epoch) > max_proc_lag_sec):
             return ml_features_df, metadata_payload
 
-    for col, value in proc_vec.iloc[0].to_dict().items():
+    source_dict = proc_vec.attrs.get("_flat_dict")
+    if source_dict is None:
+        source_dict = proc_vec.iloc[0].to_dict()
+    for col, value in source_dict.items():
         # a PID "gradient" has no meaning, skip it; never overwrite sys_vec timestamp
         if col == "timestamp" or col.endswith('_pid_gradient') or col.endswith('_ppid_gradient'):
             continue
@@ -460,13 +582,143 @@ def build_unified_vector(sys_vec, proc_vec, max_proc_lag_sec=MAX_PROC_LAG_SEC):
 # Metadata (PID, PPID, process name) is never touched — it was already stripped out by build_unified_vector() before this stage runs.
 
 
-def fit_and_save_scaler(ml_features_df, scaler_path):
+SCALER_SCHEMA_VERSION = 1
+SCALER_FORMAT = "cognios.os_doctor.robust_scaler"
+
+
+class JsonRobustScaler:
+    """
+    Portable JSON-backed RobustScaler replacement (pure NumPy, zero pickle/joblib dependency).
+
+    Persists feature medians (`center_`), IQRs (`scale_`), ordered `feature_names_in_`,
+    and IsolationForest `threshold_` / `offset_` metadata in a versioned JSON artifact.
+    """
+
+    def __init__(
+        self,
+        center: list[float],
+        scale: list[float],
+        feature_names: list[str] | None = None,
+        *,
+        threshold: float = 0.0,
+        offset: float = 0.0,
+    ):
+        names = list(feature_names) if feature_names is not None else list(ML_FEATURES)
+        self.center_ = np.asarray(center, dtype=np.float64)
+        raw_scale = np.asarray(scale, dtype=np.float64)
+        self.scale_ = np.where(raw_scale == 0.0, 1.0, raw_scale)
+        self.n_features_in_ = int(len(self.center_))
+        if len(self.scale_) != self.n_features_in_:
+            raise ValueError(
+                f"RobustScaler scale length ({len(self.scale_)}) != center length ({self.n_features_in_})."
+            )
+        if len(names) != self.n_features_in_:
+            raise ValueError(
+                f"RobustScaler feature_names length ({len(names)}) != center length ({self.n_features_in_})."
+            )
+        self.feature_names_in_ = np.asarray([str(f) for f in names], dtype=object)
+        self.threshold_ = float(threshold)
+        self.offset_ = float(offset)
+
+    def transform(self, X) -> np.ndarray:
+        arr = X.to_numpy(dtype=np.float64) if hasattr(X, "to_numpy") else np.asarray(X, dtype=np.float64)
+        if arr.shape[-1] != self.n_features_in_:
+            raise ValueError(
+                f"Input has {arr.shape[-1]} features, expected {self.n_features_in_}."
+            )
+        safe_scale = np.where(self.scale_ == 0.0, 1.0, self.scale_)
+        return (arr - self.center_) / safe_scale
+
+    def to_dict(self) -> dict:
+        return {
+            "schema_version": SCALER_SCHEMA_VERSION,
+            "format": SCALER_FORMAT,
+            "type": "RobustScaler",
+            "n_features_in": self.n_features_in_,
+            "feature_names": [str(f) for f in self.feature_names_in_],
+            "center": [float(v) for v in self.center_],
+            "scale": [float(v) for v in self.scale_],
+            "threshold": float(self.threshold_),
+            "offset": float(self.offset_),
+        }
+
+    def save_json(self, scaler_path: str) -> None:
+        parent = os.path.dirname(scaler_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(scaler_path, "w", encoding="utf-8") as fh:
+            json.dump(self.to_dict(), fh, indent=2)
+
+    @classmethod
+    def from_sklearn(
+        cls,
+        scaler,
+        feature_names: list[str] | None = None,
+        *,
+        threshold: float = 0.0,
+        offset: float = 0.0,
+    ) -> "JsonRobustScaler":
+        names = (
+            list(feature_names)
+            if feature_names is not None
+            else (
+                [str(f) for f in scaler.feature_names_in_]
+                if hasattr(scaler, "feature_names_in_")
+                else list(ML_FEATURES)
+            )
+        )
+        return cls(
+            center=scaler.center_.tolist(),
+            scale=scaler.scale_.tolist(),
+            feature_names=names,
+            threshold=threshold,
+            offset=offset,
+        )
+
+    @classmethod
+    def load_json(cls, scaler_path: str) -> "JsonRobustScaler":
+        with open(scaler_path, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        if not isinstance(payload, dict):
+            raise ValueError(f"Invalid scaler JSON at '{scaler_path}': expected JSON object.")
+        version = payload.get("schema_version")
+        if version != SCALER_SCHEMA_VERSION:
+            raise ValueError(
+                f"Unsupported scaler schema_version={version!r} in '{scaler_path}' "
+                f"(expected {SCALER_SCHEMA_VERSION})."
+            )
+        feature_names = payload.get("feature_names")
+        if not isinstance(feature_names, list) or feature_names != ML_FEATURES:
+            raise ValueError(
+                f"Scaler feature_names mismatch in '{scaler_path}': expected {ML_FEATURES}, got {feature_names!r}."
+            )
+        center = payload.get("center")
+        scale = payload.get("scale")
+        if not isinstance(center, list) or not isinstance(scale, list):
+            raise ValueError(f"Scaler '{scaler_path}' must contain 'center' and 'scale' lists.")
+        return cls(
+            center=center,
+            scale=scale,
+            feature_names=feature_names,
+            threshold=float(payload.get("threshold", 0.0)),
+            offset=float(payload.get("offset", 0.0)),
+        )
+
+
+def fit_and_save_scaler(
+    ml_features_df,
+    scaler_path,
+    *,
+    threshold: float = 0.0,
+    offset: float = 0.0,
+):
     """
     OFFLINE TRAINING ONLY.
 
     Fits a RobustScaler on the historical/offline training feature matrix
-    and persists it to disk with joblib. This is the ONLY place in the
-    codebase where `.fit()` / `.fit_transform()` is called on the scaler.
+    and persists its medians, IQRs, feature names, and threshold metadata
+    as a versioned JSON artifact (`scaler_*.json`). This is the ONLY place
+    in the codebase where `.fit()` / `.fit_transform()` is called on the scaler.
 
     Parameters
     ----------
@@ -475,17 +727,19 @@ def fit_and_save_scaler(ml_features_df, scaler_path):
         removed, as produced by build_unified_vector / concatenation of
         many historical ticks).
     scaler_path : str
-        Where to persist the fitted scaler.
+        Where to persist the fitted JSON scaler.
 
     Returns
     -------
-    scaler : RobustScaler (fitted)
+    scaler : JsonRobustScaler (fitted)
     ml_features_scaled_df : pd.DataFrame (scaled training features)
     """
-    ml_features_df = ml_features_df[ML_FEATURES]   # fixed column order
-    scaler = RobustScaler()
+    from sklearn.preprocessing import RobustScaler
 
-    scaled_array = scaler.fit_transform(ml_features_df.values)  # fit ONLY here
+    ml_features_df = ml_features_df[ML_FEATURES]   # fixed column order
+    sk_scaler = RobustScaler()
+
+    scaled_array = sk_scaler.fit_transform(ml_features_df.values)  # fit ONLY here
 
     ml_features_scaled_df = pd.DataFrame(
         scaled_array,
@@ -493,19 +747,24 @@ def fit_and_save_scaler(ml_features_df, scaler_path):
         index=ml_features_df.index,
     )
 
-    os.makedirs(os.path.dirname(scaler_path), exist_ok=True)
-    joblib.dump(scaler, scaler_path)
+    json_scaler = JsonRobustScaler.from_sklearn(
+        sk_scaler,
+        feature_names=ML_FEATURES,
+        threshold=threshold,
+        offset=offset,
+    )
+    json_scaler.save_json(scaler_path)
 
-    return scaler, ml_features_scaled_df
+    return json_scaler, ml_features_scaled_df
 
 
-def load_scaler(scaler_path):
+def load_scaler(scaler_path) -> JsonRobustScaler:
     """
     INFERENCE / RUNTIME ONLY.
 
-    Loads the previously fitted RobustScaler from disk. Never fits.
-    Raises a clear error if training hasn't happened yet, rather than
-    silently falling back to an unfitted scaler.
+    Loads the previously fitted RobustScaler parameters from JSON (`scaler_*.json`)
+    without `joblib.load`. Never fits. Raises a clear error if training hasn't
+    happened yet or if the JSON schema is invalid.
     """
     if not os.path.exists(scaler_path):
         raise FileNotFoundError(
@@ -513,7 +772,7 @@ def load_scaler(scaler_path):
             "Run offline training (fit_and_save_scaler) before starting "
             "real-time inference."
         )
-    return joblib.load(scaler_path)
+    return JsonRobustScaler.load_json(scaler_path)
 
 
 def scale_features(ml_features_df, scaler):
@@ -535,6 +794,17 @@ def scale_features(ml_features_df, scaler):
         index=ml_features_df.index,
     )
 
+def _has_bounded_offset_row(cursor: sqlite3.Cursor, table: str, min_rows: int) -> bool:
+    """Bounded primary-key offset check avoiding full-table row count scans."""
+    if min_rows <= 0:
+        return True
+    row = cursor.execute(
+        f"SELECT 1 FROM {table} ORDER BY id DESC LIMIT 1 OFFSET ?",
+        (int(min_rows) - 1,),
+    ).fetchone()
+    return row is not None
+
+
 def _count_active_session_rows(
     db_path,
     *,
@@ -544,123 +814,283 @@ def _count_active_session_rows(
     max_sys_gap_sec: float = MAX_SYS_GAP_SEC,
     max_proc_gap_sec: float = MAX_PROC_GAP_SEC,
     now=None,
+    conn: sqlite3.Connection | None = None,
 ) -> tuple[int, int]:
     """
-    Count fresh contiguous active-session rows in layer1_sys and layer2_proc.
+    Count fresh contiguous active-session rows in layer1_sys and layer2_proc
+    using a single reusable SQLite connection and bounded primary-key scans.
     Rejects stale sessions (>max_stale_sec old) and slices across stop/suspend gaps.
     """
     ref_now = time.time() if now is None else to_utc_epoch(now)
     if ref_now is None:
         return 0, 0
 
-    conn = None
-    try:
-        conn = sqlite3.connect(db_path)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        cursor = conn.cursor()
-        sys_scan_limit = max(min_sys_rows, 600)
-        cursor.execute(
-            "SELECT timestamp FROM layer1_sys ORDER BY id DESC LIMIT ?;",
-            (int(sys_scan_limit),),
-        )
-        sys_rows = [r[0] for r in cursor.fetchall()]
+    active_conn = conn if conn is not None else get_cached_os_doctor_connection(db_path)
+    cursor = active_conn.cursor()
 
-        cursor.execute(
-            "SELECT timestamp FROM layer2_proc ORDER BY id DESC LIMIT ?;",
-            (int(min_proc_rows),),
-        )
-        proc_rows = [r[0] for r in cursor.fetchall()]
-    finally:
-        if conn is not None:
-            conn.close()
+    # Fast 1-row staleness guard before reading any window suffix
+    head_row = cursor.execute(
+        "SELECT timestamp FROM layer1_sys ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    if head_row is None:
+        return 0, 0
+    latest_sys_epoch = to_utc_epoch(head_row[0])
+    if latest_sys_epoch is None or (ref_now - latest_sys_epoch) > max_stale_sec:
+        return 0, 0
 
-    # 1. layer1_sys active session count and session start anchor
-    fresh_sys_count = 0
-    session_start_epoch = None
-    if sys_rows:
-        sys_epochs = [to_utc_epoch(ts) for ts in reversed(sys_rows)]
-        latest_sys_epoch = sys_epochs[-1]
-        if latest_sys_epoch is not None and (ref_now - latest_sys_epoch) <= max_stale_sec:
-            sys_cut = contiguous_suffix_start_index(sys_epochs, max_gap_sec=max_sys_gap_sec)
-            if sys_cut < len(sys_epochs):
-                contiguous_sys = sys_epochs[sys_cut:]
-                fresh_sys_count = min(len(contiguous_sys), min_sys_rows)
-                session_start_epoch = contiguous_sys[0]
+    # Bounded offset check + contiguous suffix scan over primary key
+    has_sys_offset = _has_bounded_offset_row(cursor, "layer1_sys", min_sys_rows)
+    sys_scan_limit = max(min_sys_rows, min_proc_rows * 7) if has_sys_offset else min_sys_rows
+    sys_rows = cursor.execute(
+        "SELECT timestamp FROM layer1_sys ORDER BY id DESC LIMIT ?",
+        (int(sys_scan_limit),),
+    ).fetchall()
 
-    # 2. layer2_proc active session count (must belong to the active session and be contiguous)
+    # Walk newest-to-oldest and stop immediately at the first session gap
+    contiguous_sys_desc: list[float] = []
+    next_ep: float | None = None
+    for (ts_raw,) in sys_rows:
+        ep = to_utc_epoch(ts_raw)
+        if ep is None or not math.isfinite(ep):
+            break
+        if next_ep is not None:
+            gap = next_ep - ep
+            if gap < 0.0 or gap > max_sys_gap_sec:
+                break
+        contiguous_sys_desc.append(ep)
+        next_ep = ep
+
+    if not contiguous_sys_desc:
+        return 0, 0
+
+    fresh_sys_count = min(len(contiguous_sys_desc), min_sys_rows)
+    session_start_epoch = contiguous_sys_desc[-1]
+
+    # 2. layer2_proc active session count (bounded primary-key scan)
+    _has_bounded_offset_row(cursor, "layer2_proc", min_proc_rows)
+    proc_rows = cursor.execute(
+        "SELECT timestamp FROM layer2_proc ORDER BY id DESC LIMIT ?",
+        (int(min_proc_rows),),
+    ).fetchall()
+
     fresh_proc_count = 0
-    if proc_rows and session_start_epoch is not None:
-        proc_epochs = [to_utc_epoch(ts) for ts in reversed(proc_rows)]
+    if proc_rows:
+        proc_epochs = [to_utc_epoch(r[0]) for r in reversed(proc_rows)]
         proc_cut = contiguous_suffix_start_index(proc_epochs, max_gap_sec=max_proc_gap_sec)
         if proc_cut < len(proc_epochs):
-            # Allow 5s lead tolerance for Layer 2 sampling started alongside Layer 1
             active_proc = [
                 ep for ep in proc_epochs[proc_cut:]
                 if ep is not None and ep >= (session_start_epoch - 5.0)
             ]
-            # During initial warm-up (< min_proc_rows) or if Layer 2 hasn't warmed up in this session,
-            # also require the latest Layer 2 snapshot to be fresh if fewer than min_proc_rows exist.
             if active_proc:
                 fresh_proc_count = len(active_proc)
 
     return fresh_sys_count, fresh_proc_count
 
 
+_SYS_WINDOW_LITE_QUERY = """
+    SELECT id, timestamp, cpu_freq
+    FROM layer1_sys
+    ORDER BY id DESC
+    LIMIT ?
+"""
+
+
+def _extract_active_payload(
+    db_path,
+    *,
+    coerce_nulls: bool,
+    now=None,
+) -> tuple[pd.DataFrame | None, dict | None, tuple[int, int] | None]:
+    ref_now = time.time() if now is None else to_utc_epoch(now)
+    if ref_now is None:
+        return None, None, (0, 0)
+
+    conn = get_cached_os_doctor_connection(db_path)
+    cursor = conn.cursor()
+
+    # Bounded primary-key scans without full-table row counts
+    lite_rows_desc = cursor.execute(_SYS_WINDOW_LITE_QUERY, (168,)).fetchall()
+    if not lite_rows_desc:
+        return None, None, (0, 0)
+
+    latest_sys_epoch = to_utc_epoch(lite_rows_desc[0][1])
+    if latest_sys_epoch is None or (ref_now - latest_sys_epoch) > MAX_SESSION_STALE_SEC:
+        return None, None, (0, 0)
+
+    contiguous_lite_desc: list[tuple] = []
+    contiguous_epochs_desc: list[float] = []
+    next_ep: float | None = None
+    for row in lite_rows_desc:
+        ep = to_utc_epoch(row[1])
+        if ep is None or not math.isfinite(ep):
+            break
+        if next_ep is not None:
+            gap = next_ep - ep
+            if gap < 0.0 or gap > MAX_SYS_GAP_SEC:
+                break
+        contiguous_lite_desc.append(row)
+        contiguous_epochs_desc.append(ep)
+        next_ep = ep
+
+    if not contiguous_lite_desc:
+        return None, None, (0, 0)
+
+    row_count_layer1 = min(len(contiguous_lite_desc), 120)
+    session_start_epoch = contiguous_epochs_desc[-1]
+
+    proc_ts_rows = cursor.execute(
+        "SELECT timestamp FROM layer2_proc ORDER BY id DESC LIMIT 24"
+    ).fetchall()
+
+    row_count_layer2 = 0
+    if proc_ts_rows:
+        proc_epochs = [
+            float(ts) if isinstance(ts, (int, float)) and not isinstance(ts, bool) else to_utc_epoch(ts)
+            for (ts,) in reversed(proc_ts_rows)
+        ]
+        proc_cut = contiguous_suffix_start_index(proc_epochs, max_gap_sec=MAX_PROC_GAP_SEC)
+        if proc_cut < len(proc_epochs):
+            active_proc = [
+                ep for ep in proc_epochs[proc_cut:]
+                if ep is not None and ep >= (session_start_epoch - 5.0)
+            ]
+            if active_proc:
+                row_count_layer2 = len(active_proc)
+
+    if row_count_layer1 < 120 or row_count_layer2 < 24:
+        return None, None, (row_count_layer1, row_count_layer2)
+
+    # Fetch full 24-feature columns ONLY for the latest 2 rows (for latest values + 2-row gradients)
+    top2_desc = cursor.execute(_SYS_SELECT_QUERY, (2,)).fetchall()
+    if len(top2_desc) < 2:
+        return None, None, None
+
+    last_row = top2_desc[0]
+    prev_row = top2_desc[1]
+    ep_last = contiguous_epochs_desc[0] if last_row[0] == contiguous_lite_desc[0][0] else to_utc_epoch(last_row[1])
+    ep_prev = contiguous_epochs_desc[1] if prev_row[0] == contiguous_lite_desc[1][0] else to_utc_epoch(prev_row[1])
+    if ep_last is None or ep_prev is None or (ep_last - ep_prev) < 0.0 or (ep_last - ep_prev) > MAX_SYS_GAP_SEC:
+        return None, None, None
+
+    features: dict[str, float] = {}
+    for src, name in _LATEST_VALUE_FEATURES.items():
+        features[name] = _to_float_or_nan(last_row[_SYS_COL_OFFSET[src]])
+
+    gap = ep_last - ep_prev
+    valid_gap = math.isfinite(gap) and gap > 0.0
+    for src, name in _GRADIENT_FEATURES.items():
+        idx = _SYS_COL_OFFSET[src]
+        change = _to_float_or_nan(last_row[idx]) - _to_float_or_nan(prev_row[idx])
+        features[name] = (change / gap) if valid_gap else float("nan")
+
+    tail_lite = contiguous_lite_desc[:120]
+    valid_freqs = [
+        fv for r in tail_lite if math.isfinite(fv := _to_float_or_nan(r[2]))
+    ]
+    last_freq = _to_float_or_nan(last_row[_SYS_COL_OFFSET["cpu_freq"]])
+    mean_freq = (sum(valid_freqs) / len(valid_freqs)) if valid_freqs else float("nan")
+    features["cpu_frequency_deviation"] = last_freq - mean_freq
+
+    row_values: list[float] = []
+    for name in ML_FEATURES:
+        val = features[name]
+        if math.isfinite(val):
+            row_values.append(round(val, 4))
+        elif coerce_nulls or name not in _PROC_ML_FEATURES_SET:
+            row_values.append(0.0)
+        else:
+            row_values.append(float("nan"))
+
+    sys_ts = last_row[1]
+    sys_id = int(last_row[0])
+    ml_features_df = _build_ml_features_df(row_values)
+    metadata: dict = {"timestamp": sys_ts, "sys_id": sys_id}
+
+    proc_extracted = _extract_latest_process_dict(conn)
+    if proc_extracted is not None:
+        flat_proc_dict, proc_ts = proc_extracted
+        proc_epoch = (
+            float(proc_ts)
+            if isinstance(proc_ts, (int, float)) and not isinstance(proc_ts, bool)
+            else to_utc_epoch(proc_ts)
+        )
+        if proc_epoch is not None and (ep_last - proc_epoch) <= MAX_PROC_LAG_SEC:
+            metadata.update(flat_proc_dict)
+
+    return ml_features_df, metadata, None
+
+
+def _has_warmed_up_session(
+    db_path,
+    *,
+    min_sys_rows: int = 120,
+    min_proc_rows: int = 24,
+    now=None,
+) -> bool:
+    """Return True when the active telemetry session satisfies Layer 1 and Layer 2 warm-up counts."""
+    try:
+        row_count_layer1, row_count_layer2 = _count_active_session_rows(
+            db_path,
+            min_sys_rows=min_sys_rows,
+            min_proc_rows=min_proc_rows,
+            now=now,
+        )
+        if row_count_layer1 < min_sys_rows or row_count_layer2 < min_proc_rows:
+            print(f"Pipeline Warm-up Phase: {row_count_layer1}/{min_sys_rows} records collected. Skipping tick.")
+            print(f"Pipeline Warm-up Phase: {row_count_layer2}/{min_proc_rows} records collected. Skipping tick.")
+            return False
+        return True
+    except sqlite3.Error as e:
+        print(f"Database error during warm-up check: {e}")
+        return False
+
+
 def get_inference_payload_predict(db_path, scaler=None, now=None):
     """
     Centralized orchestration function called by the main daemon loop.
- 
-    CHANGED: now always returns the RAW (unscaled) feature frame alongside
-    an optional SCALED one, instead of overwriting raw -> scaled in place.
-    Callers that need raw values for storage/display (alerts, LLM layer)
-    and callers that need scaled values for the model (Isolation Forest)
-    both get what they need from a single call, with no ambiguity based
-    on whether `scaler` was passed.
- 
+    Reuses a single cached SQLite connection across warm-up, system, and process queries.
+
     Returns
     -------
     (ml_features_raw_df, ml_features_scaled_df, metadata)
         ml_features_scaled_df is None if no scaler was provided.
     """
     try:
-        row_count_layer1, row_count_layer2 = _count_active_session_rows(db_path, now=now)
-        if row_count_layer1 < 120 or row_count_layer2 < 24:
+        ml_features_raw_df, metadata, warmup_counts = _extract_active_payload(
+            db_path, coerce_nulls=True, now=now
+        )
+        if warmup_counts is not None:
+            row_count_layer1, row_count_layer2 = warmup_counts
             print(f"Pipeline Warm-up Phase: {row_count_layer1}/120 records collected. Skipping tick.")
             print(f"Pipeline Warm-up Phase: {row_count_layer2}/24 records collected. Skipping tick.")
             return None, None, None
     except sqlite3.Error as e:
         print(f"Database error during warm-up check: {e}")
         return None, None, None
- 
+
     try:
-        sys_vec = extract_and_engineer_sys(db_path)
-        proc_vec = extract_and_engineer_processes(db_path)
- 
-        if sys_vec.empty:
+        if ml_features_raw_df is None or ml_features_raw_df.empty:
             print("Warning: System feature vector returned an empty frame. Skipping inference.")
             return None, None, None
- 
-        # Raw features, kept as-is — this is what gets stored/displayed.
-        # build_unified_vector omits process metadata if proc_vec is empty or lags sys_vec by >15s.
-        ml_features_raw_df, metadata = build_unified_vector(sys_vec, proc_vec)
- 
-        # Scaled features, computed into a SEPARATE frame — raw is never
-        # mutated, so callers can't accidentally lose it.
+
         ml_features_scaled_df = None
         if scaler is not None:
             ml_features_scaled_df = scale_features(ml_features_raw_df, scaler)
- 
+
         return ml_features_raw_df, ml_features_scaled_df, metadata
     except Exception as e:
         print(f"Critical error during feature engineering pipeline orchestration: {e}")
         return None, None, None
 
+
 def get_inference_payload_train(db_path, scaler=None, coerce_nulls=False, now=None):
-    # Run safety check to ensure active session has enough fresh contiguous data
-    # We need a minimum of 120 rows (~120 seconds) of system metrics and 24 process snapshots
     try:
-        row_count_layer1, row_count_layer2 = _count_active_session_rows(db_path, now=now)
-        if row_count_layer1 < 120 or row_count_layer2 < 24:
+        ml_features_df, metadata, warmup_counts = _extract_active_payload(
+            db_path, coerce_nulls=coerce_nulls, now=now
+        )
+        if warmup_counts is not None:
+            row_count_layer1, row_count_layer2 = warmup_counts
             print(f"Pipeline Warm-up Phase: {row_count_layer1}/120 records collected. Skipping tick.")
             print(f"Pipeline Warm-up Phase: {row_count_layer2}/24 records collected. Skipping tick.")
             return None, None
@@ -668,26 +1098,14 @@ def get_inference_payload_train(db_path, scaler=None, coerce_nulls=False, now=No
         print(f"Database error during warm-up check: {e}")
         return None, None
 
-    # Sequential execution 
     try:
-        # 1. Fetch system vector (preserve NULL /proc columns by default during training collection)
-        sys_vec = extract_and_engineer_sys(db_path, coerce_nulls=coerce_nulls)
-        
-        # 2. Fetch process vectors 
-        proc_vec = extract_and_engineer_processes(db_path)
-        
-        # 3. Check for empty system vector before stitching to prevent concat failures
-        if sys_vec.empty:
+        if ml_features_df is None or ml_features_df.empty:
             print("Warning: System feature vector returned an empty frame. Skipping inference.")
             return None, None
-            
-        # 4. Consolidate and strip metadata (omitting stale layer2_proc metadata if >15s behind)
-        ml_features_df, metadata = build_unified_vector(sys_vec, proc_vec)
 
-        # NEW: 5. Scale numerical features only (transform-only, no fit)
         if scaler is not None:
             ml_features_df = scale_features(ml_features_df, scaler)
-        
+
         return ml_features_df, metadata
 
     except Exception as e:

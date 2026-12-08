@@ -6,37 +6,12 @@ import signal
 import subprocess
 import psutil
 
-# Ensure workspace root is in sys.path to import check_requirements
+# Ensure workspace root is in sys.path
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-# Auto-check & gracefully install missing requirements before importing dependent packages
-try:
-    from check_requirements import ensure_requirements
-    ensure_requirements(auto_install=True, quiet=True)
-except Exception:
-    pass
-
 import streamlit as st
-
-st.set_page_config(
-    page_title="CogniOS — System Observability & AI Diagnostics",
-    page_icon="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/svgs/solid/terminal.svg",
-    layout="wide",
-    initial_sidebar_state="expanded"
-)
-
-try:
-    from streamlit_autorefresh import st_autorefresh
-    HAS_AUTOREFRESH = True
-except ImportError:
-    HAS_AUTOREFRESH = False
-    def st_autorefresh(*args, **kwargs):
-        pass
-if BASE_DIR not in sys.path:
-    sys.path.insert(0, BASE_DIR)
-
 import time
 import dashboard.data_provider as dp
 from dashboard.views import system_overview, focusos_view, blackbox_view, os_doctor_view
@@ -84,13 +59,13 @@ def render_config_dialog():
 
     with tab3:
         st.subheader("AI Explainability & Groq LLM API")
-        model_name = st.text_input("Groq LLM Model", value=str(getattr(config, "GROQ_MODEL", "qwen/qwen3.8-27b")), help="e.g. qwen/qwen3.8-27b, llama-3.3-70b-versatile, mixtral-8x7b-32768")
+        model_name = st.text_input("Groq LLM Model", value=str(getattr(config, "GROQ_MODEL", "llama-3.3-70b-versatile")), help="e.g. llama-3.3-70b-versatile, llama-3.1-8b-instant, mixtral-8x7b-32768")
         api_key = st.text_input("Groq API Key", value=str(getattr(config, "GROQ_API_KEY", "")), type="password", help="Enter your Groq API key (starts with gsk_...)")
 
     st.markdown("<hr style='border-color:#1e293b; margin:16px 0;'>", unsafe_allow_html=True)
     c_save, c_cancel = st.columns(2)
     with c_save:
-        if st.button("Save Changes", type="primary", use_container_width=True):
+        if st.button("Save Changes", type="primary", width="stretch"):
             updates = {
                 "RULE_SYSTEM_CPU_CONTENTION": float(contention),
                 "RULE_CPU_ACTIVE_THRESHOLD": float(cpu_thresh),
@@ -108,11 +83,13 @@ def render_config_dialog():
                 "GROQ_API_KEY": api_key.strip(),
             }
             config.save_config_overrides(updates)
+            if hasattr(dp, "clear_dashboard_caches"):
+                dp.clear_dashboard_caches()
             st.session_state["active_dialog"] = None
             st.toast("Configuration saved successfully!", icon="✅")
             st.rerun()
     with c_cancel:
-        if st.button("Close", use_container_width=True):
+        if st.button("Close", width="stretch"):
             st.session_state["active_dialog"] = None
             st.rerun()
 
@@ -156,13 +133,13 @@ def render_help_dialog():
     - **Latency**: Real-time SQLite storage transaction latency.
     """)
     st.markdown("<hr style='border-color:#1e293b; margin:16px 0;'>", unsafe_allow_html=True)
-    if st.button("Close Guide", type="primary", use_container_width=True):
+    if st.button("Close Guide", type="primary", width="stretch"):
         st.session_state["active_dialog"] = None
         st.rerun()
 
 
 # Inject Font Awesome, Google Fonts and Custom Dark Cyberpunk Button/Card CSS
-st.markdown("""
+_DASHBOARD_CSS = """
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
 <style>
     @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
@@ -1322,10 +1299,18 @@ st.markdown("""
         }
     }
 </style>
-""", unsafe_allow_html=True)
+"""
 
 
 def main():
+    st.set_page_config(
+        page_title="CogniOS — System Observability & AI Diagnostics",
+        page_icon="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/svgs/solid/terminal.svg",
+        layout="wide",
+        initial_sidebar_state="expanded",
+    )
+    st.markdown(_DASHBOARD_CSS, unsafe_allow_html=True)
+
     daemon_status = dp.get_daemon_status()
 
     if "active_dialog" not in st.session_state:
@@ -1373,7 +1358,7 @@ def main():
                 icon=p_icon,
                 key=f"nav_{p_id}",
                 type="primary" if is_active else "secondary",
-                use_container_width=True,
+                width="stretch",
             ):
                 st.session_state["current_page"] = p_id
                 st.rerun()
@@ -1381,14 +1366,14 @@ def main():
         # Bottom System Status Card
         with st.container(border=True):
             if daemon_status["is_running"]:
-                if st.button("● DAEMON RUNNING", key="btn_daemon_toggle", use_container_width=True, help="Daemon is actively running. Click to terminate."):
+                if st.button("● DAEMON RUNNING", key="btn_daemon_toggle", width="stretch", help="Daemon is actively running. Click to terminate."):
                     ok, msg = dp.stop_daemon_process()
                     if ok:
                         st.toast(msg, icon="🛑")
                     time.sleep(0.5)
                     st.rerun()
             else:
-                if st.button("● SYSTEM IDLE (Click to Start)", key="btn_daemon_toggle_idle", use_container_width=True, help="Daemon is stopped. Click to launch background telemetry."):
+                if st.button("● SYSTEM IDLE (Click to Start)", key="btn_daemon_toggle_idle", width="stretch", help="Daemon is stopped. Click to launch background telemetry."):
                     ok, msg = dp.start_daemon_process()
                     if ok:
                         st.toast(msg, icon="🚀")
@@ -1404,11 +1389,11 @@ def main():
 
             col_cfg, col_hlp = st.columns(2)
             with col_cfg:
-                if st.button("Config", icon=":material/tune:", key="btn_open_config", use_container_width=True):
+                if st.button("Config", icon=":material/tune:", key="btn_open_config", width="stretch"):
                     st.session_state["active_dialog"] = "config"
                     st.rerun()
             with col_hlp:
-                if st.button("Help", icon=":material/help:", key="btn_open_help", use_container_width=True):
+                if st.button("Help", icon=":material/help:", key="btn_open_help", width="stretch"):
                     st.session_state["active_dialog"] = "help"
                     st.rerun()
 
@@ -1426,7 +1411,7 @@ def main():
 
     with t2:
         st.markdown('<div class="emergency-btn-box">', unsafe_allow_html=True)
-        if st.button("Emergency Stop", key="emergency_stop", use_container_width=True):
+        if st.button("Emergency Stop", key="emergency_stop", width="stretch"):
             # Rollback any modified process priorities before killing daemons
             restored_count = 0
             try:
@@ -1474,19 +1459,6 @@ def main():
         focusos_view.render()
     elif curr == "blackbox":
         blackbox_view.render()
-
-    # --- Non-blocking Auto Refresh (browser-side timer) ---
-    # Only fire a full-page rerun for views that do NOT have @st.fragment(run_every=N).
-    # Fragment-based views (overview, focusos, blackbox) self-refresh internally —
-    # adding st_autorefresh on top causes a second, uncoordinated full-page rerun that
-    # produces the visible "blink" effect every 2 seconds.
-    FRAGMENT_VIEWS = {"overview", "os_doctor", "focusos", "blackbox"}
-    if curr not in FRAGMENT_VIEWS and not st.session_state.get("active_dialog"):
-        if HAS_AUTOREFRESH:
-            refresh_interval_ms = int(getattr(config, 'AUTO_REFRESH', 2) * 1000)
-            st_autorefresh(interval=refresh_interval_ms, key="dashboard_autorefresh")
-        else:
-            st.sidebar.warning("⚠️ `streamlit-autorefresh` missing. Run `pip install streamlit-autorefresh` for live updates.")
 
 
 if __name__ == "__main__":

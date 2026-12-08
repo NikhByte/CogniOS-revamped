@@ -5,15 +5,52 @@ import sqlite3
 import time
 import sys
 import json
-import subprocess
 import psutil
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from config import DB_PATH, RULE_SYSTEM_CPU_CONTENTION
 from focusos.rules.process_vocab import is_protected_process, match_process_to_bucket
-from focusos.process_state import save_original, restore_all, restore_process, is_tracked
+from focusos.process_state import (
+    _registry,
+    save_original,
+    save_originals_batch,
+    restore_all,
+    restore_process,
+    is_tracked,
+)
 import db
+
+_SELF_UID = os.geteuid() if hasattr(os, "geteuid") else None
+
+
+def _has_cap_sys_nice() -> bool:
+    if _SELF_UID == 0:
+        return True
+    try:
+        import resource
+        soft, _hard = resource.getrlimit(resource.RLIMIT_NICE)
+        if soft >= 40:
+            return True
+    except Exception:
+        pass
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("CapEff:"):
+                    cap_eff = int(line.split(":", 1)[1].strip(), 16)
+                    # CAP_SYS_NICE = bit 23
+                    return bool(cap_eff & (1 << 23))
+    except Exception:
+        pass
+    return False
+
+
+def _save_original_deferred(proc, workload: str):
+    try:
+        return save_original(proc, workload, persist=False)
+    except TypeError:
+        return save_original(proc, workload)
 
 
 def is_protected(proc: psutil.Process) -> bool:
@@ -72,17 +109,6 @@ def get_active_network_interface() -> str:
     return "eth0"
 
 
-def set_network_fair_queuing(enable: bool) -> bool:
-    """Configures tc fq_codel fair queuing for network latency optimization."""
-    try:
-        interface = get_active_network_interface()
-        cmd = f"sudo tc qdisc add dev {interface} root fq_codel" if enable else f"sudo tc qdisc del dev {interface} root"
-        subprocess.run(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        return True
-    except Exception:
-        return False
-
-
 def apply_policy(policy_dict: dict, state: dict, conn=None) -> list[dict]:
     """Applies optimization policy based on rule engine evidence and process state registry.
     
@@ -99,86 +125,122 @@ def apply_policy(policy_dict: dict, state: dict, conn=None) -> list[dict]:
 
     target_nice = policy_dict.get("target_bucket_nice", 0)
     bg_nice = policy_dict.get("background_nice", 0)
-    
+    affinity_pin = bool(policy_dict.get("affinity_pin", False))
+    target_pids = set(state.get("target_pids", []))
+
     actions_log = []
+    db_events = []
+    newly_saved_pids = set()
     now = time.time()
 
-    # Hardware core assignment
-    total_cores = os.cpu_count() or 4
-    p_cores, e_cores = get_cores()
-    fg_cores = p_cores if p_cores else [c for c in range(total_cores) if c % 2 == 0] or [0]
-    bg_cores = e_cores if e_cores else [c for c in range(total_cores) if c % 2 != 0] or [total_cores - 1]
+    # Hardware core assignment (used only when policy enables affinity_pin)
+    if affinity_pin:
+        total_cores = os.cpu_count() or 4
+        p_cores, e_cores = get_cores()
+        fg_cores = p_cores if p_cores else [c for c in range(total_cores) if c % 2 == 0] or [0]
+        bg_cores = e_cores if e_cores else [c for c in range(total_cores) if c % 2 != 0] or [total_cores - 1]
+    else:
+        fg_cores = []
+        bg_cores = []
 
-    # Iterate active processes
+    target_candidates = []
+    bg_candidates = []
+    webrtc_browser_call = workload == "VIDEO_CALL" and bool(target_pids)
+
     for proc in psutil.process_iter(attrs=['pid', 'name']):
         try:
             pid = proc.info['pid']
             p_name = proc.info['name'] or ""
-
             if is_protected(proc):
                 continue
 
-            old_nice = proc.nice()
-            new_nice = old_nice
-
-            # Check if this process belongs to the active workload evidence
-            target_pids = set(state.get("target_pids", []))
-            proc_bucket = match_process_to_bucket(p_name)
+            matched_bucket = match_process_to_bucket(p_name)
             is_target = (
-                proc_bucket == workload
-                or (pid in target_pids and proc_bucket in (workload, None))
+                matched_bucket == workload
+                or (pid in target_pids and matched_bucket in (workload, None))
+                or (webrtc_browser_call and pid in target_pids and matched_bucket == "BROWSING")
             )
+            if is_target:
+                target_candidates.append((proc, pid, p_name))
+            elif webrtc_browser_call and matched_bucket == "BROWSING":
+                # Do not depress sibling browser helpers when WebRTC call runs inside a browser carrier.
+                continue
+            else:
+                bg_candidates.append((proc, pid, p_name))
+        except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied):
+            continue
 
-            if is_target and target_nice != 0:
-                new_nice = target_nice
-                # Save initial scheduling state before modification
-                save_original(proc, workload)
-                try:
-                    proc.nice(target_nice)
-                    if policy_dict.get("affinity_pin") and fg_cores:
-                        proc.cpu_affinity(fg_cores)
-                    
-                    if policy_dict.get("io_priority") == "high":
-                        if hasattr(proc, "ionice"):
-                            proc.ionice(psutil.IOPRIO_CLASS_BE, 0)
-                    
-                    action_record = {
-                        "pid": pid,
-                        "process_name": p_name,
-                        "workload": workload,
-                        "action": f"nice -> {target_nice}",
-                        "old_value": str(old_nice),
-                        "new_value": str(target_nice),
-                        "reason": f"Target process for {workload}",
-                        "success": True,
-                    }
-                    actions_log.append(action_record)
-                    if conn:
-                        db.write_optimization_event(
-                            conn, now, pid, p_name, workload,
-                            "nice", str(old_nice), str(target_nice),
-                            action_record["reason"], 1
-                        )
-                except (psutil.AccessDenied, psutil.NoSuchProcess) as e:
-                    actions_log.append({
-                        "pid": pid, "process_name": p_name, "workload": workload,
-                        "action": "nice_failed", "old_value": str(old_nice), "new_value": str(target_nice),
-                        "reason": str(e), "success": False
-                    })
+    fg_nice_denied = False
+    for proc, pid, p_name in target_candidates:
+        if target_nice == 0:
+            continue
+        try:
+            old_nice = proc.nice()
+            already_tracked = pid in _registry
+            _save_original_deferred(proc, workload)
+            if not already_tracked and pid in _registry:
+                newly_saved_pids.add(pid)
+            try:
+                proc.nice(target_nice)
+                if affinity_pin and fg_cores:
+                    proc.cpu_affinity(fg_cores)
+                if policy_dict.get("io_priority") == "high" and hasattr(proc, "ionice"):
+                    proc.ionice(psutil.IOPRIO_CLASS_BE, 0)
 
-            elif not is_target and bg_nice != 0 and old_nice < bg_nice:
-                new_nice = bg_nice
-                # Save initial scheduling state before modification
-                save_original(proc, workload)
+                action_record = {
+                    "pid": pid,
+                    "process_name": p_name,
+                    "workload": workload,
+                    "action": f"nice -> {target_nice}",
+                    "old_value": str(old_nice),
+                    "new_value": str(target_nice),
+                    "reason": f"Target process for {workload}",
+                    "success": True,
+                }
+                actions_log.append(action_record)
+                if conn is not None:
+                    db_events.append((
+                        now, pid, p_name, workload,
+                        "nice", str(old_nice), str(target_nice),
+                        action_record["reason"], 1,
+                    ))
+            except (psutil.AccessDenied, psutil.NoSuchProcess) as e:
+                if not already_tracked and pid in newly_saved_pids:
+                    newly_saved_pids.discard(pid)
+                    _registry.pop(pid, None)
+                if target_nice < 0 and isinstance(e, psutil.AccessDenied):
+                    fg_nice_denied = True
+                actions_log.append({
+                    "pid": pid, "process_name": p_name, "workload": workload,
+                    "action": "nice_failed", "old_value": str(old_nice), "new_value": str(target_nice),
+                    "reason": str(e), "success": False,
+                })
+        except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied):
+            continue
+
+    # Avoid one-sided background depression if foreground priority boost was denied under RLIMIT_NICE
+    allow_bg_depress = (
+        bg_nice != 0
+        and not fg_nice_denied
+        and not (target_nice < 0 and not target_candidates and not _has_cap_sys_nice())
+    )
+    if allow_bg_depress:
+        for proc, pid, p_name in bg_candidates:
+            try:
+                old_nice = proc.nice()
+                if old_nice >= bg_nice:
+                    continue
+                already_tracked = pid in _registry
+                _save_original_deferred(proc, workload)
+                if not already_tracked and pid in _registry:
+                    newly_saved_pids.add(pid)
                 try:
                     proc.nice(bg_nice)
-                    if bg_cores:
+                    if affinity_pin and bg_cores:
                         proc.cpu_affinity(bg_cores)
-                    
-                    if policy_dict.get("io_priority") == "high":
-                        if hasattr(proc, "ionice"):
-                            proc.ionice(psutil.IOPRIO_CLASS_IDLE)
-                    
+                    if policy_dict.get("io_priority") == "high" and hasattr(proc, "ionice"):
+                        proc.ionice(psutil.IOPRIO_CLASS_IDLE)
+
                     action_record = {
                         "pid": pid,
                         "process_name": p_name,
@@ -190,21 +252,25 @@ def apply_policy(policy_dict: dict, state: dict, conn=None) -> list[dict]:
                         "success": True,
                     }
                     actions_log.append(action_record)
-                    if conn:
-                        db.write_optimization_event(
-                            conn, now, pid, p_name, workload,
+                    if conn is not None:
+                        db_events.append((
+                            now, pid, p_name, workload,
                             "nice", str(old_nice), str(bg_nice),
-                            action_record["reason"], 1
-                        )
+                            action_record["reason"], 1,
+                        ))
                 except (psutil.AccessDenied, psutil.NoSuchProcess):
-                    pass
+                    if not already_tracked and pid in newly_saved_pids:
+                        newly_saved_pids.discard(pid)
+                        _registry.pop(pid, None)
+            except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied):
+                continue
 
-        except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied):
-            continue
-
-    # Toggle fair queuing if video call
-    if workload == "VIDEO_CALL":
-        set_network_fair_queuing(True)
+    if newly_saved_pids:
+        entries = [_registry[p] for p in newly_saved_pids if p in _registry]
+        if entries:
+            save_originals_batch(entries)
+    if conn is not None and db_events:
+        db.write_optimization_events_batch(conn, db_events)
 
     return actions_log
 
@@ -213,12 +279,12 @@ def restore_workload_state(conn=None) -> int:
     """Restores all tracked processes to original scheduling state and logs restoration."""
     now = time.time()
     restored_count = restore_all()
-    
+
     if conn and restored_count > 0:
         db.write_optimization_event(
             conn, now, 0, "SYSTEM", "RESTORE_ALL",
-            "MODIFIED", "ORIGINAL",
-            f"Restored {restored_count} process priorities to initial values", 1
+            "restore_all", "MODIFIED", "ORIGINAL",
+            f"Restored {restored_count} process priorities to initial values", 1,
         )
     return restored_count
 

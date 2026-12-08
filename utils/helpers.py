@@ -3,8 +3,12 @@ import math
 from numbers import Real
 import os
 import re
+import sqlite3
+import threading
 import time
 from typing import Iterable, Optional
+from urllib.parse import quote
+import weakref
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 _ISO_FRAC_RE = re.compile(
@@ -42,13 +46,14 @@ def parse_utc_timestamp(value) -> Optional[datetime]:
         return None
 
     # Numeric Unix epoch strings (e.g. "1764236700" or "1764236700.123456")
-    try:
-        f_val = float(ts_str)
-        if math.isfinite(f_val) and (f_val == 0.0 or abs(f_val) >= 1e8 or "." in ts_str):
-            # Reject time-like or date-like tokens that aren't pure numbers (float() already rejects ":" / "-")
-            return datetime.fromtimestamp(f_val, tz=timezone.utc)
-    except (OSError, OverflowError, ValueError):
-        pass
+    if ":" not in ts_str and not (len(ts_str) >= 10 and ts_str[4] == "-" and ts_str[7] == "-"):
+        try:
+            f_val = float(ts_str)
+            if math.isfinite(f_val) and (f_val == 0.0 or abs(f_val) >= 1e8 or "." in ts_str):
+                # Reject time-like or date-like tokens that aren't pure numbers (float() already rejects ":" / "-")
+                return datetime.fromtimestamp(f_val, tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            pass
 
     # Normalize trailing Z/z for Python 3.10+ compatibility
     iso_candidate = ts_str[:-1] + "+00:00" if ts_str.endswith(("Z", "z")) else ts_str
@@ -89,6 +94,13 @@ def parse_utc_timestamp(value) -> Optional[datetime]:
 
 def to_utc_epoch(value) -> Optional[float]:
     """Convert any supported timestamp representation to UTC Unix epoch seconds, or None if invalid."""
+    if type(value) is str and len(value) >= 25 and value[4] == "-" and value[7] == "-" and value[-6] in ("+", "-"):
+        try:
+            dt_fast = datetime.fromisoformat(value)
+            if dt_fast.tzinfo is not None:
+                return dt_fast.timestamp()
+        except ValueError:
+            pass
     dt = parse_utc_timestamp(value)
     return dt.timestamp() if dt is not None else None
 
@@ -164,6 +176,96 @@ def rate_mb_s(current_bytes, last_bytes, elapsed_sec):
     # how many bytes have been sent/received since the last check, and convert to MB/s by dividing by 1 MB
     delta_bytes = current_bytes - last_bytes
     return (delta_bytes / elapsed_sec) / (1024 * 1024)
+
+
+def _close_sqlite_quiet(conn: sqlite3.Connection) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+class ReadOnlySqlitePool:
+    """Thread-local bounded cache of read-only SQLite connections keyed by (path, dev, ino)."""
+
+    def __init__(self, max_handles_per_thread: int = 4):
+        self._tls = threading.local()
+        self._lock = threading.Lock()
+        self._all_conns: set[sqlite3.Connection] = set()
+        self._generation = 0
+        self._max_handles = max(1, int(max_handles_per_thread))
+
+    def get(self, db_path: str) -> sqlite3.Connection:
+        cache: dict | None = getattr(self._tls, "conn_cache", None)
+        cache_gen = getattr(self._tls, "conn_cache_gen", -1)
+        if cache is None or cache_gen != self._generation:
+            cache = {}
+            self._tls.conn_cache = cache
+            self._tls.conn_cache_gen = self._generation
+
+        abs_path = os.path.abspath(db_path)
+        try:
+            st = os.stat(abs_path)
+            key = (abs_path, st.st_dev, st.st_ino)
+        except OSError:
+            key = (abs_path, 0, 0)
+
+        conn = cache.get(key)
+        if conn is not None:
+            return conn
+
+        stale_keys = [k for k in cache if k[0] == abs_path]
+        for sk in stale_keys:
+            old = cache.pop(sk)
+            with self._lock:
+                self._all_conns.discard(old)
+            _close_sqlite_quiet(old)
+        while len(cache) >= self._max_handles:
+            oldest_key = next(iter(cache))
+            old = cache.pop(oldest_key)
+            with self._lock:
+                self._all_conns.discard(old)
+            _close_sqlite_quiet(old)
+
+        if os.path.exists(abs_path):
+            uri = f"file:{quote(abs_path, safe='/')}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=10.0, check_same_thread=False)
+        else:
+            conn = sqlite3.connect(abs_path, timeout=10.0, check_same_thread=False)
+
+        cache[key] = conn
+        with self._lock:
+            self._all_conns.add(conn)
+
+        cur_thread = threading.current_thread()
+        if cur_thread is not threading.main_thread() and not getattr(self._tls, "_finalizer_attached", False):
+            all_conns = self._all_conns
+            pool_lock = self._lock
+
+            def _on_thread_exit(local_cache=cache):
+                conns_to_close = list(local_cache.values())
+                local_cache.clear()
+                with pool_lock:
+                    for c in conns_to_close:
+                        all_conns.discard(c)
+                for c in conns_to_close:
+                    _close_sqlite_quiet(c)
+
+            weakref.finalize(cur_thread, _on_thread_exit)
+            self._tls._finalizer_attached = True
+
+        return conn
+
+    def close_all(self) -> None:
+        with self._lock:
+            self._generation += 1
+            conns = list(self._all_conns)
+            self._all_conns.clear()
+        cache: dict | None = getattr(self._tls, "conn_cache", None)
+        if cache is not None:
+            cache.clear()
+        for c in conns:
+            _close_sqlite_quiet(c)
       
 def rate_per_second(current, previous, elapsed_time):
     if previous is None or elapsed_time <= 0:

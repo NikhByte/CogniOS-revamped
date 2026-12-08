@@ -1,13 +1,16 @@
 """Isolation Forest anomaly model for OS Doctor — validated Linux per-workload training."""
 import argparse
+import hashlib
+import json
 import os
+import sqlite3
 import sys
 
 import joblib
 import numpy as np
 import pandas as pd
+import sklearn
 from sklearn.ensemble import IsolationForest
-from sqlalchemy import create_engine
 
 from config import OS_DOCTOR_DB_PATH, OS_DOCTOR_MODELS_DIR, WORKLOADS
 from os_doctor.featuring import (
@@ -18,6 +21,75 @@ from os_doctor.featuring import (
 )
 
 MIN_TRAINING_ROWS = 256
+MANIFEST_FILENAME = "manifest.json"
+MANIFEST_SCHEMA_VERSION = 1
+MANIFEST_FORMAT = "cognios.os_doctor.forest_manifest"
+
+
+def _compute_file_sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def write_forest_manifest_entry(
+    *,
+    model_path: str,
+    scaler_path: str,
+    workload_id: int,
+    workload_name: str,
+    model: IsolationForest,
+) -> str:
+    """Create or update manifest.json alongside exported IsolationForest joblib files."""
+    models_dir = os.path.dirname(os.path.abspath(model_path))
+    os.makedirs(models_dir, exist_ok=True)
+    manifest_path = os.path.join(models_dir, MANIFEST_FILENAME)
+
+    existing: dict = {}
+    if os.path.exists(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                existing = loaded
+        except (OSError, json.JSONDecodeError):
+            existing = {}
+
+    models_map = existing.get("models")
+    if not isinstance(models_map, dict):
+        models_map = {}
+
+    model_file = os.path.basename(model_path)
+    models_map[model_file] = {
+        "workload_id": int(workload_id),
+        "workload_name": str(workload_name),
+        "model_file": model_file,
+        "scaler_file": os.path.basename(scaler_path),
+        "sklearn_version": str(sklearn.__version__),
+        "joblib_version": str(joblib.__version__),
+        "n_features_in": int(getattr(model, "n_features_in_", len(ML_FEATURES))),
+        "feature_names": list(ML_FEATURES),
+        "n_estimators": int(getattr(model, "n_estimators", 100)),
+        "max_samples": int(getattr(model, "max_samples_", MIN_TRAINING_ROWS)),
+        "contamination": float(getattr(model, "contamination", 0.002)),
+        "offset": float(getattr(model, "offset_", 0.0)),
+        "threshold": float(getattr(model, "threshold_", 0.0)),
+        "sha256": _compute_file_sha256(model_path),
+    }
+
+    manifest_payload = {
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "format": MANIFEST_FORMAT,
+        "sklearn_version": str(sklearn.__version__),
+        "joblib_version": str(joblib.__version__),
+        "feature_names": list(ML_FEATURES),
+        "models": models_map,
+    }
+    with open(manifest_path, "w", encoding="utf-8") as fh:
+        json.dump(manifest_payload, fh, indent=2)
+    return manifest_path
 
 
 def count_feature_splits(model: IsolationForest) -> dict[str, int]:
@@ -61,11 +133,17 @@ def train_isolation_forest_model(
 
     print(f"Training Isolation Forest for workload '{name}' from table '{table_name}'...")
 
-    engine = create_engine(f"sqlite:///{os_doctor_db_path}")
+    conn = sqlite3.connect(os_doctor_db_path)
     try:
-        raw_table_df = pd.read_sql_table(table_name=table_name, con=engine)
+        tbl_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (table_name,),
+        ).fetchone()
+        if not tbl_exists:
+            raise ValueError(f"Table '{table_name}' not found in '{os_doctor_db_path}'.")
+        raw_table_df = pd.read_sql_query(f'SELECT * FROM "{table_name}"', conn)
     finally:
-        engine.dispose()
+        conn.close()
 
     missing_cols = [col for col in ML_FEATURES if col not in raw_table_df.columns]
     if missing_cols:
@@ -118,9 +196,29 @@ def train_isolation_forest_model(
     )
     model.fit(scaled_df.values)
 
-    os.makedirs(os.path.dirname(target_model_path), exist_ok=True)
+    scaler.threshold_ = float(getattr(model, "threshold_", 0.0))
+    scaler.offset_ = float(getattr(model, "offset_", 0.0))
+    scaler.save_json(target_scaler_path)
+
+    legacy_scaler_joblib = os.path.splitext(target_scaler_path)[0] + ".joblib"
+    if legacy_scaler_joblib != target_scaler_path and os.path.exists(legacy_scaler_joblib):
+        os.remove(legacy_scaler_joblib)
+
+    model_parent = os.path.dirname(target_model_path)
+    if model_parent:
+        os.makedirs(model_parent, exist_ok=True)
     joblib.dump(model, target_model_path)
-    print(f"[{name}] Model saved to {target_model_path}. Scaler saved to {target_scaler_path}.")
+    manifest_path = write_forest_manifest_entry(
+        model_path=target_model_path,
+        scaler_path=target_scaler_path,
+        workload_id=workload_id,
+        workload_name=name,
+        model=model,
+    )
+    print(
+        f"[{name}] Model saved to {target_model_path}. "
+        f"Scaler saved to {target_scaler_path}. Manifest updated at {manifest_path}."
+    )
     return model, scaler
 
 
@@ -134,17 +232,22 @@ def train_all_workloads(os_doctor_db_path: str = OS_DOCTOR_DB_PATH) -> dict[int,
     trained = {}
     for wid in sorted(WORKLOADS):
         workload = WORKLOADS[wid]
-        engine = create_engine(f"sqlite:///{os_doctor_db_path}")
+        table_name = workload["table"]
+        conn = sqlite3.connect(os_doctor_db_path)
         try:
-            df = pd.read_sql_table(table_name=workload["table"], con=engine)
-        except ValueError:
-            print(f"[{workload['name']}] Table '{workload['table']}' not found. Skipping.")
-            continue
+            tbl_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (table_name,),
+            ).fetchone()
+            if not tbl_exists:
+                print(f"[{workload['name']}] Table '{table_name}' not found. Skipping.")
+                continue
+            row_count = conn.execute(f'SELECT COUNT(*) FROM "{table_name}"').fetchone()[0]
         finally:
-            engine.dispose()
+            conn.close()
 
-        if len(df) == 0:
-            print(f"[{workload['name']}] Table '{workload['table']}' is empty. Skipping.")
+        if row_count == 0:
+            print(f"[{workload['name']}] Table '{table_name}' is empty. Skipping.")
             continue
 
         trained[wid] = train_isolation_forest_model(wid, os_doctor_db_path=os_doctor_db_path)

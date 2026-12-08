@@ -88,7 +88,7 @@ def render():
             height=190,
             margin=dict(l=15, r=15, t=15, b=5)
         )
-        st.plotly_chart(fig, use_container_width=True, config={'displayModeBar': False, 'responsive': True})
+        st.plotly_chart(fig, width="stretch", config={'displayModeBar': False, 'responsive': True})
 
         st.html(f"""
                     </div>
@@ -254,14 +254,20 @@ def render():
                     </div>
                 """)
 
-                with st.expander(f"🔍 Telemetry Snapshot & Metadata (Alert #{diag['alert_id']})"):
-                    t1, t2 = st.columns(2)
-                    with t1:
-                        st.caption("Telemetry Vector")
-                        st.json(diag['raw_metrics'])
-                    with t2:
-                        st.caption("Process Execution Context")
-                        st.json(diag['metadata'])
+                exp = st.expander(
+                    f"🔍 Telemetry Snapshot & Metadata (Alert #{diag['alert_id']})",
+                    key=f"os_doc_diag_exp_{diag['id']}",
+                    on_change="rerun",
+                )
+                if exp.open:
+                    with exp:
+                        t1, t2 = st.columns(2)
+                        with t1:
+                            st.caption("Telemetry Vector")
+                            st.json(diag['raw_metrics'])
+                        with t2:
+                            st.caption("Process Execution Context")
+                            st.json(diag['metadata'])
 
     # ---------------------------------------------------------
     # 5. Layer 4 Process Deep-Inspection Card

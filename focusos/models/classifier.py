@@ -86,6 +86,7 @@ class WorkloadPredictor:
 
     def __init__(self, models_dir: str = None):
         self.models_dir = models_dir or MODELS_DIR
+        self.feature_columns = list(FEATURE_COLUMNS)
 
     @staticmethod
     def _score_feature_row(row: pd.Series) -> dict:
@@ -164,6 +165,13 @@ def get_predictor(models_dir: str = None) -> WorkloadPredictor:
             if _GLOBAL_PREDICTOR is None:
                 _GLOBAL_PREDICTOR = WorkloadPredictor(models_dir=models_dir)
     return _GLOBAL_PREDICTOR
+
+
+def reset_predictor() -> None:
+    """Reset the singleton predictor instance (useful for isolated tests)."""
+    global _GLOBAL_PREDICTOR
+    with _GLOBAL_PREDICTOR_LOCK:
+        _GLOBAL_PREDICTOR = None
 
 
 MIN_CONTIGUOUS_ROWS = 5

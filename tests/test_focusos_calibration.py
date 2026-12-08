@@ -365,7 +365,10 @@ class TestFocusOSCalibrationAndParity(unittest.TestCase):
         def legacy_protected(proc_name: str) -> bool:
             if not proc_name or not isinstance(proc_name, str):
                 return True
-            name_lower = os.path.basename(proc_name.strip().lower())
+            raw_lower = proc_name.strip().lower()
+            if raw_lower.startswith("kworker") or raw_lower.startswith("rcu") or raw_lower.startswith("mt76"):
+                return True
+            name_lower = os.path.basename(raw_lower)
             if name_lower.startswith("kworker") or name_lower.startswith("rcu") or name_lower.startswith("mt76"):
                 return True
             for prot in PROTECTED_NAMES:

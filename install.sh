@@ -138,6 +138,8 @@ rsync -a --delete \
     --exclude='*.db-wal' \
     --exclude='*.log' \
     --exclude='dist' \
+    --exclude='target' \
+    --exclude='*.so' \
     "$SOURCE_DIR/" /opt/cognios/
 
 if [[ -f "$SOURCE_DIR/.env" && ! -e /opt/cognios/.env ]]; then
@@ -151,20 +153,55 @@ set -euo pipefail
 APP_DIR="/opt/cognios"
 VENV_PYTHON="$APP_DIR/.venv/bin/python"
 
+verify_venv_pins() {
+    "$VENV_PYTHON" - "$APP_DIR/requirements.txt" <<'PY' >/dev/null 2>&1
+import importlib.metadata as m
+import pathlib
+import sys
+
+assert sys.version_info >= (3, 11)
+import psutil, streamlit  # noqa: F401
+py_t = (sys.version_info.major, sys.version_info.minor)
+
+for raw in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+    no_comment = raw.split("#", 1)[0].strip()
+    if not no_comment:
+        continue
+    if ";" in no_comment:
+        spec, marker = [s.strip() for s in no_comment.split(";", 1)]
+        if "python_version >=" in marker:
+            v = tuple(int(x) for x in marker.split(">=", 1)[1].strip().strip("'\"").split("."))
+            if py_t < v:
+                continue
+        elif "python_version <" in marker:
+            v = tuple(int(x) for x in marker.split("<", 1)[1].strip().strip("'\"").split("."))
+            if py_t >= v:
+                continue
+    else:
+        spec = no_comment
+    if "==" in spec:
+        pkg, ver = [part.strip() for part in spec.split("==", 1)]
+        assert m.version(pkg) == ver, f"{pkg} {m.version(pkg)} != {ver}"
+PY
+}
+
 ensure_deps() {
+    if [[ -x "$VENV_PYTHON" ]] && ! "$VENV_PYTHON" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+        rm -rf "$APP_DIR/.venv"
+    fi
     if [[ ! -x "$VENV_PYTHON" ]]; then
         python3 -m venv "$APP_DIR/.venv"
     fi
-    if ! "$VENV_PYTHON" -c "import psutil, streamlit" >/dev/null 2>&1; then
-        echo "CogniOS: Installing Python dependencies into $APP_DIR/.venv ..."
-        "$VENV_PYTHON" -m pip install -r "$APP_DIR/requirements.txt"
+    if ! verify_venv_pins; then
+        echo "CogniOS: Syncing pinned Python dependencies into $APP_DIR/.venv ..."
+        "$VENV_PYTHON" -m pip install --upgrade -r "$APP_DIR/requirements.txt"
     fi
 }
 
 usage() {
     printf '%s\n' \
-        'Usage: cognios [--ui desktop|browser]' \
-        '       cognios start|stop|restart|status|logs|update|upgrade|uninstall [--purge]'
+        'Usage: cognios [--ui desktop|browser | --profile-overhead]' \
+        '       cognios start|stop|restart|status|logs|profile|update|upgrade|uninstall [--purge]'
 }
 case "${1:-}" in
     "")
@@ -172,10 +209,16 @@ case "${1:-}" in
         cd "$APP_DIR"
         exec "$VENV_PYTHON" main.py
         ;;
-    --ui)
+    --ui|--profile-overhead)
         ensure_deps
         cd "$APP_DIR"
         exec "$VENV_PYTHON" main.py "$@"
+        ;;
+    profile)
+        shift
+        ensure_deps
+        cd "$APP_DIR"
+        exec "$VENV_PYTHON" main.py --profile-overhead "$@"
         ;;
     start|stop|restart|status)
         ensure_deps
@@ -207,27 +250,71 @@ COMMAND
 chmod 755 /usr/local/bin/cognios
 ln -sf /usr/local/bin/cognios /usr/bin/cognios
 
+python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' ||
+    die "Python 3.11 or newer is required to install CogniOS."
+
 chown -R "$TARGET_USER:$TARGET_GROUP" /opt/cognios
+if [[ -x /opt/cognios/.venv/bin/python ]] && ! as_user /opt/cognios/.venv/bin/python -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
+    say "Recreating /opt/cognios/.venv for Python >=3.11 compatibility..."
+    rm -rf /opt/cognios/.venv
+fi
 if [[ ! -x /opt/cognios/.venv/bin/python ]]; then
     as_user python3 -m venv /opt/cognios/.venv
 fi
 
-if ! as_user /opt/cognios/.venv/bin/python -m pip install -r /opt/cognios/requirements.txt; then
+verify_opt_venv() {
+    as_user /opt/cognios/.venv/bin/python - /opt/cognios/requirements.txt <<'PY' >/dev/null 2>&1
+import importlib.metadata as m
+import pathlib
+import sys
+
+assert sys.version_info >= (3, 11)
+import psutil, streamlit  # noqa: F401
+py_t = (sys.version_info.major, sys.version_info.minor)
+
+for raw in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+    no_comment = raw.split("#", 1)[0].strip()
+    if not no_comment:
+        continue
+    if ";" in no_comment:
+        spec, marker = [s.strip() for s in no_comment.split(";", 1)]
+        if "python_version >=" in marker:
+            v = tuple(int(x) for x in marker.split(">=", 1)[1].strip().strip("'\"").split("."))
+            if py_t < v:
+                continue
+        elif "python_version <" in marker:
+            v = tuple(int(x) for x in marker.split("<", 1)[1].strip().strip("'\"").split("."))
+            if py_t >= v:
+                continue
+    else:
+        spec = no_comment
+    if "==" in spec:
+        pkg, ver = [part.strip() for part in spec.split("==", 1)]
+        assert m.version(pkg) == ver, f"{pkg} {m.version(pkg)} != {ver}"
+PY
+}
+
+if ! as_user /opt/cognios/.venv/bin/python -m pip install --upgrade -r /opt/cognios/requirements.txt; then
     warn "Online pip install failed (no internet or DNS unreachable). Trying local pip cache / source venv..."
     if [[ -d "$TARGET_HOME/.cache/pip" ]]; then
-        as_user /opt/cognios/.venv/bin/python -m pip install --no-index --find-links="$TARGET_HOME/.cache/pip" -r /opt/cognios/requirements.txt 2>/dev/null || true
+        as_user /opt/cognios/.venv/bin/python -m pip install --upgrade --no-index --find-links="$TARGET_HOME/.cache/pip" -r /opt/cognios/requirements.txt 2>/dev/null || true
     fi
-    if ! as_user /opt/cognios/.venv/bin/python -c "import psutil, streamlit" >/dev/null 2>&1; then
+    if ! verify_opt_venv; then
         SRC_SITE="$(find "$SOURCE_DIR/.venv/lib" -maxdepth 2 -name site-packages -type d 2>/dev/null | head -n 1 || true)"
         DST_SITE="$(find /opt/cognios/.venv/lib -maxdepth 2 -name site-packages -type d 2>/dev/null | head -n 1 || true)"
         if [[ -n "$SRC_SITE" && -n "$DST_SITE" ]]; then
             say "Copying pre-installed Python packages from $SOURCE_DIR/.venv ..."
             cp -a "$SRC_SITE/." "$DST_SITE/"
             chown -R "$TARGET_USER:$TARGET_GROUP" /opt/cognios/.venv
-        else
-            warn "Python packages will be installed automatically on first run when internet is connected."
         fi
     fi
+fi
+
+if ! verify_opt_venv; then
+    if [[ "$UPDATE_MODE" == true ]]; then
+        die "Failed to enforce pinned requirements.txt versions in /opt/cognios/.venv during --update."
+    fi
+    warn "Pinned Python packages could not be verified offline; they will be synced on first run when internet is connected."
 fi
 
 mkdir -p /usr/share/applications /usr/share/icons/hicolor/256x256/apps

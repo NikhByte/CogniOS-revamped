@@ -7,6 +7,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "cognios_telemetry.db")
 SLIDING_WIND_N = 30
 AUTO_REFRESH = 2  # seconds between dashboard refreshes
+TELEMETRY_RETENTION_SEC = 86400  # 24-hour rolling retention for layer1_sys and layer2_proc
+TELEMETRY_PRUNE_INTERVAL_SEC = 60  # Run telemetry retention cleanup once every 60 seconds
 
 
 # OS Doctor Config
@@ -32,34 +34,27 @@ WORKLOADS = {
         "name": "idle",
         "table": "os_doctor_train_i",
         "model_path": os.path.join(OS_DOCTOR_MODELS_DIR, "iso_forest_idle.joblib"),
-        "scaler_path": os.path.join(OS_DOCTOR_MODELS_DIR, "scaler_idle.joblib"),
+        "scaler_path": os.path.join(OS_DOCTOR_MODELS_DIR, "scaler_idle.json"),
     },
     1: {
         "name": "browsing",
         "table": "os_doctor_train_b",
         "model_path": os.path.join(OS_DOCTOR_MODELS_DIR, "iso_forest_browsing.joblib"),
-        "scaler_path": os.path.join(OS_DOCTOR_MODELS_DIR, "scaler_browsing.joblib"),
+        "scaler_path": os.path.join(OS_DOCTOR_MODELS_DIR, "scaler_browsing.json"),
     },
     2: {
         "name": "coding",
         "table": "os_doctor_train_c",
         "model_path": os.path.join(OS_DOCTOR_MODELS_DIR, "iso_forest_coding.joblib"),
-        "scaler_path": os.path.join(OS_DOCTOR_MODELS_DIR, "scaler_coding.joblib"),
+        "scaler_path": os.path.join(OS_DOCTOR_MODELS_DIR, "scaler_coding.json"),
     },
     3: {
         "name": "gaming",
         "table": "os_doctor_train_g",
         "model_path": os.path.join(OS_DOCTOR_MODELS_DIR, "iso_forest_gaming.joblib"),
-        "scaler_path": os.path.join(OS_DOCTOR_MODELS_DIR, "scaler_gaming.joblib"),
+        "scaler_path": os.path.join(OS_DOCTOR_MODELS_DIR, "scaler_gaming.json"),
     },
 }
-
-# FocusOS config
-COMPILERS = ["gcc", "g++", "clang", "make", "ninja", "rustc", "javac"]
-BROWSERS = ["chrome", "firefox", "brave", "msedge"]
-CALLS = ["zoom", "teams", "slack", "discord", "skype", "webex"]
-IDES = ["code", "code-insiders", "sublime", "vim", "nvim"]
-GAMES = ["steam", "csgo", "dota2", "hl2_linux", "minecraft"]
 
 # FocusOS Rule Engine Config
 RULE_CPU_ACTIVE_THRESHOLD = 2.0   # process CPU% to be "relevant"
@@ -78,9 +73,20 @@ RULE_SCORE_WEIGHT_PERSISTENCE = 0.10  # weight for temporal persistence
 
 # Blackbox config
 
+DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
+_DEPRECATED_GROQ_MODELS = frozenset({"qwen/qwen3.8-27b"})
+
+
+def _normalize_groq_model(model_value) -> str:
+    cleaned = str(model_value or "").strip()
+    if not cleaned or cleaned in _DEPRECATED_GROQ_MODELS:
+        return DEFAULT_GROQ_MODEL
+    return cleaned
+
+
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
-GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
-BLACKBOX_DB_PATH = "blackbox/blackbox.db"
+GROQ_MODEL = _normalize_groq_model(os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL))
+BLACKBOX_DB_PATH = os.path.join(BASE_DIR, "blackbox", "blackbox.db")
 BLACKBOX_WINDOW_SEC = 1800  # 30 minutes
 BLACKBOX_PRUNE_INTERVAL_SEC = 60 # Run database cleanup once every 60 seconds
 BLACKBOX_CRASH_GAP_SEC = 30   # SIGKILL-only fallback, not the primary check
@@ -98,14 +104,22 @@ BLACKBOX_ZOMBIE_LIMIT  = 10   # limit for zombie processes
 BLACKBOX_TEMP_CRITICAL = 85.0 # critical temperature threshold
 BLACKBOX_SWAP_CRITICAL = 80.0 # critical swap usage threshold
 
-TRAINING_DATA_PATH = "blackbox/training_vectors.jsonl"
+TRAINING_DATA_PATH = os.path.join(BASE_DIR, "blackbox", "training_vectors.jsonl")
 COLLECT_INTERVAL_SEC = 30
 ROWS_PER_VECTOR = 120  # ~2 min of telemetry per feature vector
 ANOMALY_CHECK_INTERVAL_SEC = 120  # Isolation Forest check cadence
 
 # User-editable configuration overrides from dashboard UI
 CONFIG_OVERRIDES_PATH = os.path.join(BASE_DIR, "config_overrides.json")
-_LAST_OVERRIDES_MTIME = None
+
+_ANCHORED_PATH_KEYS = ("BLACKBOX_DB_PATH", "TRAINING_DATA_PATH", "DB_PATH", "OS_DOCTOR_DB_PATH", "ALERTS_DB_PATH")
+
+def _normalize_override_value(key: str, val):
+    if key in _ANCHORED_PATH_KEYS and isinstance(val, str) and val and not os.path.isabs(val):
+        return os.path.join(BASE_DIR, val)
+    return val
+
+_LAST_OVERRIDES_MTIME: float | None = None
 
 
 def load_config_overrides():
@@ -117,7 +131,9 @@ def load_config_overrides():
             with open(CONFIG_OVERRIDES_PATH, "r") as f:
                 overrides = json.load(f)
             for k, v in overrides.items():
-                globals()[k] = v
+                if k == "GROQ_MODEL":
+                    v = _normalize_groq_model(v)
+                globals()[k] = _normalize_override_value(k, v)
             _LAST_OVERRIDES_MTIME = mtime
         except Exception:
             pass
@@ -140,11 +156,15 @@ def reload_config_overrides_if_changed() -> bool:
         _LAST_OVERRIDES_MTIME = None
     return False
 
-
 def save_config_overrides(updates: dict):
     """Saves user config changes from UI to config_overrides.json and updates current module globals."""
     global _LAST_OVERRIDES_MTIME
     import json
+    import sys
+
+    updates = dict(updates)
+    if "GROQ_MODEL" in updates:
+        updates["GROQ_MODEL"] = _normalize_groq_model(updates["GROQ_MODEL"])
     existing = {}
     if os.path.exists(CONFIG_OVERRIDES_PATH):
         try:
@@ -152,7 +172,8 @@ def save_config_overrides(updates: dict):
                 existing = json.load(f)
         except Exception:
             pass
-    existing.update(updates)
+    normalized_updates = {k: _normalize_override_value(k, v) for k, v in updates.items()}
+    existing.update(normalized_updates)
     with open(CONFIG_OVERRIDES_PATH, "w") as f:
         json.dump(existing, f, indent=2)
     try:
@@ -162,14 +183,22 @@ def save_config_overrides(updates: dict):
 
     # Update in-memory globals
     import config
-    for k, v in updates.items():
+    for k, v in normalized_updates.items():
         setattr(config, k, v)
         globals()[k] = v
 
-    if "GROQ_API_KEY" in updates:
-        os.environ["GROQ_API_KEY"] = str(updates["GROQ_API_KEY"])
-    if "GROQ_MODEL" in updates:
-        os.environ["GROQ_MODEL"] = str(updates["GROQ_MODEL"])
+    if "GROQ_API_KEY" in normalized_updates:
+        os.environ["GROQ_API_KEY"] = str(normalized_updates["GROQ_API_KEY"])
+    if "GROQ_MODEL" in normalized_updates:
+        os.environ["GROQ_MODEL"] = str(normalized_updates["GROQ_MODEL"])
+
+    # Invalidate cached dashboard/BlackBox snapshots when thresholds or settings change
+    dp_mod = sys.modules.get("dashboard.data_provider")
+    if dp_mod is not None and hasattr(dp_mod, "clear_dashboard_caches"):
+        try:
+            dp_mod.clear_dashboard_caches()
+        except Exception:
+            pass
 
 # Load overrides on initial module import
 load_config_overrides()

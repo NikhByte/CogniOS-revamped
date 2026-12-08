@@ -2,6 +2,7 @@ import enum
 import glob
 import logging
 import psutil
+import threading
 import time
 from datetime import datetime,timezone
 import sys
@@ -11,6 +12,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import utils
 from utils.helpers import format_utc_iso, rate_mb_s
 from collectors.system_cpu import sample_system_cpu
+from collectors.process_monitor import get_process_publisher
 
 # ---------------------------------------------------------------------------
 # CogniOS internal self-telemetry noise suppression
@@ -36,6 +38,8 @@ def _is_excluded_process(name: str) -> bool:
     return any(sub in n for sub in _EXCLUDE_SUBSTRINGS)
 
 logger = logging.getLogger(__name__)
+
+_LAST_LOCK = threading.Lock()
 
 # a dictionary to store previous values
 _last = {
@@ -161,6 +165,42 @@ def _read_throttle_count():
     return total
 
 
+def _count_proc_net_sockets(path):
+    """Counts active socket entries in a /proc/net/{tcp,tcp6,udp,udp6} table (excluding header)."""
+    try:
+        with open(path, "rb") as f:
+            non_empty = sum(1 for line in f if line.strip())
+            return max(0, non_empty - 1)
+    except OSError:
+        return None
+
+
+def _read_udp_tcp_ratio(proc_net_dir="/proc/net"):
+    """Computes UDP/TCP socket ratio directly from /proc/net/{tcp,tcp6,udp,udp6} line counts."""
+    tcp_counts = [
+        _count_proc_net_sockets(os.path.join(proc_net_dir, proto))
+        for proto in ("tcp", "tcp6")
+    ]
+    udp_counts = [
+        _count_proc_net_sockets(os.path.join(proc_net_dir, proto))
+        for proto in ("udp", "udp6")
+    ]
+    if any(c is not None for c in tcp_counts + udp_counts):
+        tcp_count = sum(c for c in tcp_counts if c is not None)
+        udp_count = sum(c for c in udp_counts if c is not None)
+        return float(round(udp_count / max(1, tcp_count), 4))
+
+    # Fallback for non-Linux platforms without /proc/net
+    import socket
+    try:
+        conns = psutil.net_connections(kind="inet")
+        tcp_count = sum(1 for c in conns if c.type == socket.SOCK_STREAM)
+        udp_count = sum(1 for c in conns if c.type == socket.SOCK_DGRAM)
+        return float(round(udp_count / max(1, tcp_count), 4))
+    except (psutil.AccessDenied, PermissionError, OSError):
+        return 0.10
+
+
 def _counter_rate(current, key, elapsed):
     # Rate of a cumulative counter: (now - previous) / seconds.
     # Negative deltas (counter reset) are clamped to 0.
@@ -169,63 +209,58 @@ def _counter_rate(current, key, elapsed):
         return None
     return max(0.0, (current - previous) / elapsed)
 # collects metriics 
-def collect_layer1_metrics():
+def _collect_layer1_unlocked(process_snapshot=None):
+    snap = process_snapshot
+    if snap is None:
+        publisher = get_process_publisher()
+        if publisher.is_running():
+            snap = publisher.get_latest_snapshot(max_age_sec=5.0)
+        if snap is None:
+            try:
+                snap = publisher.tick(collect_layer1_status=True)
+            except Exception:
+                snap = None
+
+    with _LAST_LOCK:
+        return _collect_layer1_with_lock(snap)
+
+
+def collect_layer1_metrics(process_snapshot=None):
+    return _collect_layer1_unlocked(process_snapshot=process_snapshot)
+
+
+def _collect_layer1_with_lock(snap):
     now = time.time()
     timestamp = format_utc_iso(datetime.now(timezone.utc))
     # seconds since the previous tick; None on the first tick after start.
     # Computed here because _last["time"] is overwritten in the network section.
     elapsed = (now - _last["time"]) if _last["time"] else None
 
-    invol_by_pid = {}   # {pid: involuntary context switches}, filled below
-
-    # Prime system-wide CPU counter
-    psutil.cpu_percent(interval=None)
-    #process
-    try:
-        procs = {}
-        for p in psutil.process_iter(["name", "memory_percent"]):
-            try:
-                p.cpu_percent()
-                procs[p.pid] = p
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                pass
-        time.sleep(0.1)
+    if snap is not None:
+        process_data = list(snap.get("process_data") or [])
+        num_threads = list(snap.get("num_threads") or [])
+        invol_by_pid = dict(snap.get("invol_by_pid") or {})
+        total_processes = int(snap.get("total_processes") or 0)
+        running_processes = int(snap.get("running_processes") or 0)
+        sleeping_processes = int(snap.get("sleeping_processes") or 0)
+        zombie_processes = int(snap.get("zombie_processes") or 0)
+        uninterruptible_d_state_count = int(snap.get("uninterruptible_d_state_count") or 0)
+    else:
         process_data = []
-        num_threads=[]
-        for pid, p in procs.items():
-            try:
-                # oneshot() reads /proc/<pid>/status once for num_threads and
-                # num_ctx_switches instead of twice
-                with p.oneshot():
-                    cpu = round(p.cpu_percent(), 2)
-                    mem = round(p.info.get("memory_percent") or 0.0, 2)
-                    proc_name = p.info.get("name") or ""
-                    # Hardcoded exclusion: skip Chrome/browser and CogniOS daemon
-                    # processes so they never corrupt telemetry or FocusOS inference.
-                    if _is_excluded_process(proc_name):
-                        continue
-                    if cpu > 0.5 or mem > 0.5:
-                        process_data.append((proc_name, cpu, mem))
-                    num_threads.append(p.num_threads())
-                    try:
-                        invol_by_pid[pid] = p.num_ctx_switches().involuntary
-                    except psutil.AccessDenied:
-                        pass
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                pass
-    except Exception:
-        process_data = []
-        num_threads= []
+        num_threads = []
+        invol_by_pid = {}
+        total_processes = running_processes = sleeping_processes = zombie_processes = 0
+        uninterruptible_d_state_count = 0
 
-    # Involuntary context switch rate. Only PIDs present in both ticks count,
-    # so a process that exits does not make the total drop (fake negative rate).
+    # Involuntary context switch rate. Only (pid, create_time) entries present in both ticks count,
+    # so a process that exits or a reused PID does not produce a fake delta.
     involuntary_context_switch_rate = None
     prev_invol = _last["invol_by_pid"]
     if prev_invol is not None and elapsed:
         delta = 0
-        for pid, count in invol_by_pid.items():
-            if pid in prev_invol:
-                delta += max(0, count - prev_invol[pid])
+        for proc_key, count in invol_by_pid.items():
+            if proc_key in prev_invol:
+                delta += max(0, count - prev_invol[proc_key])
         involuntary_context_switch_rate = delta / elapsed
     _last["invol_by_pid"] = invol_by_pid
 
@@ -349,31 +384,13 @@ def collect_layer1_metrics():
     _last["time"] = now
 
 
-    #b Load Average Metrics 
+    # Load Average Metrics 
     try:
         load_avg1, load_avg5, load_avg15=psutil.getloadavg()
 
     # except AttributeError: # catches specific error when getloadavg is not support 
     except Exception:
         load_avg1=load_avg5=load_avg15=None
-
-    #initialising the process_type_count variables
-    total_processes, running_processes, sleeping_processes, zombie_processes = 0, 0, 0, 0
-    uninterruptible_d_state_count = 0   # D state: blocked in the kernel, usually on I/O
-    for p in psutil.process_iter(['status']):
-        total_processes+= 1
-        try:
-            status=p.info['status']
-            if status==psutil.STATUS_RUNNING:
-                running_processes+=1
-            elif status==psutil.STATUS_SLEEPING:
-                sleeping_processes+=1
-            elif status==psutil.STATUS_ZOMBIE:
-                zombie_processes+=1
-            elif status==psutil.STATUS_DISK_SLEEP:
-                uninterruptible_d_state_count+=1
-        except (psutil.NoSuchProcess,psutil.AccessDenied):
-            pass
 
 
     # Temperature and Battery Metrics (if available)
@@ -419,16 +436,8 @@ def collect_layer1_metrics():
     # System-wide allocated file handles (the gradient is taken in featuring.py)
     system_open_fds = _read_system_open_fds()
 
-    # Calculate UDP/TCP Ratio for FocusOS
-    import socket
-    udp_tcp_ratio = 0.10
-    try:
-        conns = psutil.net_connections(kind='inet')
-        tcp_count = sum(1 for c in conns if c.type == socket.SOCK_STREAM)
-        udp_count = sum(1 for c in conns if c.type == socket.SOCK_DGRAM)
-        udp_tcp_ratio = float(round(udp_count / max(1, tcp_count), 4))
-    except (psutil.AccessDenied, PermissionError):
-        pass
+    # Calculate UDP/TCP Ratio for FocusOS directly from /proc/net/{tcp,tcp6,udp,udp6}
+    udp_tcp_ratio = _read_udp_tcp_ratio()
     return {
         "timestamp": timestamp,
         "cpu_usage_percent": cpu_usage_percent,
@@ -554,7 +563,7 @@ if __name__ == "__main__":
             metrics['net_drops'],
             json.dumps(metrics['process_data']),
             sum(metrics["num_threads"]),   # was json.dumps(list) -> text in an INTEGER column
-            **{col: metrics.get(col) for col in LAYER1_NEW_COLUMNS}
+            **{col: metrics.get(col) for col in list(LAYER1_NEW_COLUMNS) + ["udp_tcp_ratio"]}
         )
         print(f"Successfully saved Layer 1 metrics to database table 'layer1_sys' in {DB_PATH}!")
     except Exception as e:

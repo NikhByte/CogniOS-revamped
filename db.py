@@ -1,8 +1,19 @@
 """Shared database schema and read/write interface."""
-import json
+from datetime import datetime, timezone
 import sqlite3
 import time
-from config import DB_PATH
+import config
+from config import DB_PATH, TELEMETRY_PRUNE_INTERVAL_SEC, TELEMETRY_RETENTION_SEC
+from utils.helpers import format_utc_iso, to_utc_epoch
+
+_last_layer1_prune_times: dict[int, float] = {}
+_last_layer2_prune_times: dict[int, float] = {}
+
+
+def _record_prune_timestamp(tracker: dict[int, float], conn_id: int, current_time: float) -> None:
+    if len(tracker) >= 64 and conn_id not in tracker:
+        tracker.pop(next(iter(tracker)))
+    tracker[conn_id] = current_time
 
 
 def _harden_connection(conn):
@@ -31,6 +42,8 @@ def ensure_wal_mode(db_path=DB_PATH):
         for col, col_type in needed.items():
             if col not in columns:
                 cursor.execute(f"ALTER TABLE layer1_sys ADD COLUMN {col} {col_type}")
+        if columns:
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_layer1_sys_timestamp ON layer1_sys (timestamp)")
         conn.commit()
     except Exception:
         pass
@@ -66,9 +79,41 @@ def init_layer2_db(conn):
     conn.commit()
 
 
+def _prune_layer2_records(
+    conn: sqlite3.Connection,
+    *,
+    latest_timestamp: float | None = None,
+    now: float | None = None,
+) -> None:
+    current_time = time.time() if now is None else float(now)
+    prune_interval = float(getattr(config, "TELEMETRY_PRUNE_INTERVAL_SEC", TELEMETRY_PRUNE_INTERVAL_SEC))
+    conn_id = id(conn)
+
+    if current_time - _last_layer2_prune_times.get(conn_id, 0.0) < prune_interval:
+        return
+
+    _record_prune_timestamp(_last_layer2_prune_times, conn_id, current_time)
+
+    if latest_timestamp is None:
+        row = conn.execute("SELECT timestamp FROM layer2_proc ORDER BY id DESC LIMIT 1").fetchone()
+        latest_timestamp = float(row[0]) if row and row[0] is not None else current_time
+
+    base_time = min(current_time, float(latest_timestamp))
+    retention_sec = float(getattr(config, "TELEMETRY_RETENTION_SEC", TELEMETRY_RETENTION_SEC))
+    cutoff = base_time - retention_sec
+    conn.execute("DELETE FROM layer2_proc WHERE timestamp < ?", (cutoff,))
+
+
+def prune_layer2_records(conn: sqlite3.Connection, now: float | None = None) -> None:
+    """Explicitly run throttled retention pruning on layer2_proc and commit."""
+    _prune_layer2_records(conn, now=now)
+    conn.commit()
+
+
 def write_layer2(conn, top_cpu, top_mem):
     """Store one fixed-width Layer 2 snapshot, padding short process lists."""
-    values = [time.time()]
+    now_ts = time.time()
+    values = [now_ts]
     for processes, fields in (
         (top_cpu, ("pid", "ppid", "name", "status", "cpu_peak")),
         (top_mem, ("pid", "ppid", "name", "status", "ram_peak", "open_fds")),
@@ -82,49 +127,8 @@ def write_layer2(conn, top_cpu, top_mem):
 
     placeholders = ", ".join("?" for _ in values)
     conn.execute(f"INSERT INTO layer2_proc VALUES (NULL, {placeholders})", values)
+    _prune_layer2_records(conn, latest_timestamp=now_ts, now=now_ts)
     conn.commit()
-
-def init_db():
-    """Initializes the unified process_snapshot table for Layer 2 telemetry."""
-    conn = None
-    try:
-        conn = sqlite3.connect(DB_PATH, timeout=10.0)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS process_snapshot (
-                id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp           REAL    NOT NULL,
-                top_cpu_processes   TEXT    NOT NULL,
-                top_ram_processes   TEXT    NOT NULL
-            )
-        """)
-        conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_snapshot_ts
-            ON process_snapshot (timestamp)
-        """)
-        conn.commit()
-    finally:
-        if conn is not None:
-            conn.close()
-
-
-def insert_process_snapshot(top_cpu, top_ram):
-    """Writes one unified row per 5-second poll — timestamp + two compact JSON arrays."""
-    row = (
-        time.time(),
-        json.dumps(top_cpu, separators=(',', ':')),
-        json.dumps(top_ram, separators=(',', ':'))
-    )
-    conn = None
-    try:
-        conn = sqlite3.connect(DB_PATH, timeout=10.0)
-        conn.execute(
-            "INSERT INTO process_snapshot (timestamp, top_cpu_processes, top_ram_processes) VALUES (?, ?, ?)",
-            row
-        )
-        conn.commit()
-    finally:
-        if conn is not None:
-            conn.close()
 
 # layer 2 db code ends here
 
@@ -222,10 +226,45 @@ def create_connection(db_path):
             except sqlite3.OperationalError:
                 pass
 
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_layer1_sys_timestamp ON layer1_sys (timestamp)")
     conn.commit()
     return conn
 
-# Function to write the collected metrics into the database
+def _prune_layer1_records(
+    conn: sqlite3.Connection,
+    *,
+    latest_timestamp=None,
+    now: float | None = None,
+) -> None:
+    current_time = time.time() if now is None else float(now)
+    prune_interval = float(getattr(config, "TELEMETRY_PRUNE_INTERVAL_SEC", TELEMETRY_PRUNE_INTERVAL_SEC))
+    conn_id = id(conn)
+
+    if current_time - _last_layer1_prune_times.get(conn_id, 0.0) < prune_interval:
+        return
+
+    _record_prune_timestamp(_last_layer1_prune_times, conn_id, current_time)
+
+    if latest_timestamp is None:
+        row = conn.execute("SELECT timestamp FROM layer1_sys ORDER BY id DESC LIMIT 1").fetchone()
+        latest_timestamp = row[0] if row else None
+
+    row_epoch = to_utc_epoch(latest_timestamp) if latest_timestamp is not None else None
+    base_time = min(current_time, row_epoch) if row_epoch is not None else current_time
+    retention_sec = float(getattr(config, "TELEMETRY_RETENTION_SEC", TELEMETRY_RETENTION_SEC))
+    cutoff_epoch = base_time - retention_sec
+    cutoff_iso = format_utc_iso(datetime.fromtimestamp(cutoff_epoch, tz=timezone.utc))
+
+    conn.execute(
+        "DELETE FROM layer1_sys WHERE timestamp >= '1970-01-01' AND timestamp < ?",
+        (cutoff_iso,),
+    )
+
+
+def prune_layer1_records(conn: sqlite3.Connection, now: float | None = None) -> None:
+    """Explicitly run throttled retention pruning on layer1_sys and commit."""
+    _prune_layer1_records(conn, now=now)
+    conn.commit()
 
 def write_layer1(conn, timestamp, cpu_usage_percent, cpu_freq, cpu_user_time, cpu_system_time, cpu_idle_time, cpu_iowait_time, cpu_busy_time, cpu_ctx_switches, memory_percent, memory_used, memory_available, memory_cached, memory_buffers, swap_percent, swap_sin, swap_sout, disk_usage_percent, disk_read_mb_s, disk_write_mb_s, disk_read_time, disk_write_time, load_avg_1, load_avg_5, load_avg_15, total_processes, running_processes, sleeping_processes, zombie_processes, avg_temp, max_temp, battery_percent, net_rate_mb_s, net_bytes_sent, net_bytes_recv, net_packets_sent, net_packets_recv, net_errs, net_drops, process_data, num_threads, **new_columns):
     # new_columns: the OS Doctor values + udp_tcp_ratio, passed by name.
@@ -294,6 +333,7 @@ def write_layer1(conn, timestamp, cpu_usage_percent, cpu_freq, cpu_user_time, cp
         f"INSERT INTO layer1_sys ({', '.join(column_names)}) VALUES ({placeholders})",
         values,
     )
+    _prune_layer1_records(conn, latest_timestamp=timestamp)
     conn.commit()
 
 
@@ -374,5 +414,23 @@ def write_optimization_event(conn, timestamp, pid, process_name, workload, actio
             timestamp, pid, process_name, workload, action, old_value, new_value, reason, success
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (timestamp, pid, process_name, workload, action, old_value, new_value, reason, int(success)))
+    conn.commit()
+
+
+def write_optimization_events_batch(conn, rows):
+    """Writes multiple optimization action logs to optimization_events in a single SQLite commit."""
+    if not rows:
+        return
+    conn.executemany(
+        """
+        INSERT INTO optimization_events (
+            timestamp, pid, process_name, workload, action, old_value, new_value, reason, success
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            (ts, pid, pname, wl, act, old_v, new_v, reason, int(succ))
+            for ts, pid, pname, wl, act, old_v, new_v, reason, succ in rows
+        ],
+    )
     conn.commit()
 

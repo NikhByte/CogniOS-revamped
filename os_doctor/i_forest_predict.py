@@ -1,18 +1,22 @@
 """Isolation Forest anomaly prediction for OS Doctor — workload-aware with rolling IQR & kernel guardrails."""
 from collections import deque
+import hashlib
 import json
 import logging
 import os
 import sqlite3
 import time
-import warnings
+import types
 
 import joblib
 import numpy as np
 import pandas as pd
+import sklearn
+from sklearn.ensemble._iforest import _average_path_length
 
 import config
-from config import ALERTS_TABLE_NAME, DB_PATH, WORKLOADS
+from config import ALERTS_TABLE_NAME, ANOMALY_CHECK_INTERVAL_SEC, DB_PATH, WORKLOADS
+from focusos.kernel import get_rust_kernel
 from os_doctor import alerts_db
 from os_doctor.alerts_db import write_to_alerts_table
 from os_doctor.featuring import (
@@ -20,11 +24,145 @@ from os_doctor.featuring import (
     ML_FEATURES,
     evaluate_kernel_guardrails,
     get_inference_payload_predict,
+    load_scaler,
 )
+from os_doctor.i_forest_train import MANIFEST_FILENAME, MANIFEST_SCHEMA_VERSION
 
 logger = logging.getLogger("os_doctor.predict")
 
 _HOST_CALIBRATED_INDICES = tuple(ML_FEATURES.index(f) for f in HOST_CALIBRATED_FEATURES)
+_HOST_CALIBRATED_INDICES_ARR = np.array(_HOST_CALIBRATED_INDICES, dtype=np.intp)
+_HOST_SCALE_FLOORS = np.array(
+    [
+        1.5,   # cpu_usage_percent
+        2.0,   # memory_percent
+        0.10,  # nr_running_per_core
+        25.0,  # involuntary_context_switch_rate
+        0.25,  # disk_read_mb_s
+        0.25,  # disk_write_mb_s
+        0.25,  # io_latency
+    ],
+    dtype=np.float64,
+)
+_CPU_USAGE_IDX = ML_FEATURES.index("cpu_usage_percent")
+_MEMORY_PCT_IDX = ML_FEATURES.index("memory_percent")
+_ML_FEATURES_TUPLE = tuple(ML_FEATURES)
+
+
+def _bind_fast_single_row_scoring(model) -> None:
+    """
+    Accelerate 100-tree IsolationForest leaf-depth traversal via Rust PyO3
+    (`RustIsolationForest`) with automatic NumPy vectorized fallback when
+    `force_python_fallback()` is active, preserving ~3e-16 parity with sklearn.
+    """
+    orig_compute = getattr(model, "_compute_score_samples", None)
+    if orig_compute is None or getattr(model, "_fast_scoring_bound", False):
+        return
+    n_trees = len(model.estimators_)
+    if n_trees == 0:
+        return
+    avg_max_samples = float(_average_path_length([model._max_samples])[0])
+    denom = float(n_trees) * avg_max_samples
+    max_nodes = max(t.tree_.node_count for t in model.estimators_)
+    max_depth = max(t.tree_.max_depth for t in model.estimators_)
+    n_features_expected = int(getattr(model, "n_features_in_", 0))
+
+    c_left = np.zeros((n_trees, max_nodes), dtype=np.intp)
+    c_right = np.zeros((n_trees, max_nodes), dtype=np.intp)
+    t_feat = np.full((n_trees, max_nodes), -2, dtype=np.intp)
+    t_thresh = np.zeros((n_trees, max_nodes), dtype=np.float64)
+    t_contrib = np.zeros((n_trees, max_nodes), dtype=np.float64)
+
+    for i, (est, feats) in enumerate(zip(model.estimators_, model.estimators_features_)):
+        tr = est.tree_
+        nc = tr.node_count
+        c_left[i, :nc] = tr.children_left
+        c_right[i, :nc] = tr.children_right
+        raw_f = tr.feature
+        t_feat[i, :nc] = np.where(raw_f >= 0, feats[np.maximum(raw_f, 0)], -2)
+        t_thresh[i, :nc] = tr.threshold
+        t_contrib[i, :nc] = (
+            model._decision_path_lengths[i] + model._average_path_length_per_tree[i] - 1.0
+        )
+
+    rust_forest = None
+    rk = get_rust_kernel()
+    if rk is not None and hasattr(rk, "RustIsolationForest") and n_features_expected > 0:
+        try:
+            rust_forest = rk.RustIsolationForest(
+                np.ascontiguousarray(c_left, dtype="<i4").tobytes(),
+                np.ascontiguousarray(c_right, dtype="<i4").tobytes(),
+                np.ascontiguousarray(t_feat, dtype="<i4").tobytes(),
+                np.ascontiguousarray(t_thresh, dtype="<f8").tobytes(),
+                np.ascontiguousarray(t_contrib, dtype="<f8").tobytes(),
+                int(n_trees),
+                int(max_nodes),
+                int(n_features_expected),
+                float(denom),
+                float(getattr(model, "offset_", -0.5)),
+            )
+        except Exception:
+            rust_forest = None
+    model._rust_forest = rust_forest
+
+    t_idx = np.arange(n_trees, dtype=np.intp)
+    estimators_and_feats = tuple(zip(model.estimators_, model.estimators_features_))
+    dpl = model._decision_path_lengths
+    apl = model._average_path_length_per_tree
+
+    def _fast_compute_score_samples(self, X, subsample_features):
+        n_samples = X.shape[0]
+        if n_samples == 1 and denom != 0.0 and np.isfinite(X).all():
+            rf = getattr(self, "_rust_forest", None)
+            if rf is not None and get_rust_kernel() is not None:
+                row_f64 = np.ascontiguousarray(X[0], dtype="<f8")
+                return np.array([rf.compute_score_sample_row_rs(row_f64.tobytes())], dtype=np.float64)
+            xr = X[0]
+            nodes = np.zeros(n_trees, dtype=np.intp)
+            for _ in range(max_depth):
+                f_i = t_feat[t_idx, nodes]
+                active = f_i >= 0
+                if not active.any():
+                    break
+                safe_f = np.where(active, f_i, 0)
+                go_l = xr[safe_f] <= t_thresh[t_idx, nodes]
+                nodes = np.where(
+                    active,
+                    np.where(go_l, c_left[t_idx, nodes], c_right[t_idx, nodes]),
+                    nodes,
+                )
+            return np.array([2.0 ** (-float(np.sum(t_contrib[t_idx, nodes])) / denom)], dtype=np.float64)
+        if n_samples <= 32:
+            depths = np.zeros(n_samples, dtype=np.float64, order="f")
+            for tree_idx, (tree, features) in enumerate(estimators_and_feats):
+                X_sub = X[:, features] if subsample_features else X
+                leaves = tree.tree_.apply(X_sub)
+                depths += dpl[tree_idx][leaves] + apl[tree_idx][leaves] - 1.0
+            return 2.0 ** (-np.divide(depths, denom, out=np.ones_like(depths), where=denom != 0.0))
+        return orig_compute(X, subsample_features)
+
+    orig_score_samples = getattr(model, "score_samples", None)
+    subsample_flag = bool(model._max_features != n_features_expected)
+
+    def _fast_score_samples(self, X):
+        if (
+            type(X) is np.ndarray
+            and X.ndim == 2
+            and X.shape[0] == 1
+            and X.shape[1] == n_features_expected
+        ):
+            rf = getattr(self, "_rust_forest", None)
+            if rf is not None and get_rust_kernel() is not None and np.isfinite(X).all():
+                row_f64 = np.ascontiguousarray(X[0], dtype="<f8")
+                return np.array([-rf.compute_score_sample_row_rs(row_f64.tobytes())], dtype=np.float64)
+            X_f32 = X if X.dtype == np.float32 else X.astype(np.float32)
+            return -_fast_compute_score_samples(self, X_f32, subsample_flag)
+        return orig_score_samples(X)
+
+    model._compute_score_samples = types.MethodType(_fast_compute_score_samples, model)
+    if orig_score_samples is not None and n_features_expected > 0:
+        model.score_samples = types.MethodType(_fast_score_samples, model)
+    model._fast_scoring_bound = True
 
 
 class RollingIQRCalibrator:
@@ -71,6 +209,8 @@ class RollingIQRCalibrator:
         self._windows: dict[int, deque[np.ndarray]] = {
             wid: deque(maxlen=self.window_size) for wid in WORKLOADS
         }
+        self._versions: dict[int, int] = {wid: 0 for wid in WORKLOADS}
+        self._scale_cache: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray]] = {}
 
     def sample_count(self, workload_id: int) -> int:
         buf = self._windows.get(workload_id)
@@ -82,26 +222,41 @@ class RollingIQRCalibrator:
         scaler,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return calibrated (center, scale) vectors in ML_FEATURES order."""
-        center = np.array(scaler.center_, dtype=np.float64, copy=True)
-        scale = np.maximum(np.array(scaler.scale_, dtype=np.float64, copy=True), 1e-9)
+        ver = self._versions.get(workload_id, 0)
+        cache_key = (workload_id, id(scaler), ver)
+        cached = self._scale_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        if isinstance(scaler, dict):
+            raw_center = scaler["center"]
+            raw_scale = scaler["scale"]
+        else:
+            raw_center = scaler.center_
+            raw_scale = scaler.scale_
+        center = np.array(raw_center, dtype=np.float64, copy=True)
+        scale = np.maximum(np.array(raw_scale, dtype=np.float64, copy=True), 1e-9)
 
         buf = self._windows.get(workload_id)
         if buf is None or len(buf) < self.min_ticks:
             return center, scale
 
-        hist = np.vstack(buf)[:, _HOST_CALIBRATED_INDICES]
+        hist = np.asarray(buf, dtype=np.float64)
         alpha = min(self.max_blend, len(buf) / float(self.warmup_ticks))
 
-        host_med = np.median(hist, axis=0)
-        q25, q75 = np.percentile(hist, [25.0, 75.0], axis=0)
+        q25, host_med, q75 = np.percentile(hist, [25.0, 50.0, 75.0], axis=0)
         host_iqr = q75 - q25
 
-        idx_arr = np.array(_HOST_CALIBRATED_INDICES, dtype=np.intp)
+        idx_arr = _HOST_CALIBRATED_INDICES_ARR
         center[idx_arr] = (1.0 - alpha) * center[idx_arr] + alpha * host_med
         blended_scale = (1.0 - alpha) * scale[idx_arr] + alpha * host_iqr
-        # Never collapse scale below the static baseline IQR on steady-state hosts
-        scale[idx_arr] = np.maximum(np.maximum(scale[idx_arr], blended_scale), 1e-9)
+        # Allow bidirectional scale adaptation down to safe host noise floors
+        scale[idx_arr] = np.maximum(blended_scale, _HOST_SCALE_FLOORS)
 
+        # Evict prior cached entries for this workload_id
+        for k in [k for k in self._scale_cache if k[0] == workload_id]:
+            self._scale_cache.pop(k, None)
+        self._scale_cache[cache_key] = (center, scale)
         return center, scale
 
     def transform(self, workload_id: int, raw_values: np.ndarray, scaler) -> np.ndarray:
@@ -118,18 +273,89 @@ class RollingIQRCalibrator:
             self._windows[workload_id] = deque(maxlen=self.window_size)
 
         vec = np.asarray(raw_vector, dtype=np.float64).reshape(-1)
-        cpu_val = vec[ML_FEATURES.index("cpu_usage_percent")]
-        mem_val = vec[ML_FEATURES.index("memory_percent")]
-        if cpu_val >= 95.0 or mem_val >= 93.0:
+        if vec[_CPU_USAGE_IDX] >= 95.0 or vec[_MEMORY_PCT_IDX] >= 93.0:
             return False
 
-        self._windows[workload_id].append(vec.copy())
+        self._windows[workload_id].append(vec[_HOST_CALIBRATED_INDICES_ARR].copy())
+        self._versions[workload_id] = self._versions.get(workload_id, 0) + 1
         return True
+
+
+def _compute_file_sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_forest_manifest_entry(model_path: str, workload_id: int, workload_name: str) -> dict:
+    """
+    Validate manifest.json metadata for an IsolationForest .joblib model BEFORE unpickling.
+
+    Checks schema_version, pinned scikit-learn version match, feature ordering/count,
+    and SHA-256 digest integrity so mismatched or tampered pickles never load silently.
+    """
+    manifest_path = os.path.join(os.path.dirname(os.path.abspath(model_path)), MANIFEST_FILENAME)
+    if not os.path.exists(manifest_path):
+        raise FileNotFoundError(
+            f"Missing OS Doctor forest manifest at '{manifest_path}' for workload '{workload_name}'."
+        )
+
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Invalid OS Doctor forest manifest at '{manifest_path}': expected JSON object.")
+
+    version = manifest.get("schema_version")
+    if version != MANIFEST_SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported forest manifest schema_version={version!r} in '{manifest_path}' "
+            f"(expected {MANIFEST_SCHEMA_VERSION})."
+        )
+
+    models_map = manifest.get("models")
+    model_file = os.path.basename(model_path)
+    if not isinstance(models_map, dict) or model_file not in models_map:
+        raise ValueError(
+            f"Model '{model_file}' (workload_id={workload_id}, '{workload_name}') is missing from '{manifest_path}'."
+        )
+
+    entry = models_map[model_file]
+    if not isinstance(entry, dict):
+        raise ValueError(f"Invalid manifest entry for '{model_file}' in '{manifest_path}'.")
+
+    expected_sklearn = entry.get("sklearn_version")
+    runtime_sklearn = str(sklearn.__version__)
+    if expected_sklearn != runtime_sklearn:
+        raise ValueError(
+            f"scikit-learn version mismatch for '{model_file}': manifest pins "
+            f"{expected_sklearn!r}, runtime has {runtime_sklearn!r}. Re-export OS Doctor models."
+        )
+
+    feat_names = entry.get("feature_names")
+    n_features = entry.get("n_features_in")
+    if feat_names != ML_FEATURES or n_features != len(ML_FEATURES):
+        raise ValueError(
+            f"Feature schema mismatch in manifest for '{model_file}': expected {len(ML_FEATURES)} "
+            f"ML_FEATURES, got n_features_in={n_features!r}."
+        )
+
+    expected_sha = entry.get("sha256")
+    actual_sha = _compute_file_sha256(model_path)
+    if not expected_sha or expected_sha != actual_sha:
+        raise ValueError(
+            f"SHA-256 digest mismatch for '{model_file}': manifest has {expected_sha!r}, "
+            f"disk file has {actual_sha!r}."
+        )
+
+    return entry
 
 
 def _load_workload_assets(workload_id: int, workloads_cfg: dict | None = None):
     """
-    Load the model and scaler for a given workload.
+    Load the IsolationForest model and JSON scaler for a given workload.
 
     Parameters
     ----------
@@ -143,7 +369,9 @@ def _load_workload_assets(workload_id: int, workloads_cfg: dict | None = None):
     Raises
     ------
     FileNotFoundError
-        If the model or scaler has not been trained yet.
+        If the model, scaler JSON, or manifest.json has not been exported yet.
+    ValueError
+        If manifest.json or scaler_*.json fails schema, version, or digest validation.
     """
     wl_table = workloads_cfg if workloads_cfg is not None else WORKLOADS
     if workload_id not in wl_table:
@@ -165,21 +393,17 @@ def _load_workload_assets(workload_id: int, workloads_cfg: dict | None = None):
             "Run training first."
         )
 
-    with warnings.catch_warnings():
-        warnings.filterwarnings(
-            "ignore",
-            message="Setting the shape on a NumPy array",
-            category=DeprecationWarning,
-        )
-        model = joblib.load(model_path)
-        scaler = joblib.load(scaler_path)
+    scaler = load_scaler(scaler_path)
+    verify_forest_manifest_entry(model_path, workload_id, name)
+    model = joblib.load(model_path)
+    _bind_fast_single_row_scoring(model)
     return model, scaler, name
 
 
 def load_available_models(workloads_cfg: dict | None = None) -> dict[int, dict]:
     """
     Pre-load all available workload models and log explicit degraded states
-    for any missing workload baseline assets.
+    for any missing or invalid workload baseline assets.
     """
     wl_table = workloads_cfg if workloads_cfg is not None else WORKLOADS
     models: dict[int, dict] = {}
@@ -188,9 +412,9 @@ def load_available_models(workloads_cfg: dict | None = None) -> dict[int, dict]:
             model, scaler, name = _load_workload_assets(wid, workloads_cfg=wl_table)
             models[wid] = {"model": model, "scaler": scaler, "name": name}
             print(f"[predict] Loaded model for workload '{name}'")
-        except FileNotFoundError as exc:
+        except (FileNotFoundError, ValueError) as exc:
             msg = (
-                f"[predict] DEGRADED STATE: Missing baseline assets for "
+                f"[predict] DEGRADED STATE: Baseline assets unavailable for "
                 f"workload_id={wid} ('{wl_table[wid]['name']}'): {exc}"
             )
             logger.warning(msg)
@@ -271,12 +495,21 @@ def evaluate_anomaly_tick(
     payloads to alerts.db whenever IsolationForest or kernel guardrails fire.
     """
     focusos_confidence = _normalize_confidence_pct(focusos_confidence, default=85.0)
-    sub_df = raw_df[ML_FEATURES]
-    if all(pd.api.types.is_numeric_dtype(dt) for dt in sub_df.dtypes):
-        raw_array = np.nan_to_num(sub_df.to_numpy(dtype=np.float64, copy=True), nan=0.0)
+    fast_raw = raw_df.attrs.get("_raw_row")
+    if (
+        fast_raw is not None
+        and len(raw_df) == 1
+        and tuple(raw_df.columns) == _ML_FEATURES_TUPLE
+    ):
+        raw_array = np.nan_to_num(fast_raw, nan=0.0)
     else:
-        raw_array = sub_df.apply(pd.to_numeric, errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
-    raw_dict = {ML_FEATURES[i]: float(raw_array[0, i]) for i in range(len(ML_FEATURES))}
+        sub_df = raw_df if tuple(raw_df.columns) == _ML_FEATURES_TUPLE else raw_df[ML_FEATURES]
+        if all(pd.api.types.is_numeric_dtype(dt) for dt in sub_df.dtypes):
+            raw_array = np.nan_to_num(sub_df.to_numpy(dtype=np.float64, copy=True), nan=0.0)
+        else:
+            raw_array = sub_df.apply(pd.to_numeric, errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+    row0 = raw_array[0].tolist()
+    raw_dict = {ML_FEATURES[i]: row0[i] for i in range(len(ML_FEATURES))}
 
     guardrail_result = evaluate_kernel_guardrails(raw_dict)
     guardrail_fired = guardrail_result["triggered"]
@@ -384,8 +617,14 @@ def evaluate_anomaly_tick(
             "payload": payload,
         }
 
-    # Healthy tick: update per-workload rolling IQR calibration window.
-    calibrator.record_healthy_tick(workload_id, raw_array[0])
+    # Healthy tick: update per-workload rolling IQR window only on confirmed high-confidence ticks.
+    try:
+        conf_raw = float(focusos_confidence) if focusos_confidence is not None else 0.0
+    except (TypeError, ValueError):
+        conf_raw = 0.0
+    conf_norm = (conf_raw / 100.0) if conf_raw > 1.0 else conf_raw
+    if conf_norm >= 0.65:
+        calibrator.record_healthy_tick(workload_id, raw_array[0])
     rounded_score = round(if_score, 4)
     print(f"[{name}] Anomaly score: {rounded_score} (FocusOS conf: {focusos_confidence})")
     return {
@@ -455,7 +694,7 @@ def flag_anomaly(
     *,
     stop_event=None,
     max_ticks: int | None = None,
-    poll_interval: float = 5.0,
+    poll_interval: float = ANOMALY_CHECK_INTERVAL_SEC,
     db_path: str | None = None,
     workloads_cfg: dict | None = None,
     calibrator: RollingIQRCalibrator | None = None,
@@ -547,7 +786,8 @@ def flag_anomaly(
                             persist_alert=True,
                             alert_writer=alert_writer,
                         )
-                        results.append(tick_res)
+                        if max_ticks is not None:
+                            results.append(tick_res)
             except Exception as exc:
                 print(f"[predict] Error in flag_anomaly: {exc}")
 

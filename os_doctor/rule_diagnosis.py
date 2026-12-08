@@ -16,28 +16,12 @@ Approach:
      - Combined = 0.65 * IF + 0.35 * FocusOS (both scaled 0–1).
 """
 
-import json
 import os
-import time
-import sqlite3
-import warnings
 
-import joblib
 import numpy as np
 
-from os_doctor.alerts_db import (
-    create_connection,
-    ensure_wal_mode,
-    init_alerts_db,
-)
-from config import ALERTS_DB_PATH, ALERTS_TABLE_NAME, WORKLOADS, OS_DOCTOR_MODELS_DIR
-from os_doctor.featuring import ML_FEATURES
-
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
-
-DIAGNOSES_TABLE_NAME = "diagnoses"
+from config import WORKLOADS
+from os_doctor.featuring import ML_FEATURES, load_scaler
 
 # ---------------------------------------------------------------------------
 # Feature metadata: category and human-readable label
@@ -186,45 +170,36 @@ CATEGORY_TEMPLATES: dict[str, dict] = {
 # Baseline loader — extracts center_ and scale_ from each workload scaler
 # ---------------------------------------------------------------------------
 
-def load_all_baselines() -> dict[int, dict]:
+def load_all_baselines(workloads_cfg: dict | None = None) -> dict[int, dict]:
     """
-    Load the RobustScaler for each trained workload and extract:
-      - center_  : median of each feature in raw units (the 'normal' vector)
-      - scale_   : IQR of each feature in raw units   (the normalization divisor)
-      - model    : the Isolation Forest (for threshold_)
+    Load the JSON RobustScaler baseline (`scaler_*.json`) for each trained workload
+    without `joblib.load` and extract:
+      - center    : median of each feature in raw units (the 'normal' vector)
+      - scale     : IQR of each feature in raw units   (the normalization divisor)
+      - threshold : Isolation Forest decision threshold persisted in scaler JSON
 
     Returns a dict keyed by workload_id:
     {
-        0: {"name": "idle",    "center": {...}, "scale": {...}, "threshold": float},
+        0: {"name": "idle",     "center": {...}, "scale": {...}, "threshold": float},
         1: {"name": "browsing", ...},
         ...
     }
     Missing workloads are silently skipped.
     """
+    wl_table = workloads_cfg if workloads_cfg is not None else WORKLOADS
     baselines: dict[int, dict] = {}
-    for wid, cfg in WORKLOADS.items():
+    for wid, cfg in wl_table.items():
         scaler_path = cfg["scaler_path"]
-        model_path  = cfg["model_path"]
 
-        if not os.path.exists(scaler_path) or not os.path.exists(model_path):
+        if not os.path.exists(scaler_path):
             continue
 
         try:
-            with warnings.catch_warnings():
-                warnings.filterwarnings(
-                    "ignore",
-                    message="Setting the shape on a NumPy array",
-                    category=DeprecationWarning,
-                )
-                scaler = joblib.load(scaler_path)
-                model  = joblib.load(model_path)
-
-            center = dict(zip(ML_FEATURES, scaler.center_.tolist()))
-            scale  = dict(zip(ML_FEATURES, scaler.scale_.tolist()))
-
-            # In scikit-learn >= 1.2, decision_function(X) = score_samples(X) - offset_,
-            # so points with decision_function < 0.0 are labeled -1 (anomaly).
-            threshold = float(getattr(model, "threshold_", 0.0))
+            scaler = load_scaler(scaler_path)
+            feat_names = [str(f) for f in getattr(scaler, "feature_names_in_", ML_FEATURES)]
+            center = dict(zip(feat_names, scaler.center_.tolist()))
+            scale = dict(zip(feat_names, scaler.scale_.tolist()))
+            threshold = float(getattr(scaler, "threshold_", 0.0))
 
             baselines[wid] = {
                 "name":      cfg["name"],
@@ -623,195 +598,3 @@ def format_report(alert_id: int, diagnosis: dict) -> str:
     lines.append(f"{'═' * 66}")
     return "\n".join(lines)
 
-# ---------------------------------------------------------------------------
-# Database helpers
-# ---------------------------------------------------------------------------
-
-def init_diagnoses_table(conn: sqlite3.Connection) -> None:
-    conn.execute(f"""
-        CREATE TABLE IF NOT EXISTS {DIAGNOSES_TABLE_NAME} (
-            id                 INTEGER PRIMARY KEY AUTOINCREMENT,
-            alert_id           INTEGER NOT NULL UNIQUE,
-            workload           TEXT,
-            severity           TEXT,
-            confidence_json    TEXT,
-            root_cause         TEXT,
-            explanation        TEXT,
-            recommendations    TEXT,
-            primary_category   TEXT,
-            secondary_category TEXT,
-            top_deviations     TEXT,
-            top_procs          TEXT,
-            created_at         TEXT DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (alert_id) REFERENCES {ALERTS_TABLE_NAME}(id)
-        )
-    """)
-    conn.commit()
-
-
-def write_diagnosis(conn: sqlite3.Connection, alert_id: int, diagnosis: dict) -> None:
-    conn.execute(
-        f"""
-        INSERT OR IGNORE INTO {DIAGNOSES_TABLE_NAME}
-            (alert_id, workload, severity, confidence_json, root_cause,
-             explanation, recommendations, primary_category, secondary_category,
-             top_deviations, top_procs)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            alert_id,
-            diagnosis.get("workload"),
-            diagnosis.get("severity"),
-            json.dumps(diagnosis.get("confidence", {}),       separators=(",", ":")),
-            diagnosis.get("root_cause"),
-            diagnosis.get("explanation"),
-            json.dumps(diagnosis.get("recommendations", []),  separators=(",", ":")),
-            diagnosis.get("primary_category"),
-            diagnosis.get("secondary_category"),
-            json.dumps(diagnosis.get("top_deviations", []),   separators=(",", ":")),
-            json.dumps(diagnosis.get("top_procs", {}),        separators=(",", ":")),
-        ),
-    )
-    conn.commit()
-
-    try:
-        from notifier import notify_critical
-        severity = str(diagnosis.get("severity") or "Normal").capitalize()
-        if severity not in ("Critical", "High"):
-            return
-
-        now = time.monotonic()
-        global _last_rule_notif_time
-        if "_last_rule_notif_time" not in globals():
-            _last_rule_notif_time = 0.0
-        cooldown = 60 if severity == "Critical" else 300
-        if now - _last_rule_notif_time < cooldown:
-            return
-
-        _last_rule_notif_time = now
-        cause = diagnosis.get("root_cause") or diagnosis.get("explanation") or ""
-        msg = cause if cause else "Rule-based anomaly detected"
-        notify_critical(f"OS Doctor [{severity}] {msg}")
-    except Exception:
-        pass
-
-
-def fetch_undiagnosed_alerts(conn: sqlite3.Connection) -> list:
-    cursor = conn.execute(f"""
-        SELECT a.id, a.metadata, a.data
-        FROM   {ALERTS_TABLE_NAME}  a
-        LEFT JOIN {DIAGNOSES_TABLE_NAME} d ON d.alert_id = a.id
-        WHERE  d.id IS NULL
-        ORDER  BY a.id ASC
-    """)
-    return cursor.fetchall()
-
-# ---------------------------------------------------------------------------
-# Alert processor
-# ---------------------------------------------------------------------------
-
-def process_alert(
-    conn: sqlite3.Connection,
-    alert_id: int,
-    metadata_json: str,
-    data_json: str,
-    baselines: dict[int, dict],
-) -> None:
-    try:
-        metadata = json.loads(metadata_json)
-        data     = json.loads(data_json)
-        raw      = data.get("raw", {})
-        wid      = data.get("workload_id")
-        workload = data.get("workload_name", "unknown")
-        score    = float(data.get("anomaly_score", 0.0))
-        # FocusOS confidence is stored alongside workload info.
-        # If not present yet, default to 80 (reasonable assumption when workload
-        # was determined correctly enough to trigger the right baseline).
-        focusos_conf = float(data.get("focusos_confidence", 80.0))
-    except (json.JSONDecodeError, TypeError, ValueError) as exc:
-        print(f"[diagnosis] alert {alert_id}: malformed JSON, skipping ({exc})")
-        return
-
-    baseline = baselines.get(wid)
-    if baseline is None and not baselines:
-        print(f"[diagnosis] alert {alert_id}: no baselines loaded, skipping.")
-        return
-
-    # Select the best-fit baseline regardless of the FocusOS workload label.
-    # This corrects wrong workload classifications automatically.
-    best_wid, best_baseline, mean_dev = select_best_baseline(raw, baselines)
-
-    # Detect and report a mismatch between FocusOS prediction and best-fit baseline.
-    focusos_workload_name = baselines.get(wid, {}).get("name", "unknown")
-    best_workload_name    = best_baseline.get("name", "unknown")
-    baseline_corrected    = (best_wid != wid)
-
-    if baseline_corrected:
-        print(
-            f"[diagnosis] alert {alert_id}: FocusOS predicted workload '{focusos_workload_name}' "
-            f"but best-fit baseline is '{best_workload_name}' "
-            f"(mean deviation {mean_dev:.3f} IQR). Using '{best_workload_name}'."
-        )
-
-    diagnosis = diagnose(
-        raw=raw,
-        baseline=best_baseline,
-        metadata=metadata,
-        workload_name=best_workload_name,
-        focusos_confidence=focusos_conf,
-    )
-
-    # Attach correction metadata for the report and DB.
-    diagnosis["focusos_predicted_workload"] = focusos_workload_name
-    diagnosis["baseline_corrected"]         = baseline_corrected
-    diagnosis["baseline_mean_dev_iqr"]      = mean_dev
-
-    write_diagnosis(conn, alert_id, diagnosis)
-    print(format_report(alert_id, diagnosis))
-
-# ---------------------------------------------------------------------------
-# Daemon
-# ---------------------------------------------------------------------------
-
-POLL_INTERVAL_S = 10
-
-
-def run_diagnosis_daemon(poll_interval: int = POLL_INTERVAL_S) -> None:
-    """
-    Drop-in for the old run_llm_daemon().
-
-    Usage (test.py):
-        from os_doctor.rule_diagnosis import run_diagnosis_daemon
-        threading.Thread(target=run_diagnosis_daemon, daemon=True).start()
-    """
-    baselines = load_all_baselines()
-    if not baselines:
-        print("[diagnosis] No trained baselines found. Run training first.")
-        return
-
-    for wid, b in baselines.items():
-        print(f"[diagnosis] Loaded baseline for workload '{b['name']}' "
-              f"(IF threshold={b['threshold']:.4f})")
-
-    ensure_wal_mode(ALERTS_DB_PATH)
-    conn = create_connection(ALERTS_DB_PATH)
-    init_alerts_db(conn)
-    init_diagnoses_table(conn)
-
-    print("[diagnosis] Listening for alerts (baseline-deviation engine)...")
-    try:
-        while True:
-            try:
-                for alert_id, meta_json, data_json in fetch_undiagnosed_alerts(conn):
-                    process_alert(conn, alert_id, meta_json, data_json, baselines)
-            except sqlite3.Error as exc:
-                print(f"[diagnosis] DB error: {exc}")
-            time.sleep(poll_interval)
-    except KeyboardInterrupt:
-        print("\n[diagnosis] Stopped.")
-    finally:
-        conn.close()
-
-
-if __name__ == "__main__":
-    run_diagnosis_daemon()

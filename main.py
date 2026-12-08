@@ -24,28 +24,36 @@ def _get_venv_python():
     return None
 
 
+def _reexec_in_venv_if_needed() -> None:
+    """Re-exec into the project .venv if running outside it."""
+    venv_py = _get_venv_python()
+    if not venv_py or os.environ.get("COGNI_VENV_ACTIVE") == "1":
+        return
+
+    abs_venv_py = os.path.abspath(venv_py)
+    venv_root = os.path.abspath(os.path.dirname(os.path.dirname(abs_venv_py)))
+    current_prefix = os.path.abspath(sys.prefix)
+    current_py = os.path.abspath(sys.executable)
+
+    if current_prefix != venv_root and current_py != abs_venv_py:
+        os.environ["COGNI_VENV_ACTIVE"] = "1"
+        os.environ["VIRTUAL_ENV"] = venv_root
+        venv_bin = os.path.dirname(abs_venv_py)
+        os.environ["PATH"] = venv_bin + os.pathsep + os.environ.get("PATH", "")
+        try:
+            os.execv(abs_venv_py, [abs_venv_py] + sys.argv)
+        except Exception as e:
+            print(f"[!] Failed to auto-switch to .venv python: {e}")
+
+
 def _ensure_environment():
     """
     Ensures CogniOS runs in the dedicated virtual environment (.venv)
     with all required dependencies installed.
     """
-    venv_py = _get_venv_python()
-    current_py = os.path.abspath(sys.executable)
+    _reexec_in_venv_if_needed()
 
-    # 1. If .venv exists and we are not currently running in it, re-exec into .venv
-    if venv_py:
-        abs_venv_py = os.path.abspath(venv_py)
-        if current_py != abs_venv_py and os.environ.get("COGNI_VENV_ACTIVE") != "1":
-            os.environ["COGNI_VENV_ACTIVE"] = "1"
-            os.environ["VIRTUAL_ENV"] = os.path.join(BASE_DIR, ".venv")
-            venv_bin = os.path.dirname(abs_venv_py)
-            os.environ["PATH"] = venv_bin + os.pathsep + os.environ.get("PATH", "")
-            try:
-                os.execv(abs_venv_py, [abs_venv_py] + sys.argv)
-            except Exception as e:
-                print(f"[!] Failed to auto-switch to .venv python: {e}")
-
-    # 2. Check & auto-install missing requirements gracefully
+    # Check & auto-install missing requirements gracefully
     ensure_requirements(auto_install=True, quiet=False)
 
 
@@ -143,8 +151,31 @@ def main(ui_mode="desktop"):
         print("Shutdown complete. Goodbye!")
 
 
+def run_profile_overhead(num_ticks: int = 40) -> dict:
+    """Benchmark OS Doctor startup warnings, per-tick latency, and RAM usage without launching the UI."""
+    _reexec_in_venv_if_needed()
+
+    try:
+        from overhead import ResourceProfiler, calculate_overhead
+    except ImportError:
+        _ensure_environment()
+        from overhead import ResourceProfiler, calculate_overhead
+
+    profiler = ResourceProfiler()
+    report = profiler.run_profile(calculate_overhead, num_ticks=num_ticks)
+    return report["result"]
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--ui", choices=("browser", "desktop"), default="desktop")
+    parser.add_argument(
+        "--profile-overhead",
+        action="store_true",
+        help="Run OS Doctor latency and memory overhead profiler and exit.",
+    )
     args = parser.parse_args()
-    main(args.ui)
+    if args.profile_overhead:
+        run_profile_overhead()
+    else:
+        main(args.ui)
