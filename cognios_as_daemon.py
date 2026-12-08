@@ -22,7 +22,7 @@ from db import (
     LAYER1_NEW_COLUMNS,
 )
 import db
-from collectors.layer1_system import collect_layer1_metrics
+from collectors.layer1_system import collect_layer1_metrics, get_cached_layer1_snapshot
 from collectors.layer2_process import collect_layer2_metrics
 from collectors.process_monitor import get_process_monitor, get_process_publisher
 from config import DB_PATH
@@ -305,8 +305,10 @@ def run_rule_engine_loop(stop_event, publisher=None, eval_interval: float = 2.0)
                         for p in sampled
                     ]
 
-                # Read fresh shared Layer 1 system metrics when available, else sample once
+                # Read fresh shared Layer 1 system metrics (notifier or atomic Layer 1 snapshot cache) before sampling
                 sys_metrics = get_latest_metrics(max_age_sec=5.0)
+                if sys_metrics is None:
+                    sys_metrics = get_cached_layer1_snapshot(max_age_sec=5.0)
                 if sys_metrics is None:
                     if active_pub is not None:
                         sys_metrics = collect_layer1_metrics(

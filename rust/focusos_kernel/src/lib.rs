@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
+mod telemetry;
+
 use once_cell::sync::Lazy;
 use pyo3::exceptions::{PyIOError, PyValueError};
 use pyo3::prelude::*;
@@ -118,7 +120,7 @@ fn is_non_bucket_binary(name_lower: &str) -> bool {
 }
 
 #[inline]
-fn round_places(val: f64, decimals: i32) -> f64 {
+pub(crate) fn round_places(val: f64, decimals: i32) -> f64 {
     if !val.is_finite() {
         return 0.0;
     }
@@ -1766,7 +1768,11 @@ fn focusos_kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(evaluate_bucket_metrics_rs, m)?)?;
     m.add_function(wrap_pyfunction!(engineer_os_doctor_sys_rs, m)?)?;
     m.add_function(wrap_pyfunction!(blackbox_analyze_metrics_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(telemetry::sample_linux_layer1_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(telemetry::get_cached_linux_layer1_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(telemetry::reset_linux_layer1_state_rs, m)?)?;
     m.add_class::<RustIsolationForest>()?;
+    m.add_class::<telemetry::RustLayer1Collector>()?;
     Ok(())
 }
 

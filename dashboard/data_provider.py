@@ -90,6 +90,8 @@ try:
 except Exception:
     HAS_FOCUSOS = False
 
+from collectors import layer1_system as _layer1_system_mod
+from collectors.layer1_system import get_cached_layer1_snapshot
 from collectors.system_cpu import sample_system_cpu, get_cpu_monitor
 from collectors.process_monitor import (
     _format_bytes_human,
@@ -97,6 +99,9 @@ from collectors.process_monitor import (
     get_process_monitor,
 )
 from utils.helpers import contiguous_suffix_start_index, format_local_hms, to_utc_epoch
+
+_ORIG_COLLECT_LAYER1 = _layer1_system_mod.collect_layer1_metrics
+_cached_active_iface = {"name": "eth0", "time": 0.0}
 
 
 # =====================================================================
@@ -434,8 +439,202 @@ def _calculate_tick_fluctuation(workload, base_cpu, base_ram, base_read, base_wr
     return cpu, ram, d_r, d_w
 
 
+def _get_cached_active_interface() -> str:
+    now = time.monotonic()
+    if _cached_active_iface["time"] > 0.0 and (now - _cached_active_iface["time"]) < 30.0:
+        return _cached_active_iface["name"]
+    iface = "eth0"
+    if HAS_FOCUSOS:
+        try:
+            iface = get_active_network_interface() or "eth0"
+        except Exception:
+            pass
+    _cached_active_iface["name"] = iface
+    _cached_active_iface["time"] = now
+    return iface
+
+
+def _read_fresh_sqlite_layer1(db_path: str, max_age_sec: float = 15.0):
+    """
+    Reads the most recent fresh layer1_sys row (and optional predecessor for delta rates)
+    from SQLite without running any /proc or psutil sweeps.
+    Returns (metrics_dict, meta_dict) or None when DB is absent, empty, or stale.
+    """
+    if not db_path or not os.path.exists(db_path):
+        return None
+
+    conn = None
+    try:
+        conn = sqlite3.connect(db_path, timeout=2.0)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        tbl = cur.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='layer1_sys'"
+        ).fetchone()
+        if not tbl:
+            return None
+        rows = cur.execute(
+            "SELECT * FROM layer1_sys ORDER BY id DESC LIMIT 2"
+        ).fetchall()
+        if not rows:
+            return None
+        latest = dict(rows[0])
+        prev = dict(rows[1]) if len(rows) > 1 else None
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    ts_latest = to_utc_epoch(latest.get("timestamp"))
+    if ts_latest is None or (time.time() - ts_latest) > max_age_sec:
+        return None
+
+    cpu_pct = float(latest.get("cpu_usage_percent") or 0.0)
+    iowait_pct = float(latest.get("cpu_iowait_percent") or 0.0)
+    user_pct = 0.0
+    sys_pct = 0.0
+    idle_pct = round(max(0.0, min(100.0, 100.0 - cpu_pct)), 2)
+    sample_interval = 1.0
+    net_in_mbps = None
+    net_out_mbps = None
+
+    if prev is not None:
+        ts_prev = to_utc_epoch(prev.get("timestamp"))
+        dt = (ts_latest - ts_prev) if (ts_prev is not None and ts_latest > ts_prev) else 0.0
+        if 0.0 < dt <= 10.0:
+            sample_interval = round(dt, 3)
+            u0, u1 = prev.get("cpu_user_time"), latest.get("cpu_user_time")
+            s0, s1 = prev.get("cpu_system_time"), latest.get("cpu_system_time")
+            i0, i1 = prev.get("cpu_idle_time"), latest.get("cpu_idle_time")
+            io0, io1 = prev.get("cpu_iowait_time"), latest.get("cpu_iowait_time")
+            if None not in (u0, u1, s0, s1, i0, i1):
+                du = max(0.0, float(u1) - float(u0))
+                ds = max(0.0, float(s1) - float(s0))
+                di = max(0.0, float(i1) - float(i0))
+                dio = max(0.0, float(io1) - float(io0)) if (io0 is not None and io1 is not None) else 0.0
+                dtot = du + ds + di + dio
+                if dtot > 0.0:
+                    user_pct = round(max(0.0, min(100.0, (du / dtot) * 100.0)), 2)
+                    sys_pct = round(max(0.0, min(100.0, (ds / dtot) * 100.0)), 2)
+
+            r0, r1 = prev.get("net_bytes_recv"), latest.get("net_bytes_recv")
+            tx0, tx1 = prev.get("net_bytes_sent"), latest.get("net_bytes_sent")
+            if None not in (r0, r1, tx0, tx1):
+                net_in_mbps = max(0.0, round(((float(r1) - float(r0)) * 8.0) / (1_000_000.0 * dt), 2))
+                net_out_mbps = max(0.0, round(((float(tx1) - float(tx0)) * 8.0) / (1_000_000.0 * dt), 2))
+
+    mem_used = latest.get("memory_used")
+    mem_avail = latest.get("memory_available")
+    mem_total = (
+        int(mem_used) + int(mem_avail)
+        if (mem_used is not None and mem_avail is not None)
+        else None
+    )
+
+    metrics = {
+        "timestamp": latest.get("timestamp"),
+        "cpu_usage_percent": cpu_pct,
+        "cpu_sample_valid": True,
+        "cpu_sample_interval": sample_interval,
+        "cpu_iowait_percent": iowait_pct,
+        "memory_percent": float(latest.get("memory_percent") or 0.0),
+        "memory_used": int(mem_used or 0),
+        "memory_available": int(mem_avail or 0),
+        "load_avg1": float(latest.get("load_avg_1") or 0.0),
+        "load_avg5": float(latest.get("load_avg_5") or 0.0),
+        "load_avg15": float(latest.get("load_avg_15") or 0.0),
+        "disk_read": float(latest.get("disk_read_mb_s") or 0.0),
+        "disk_write": float(latest.get("disk_write_mb_s") or 0.0),
+        "net_rate_mb_s": latest.get("net_rate_mb_s"),
+        "total_processes": int(latest.get("total_processes") or 0),
+        "running_processes": int(latest.get("running_processes") or 0),
+    }
+    meta = {
+        "memory_total": mem_total,
+        "user_percent": user_pct,
+        "system_percent": sys_pct,
+        "idle_percent": idle_pct,
+        "net_in_mbps": net_in_mbps,
+        "net_out_mbps": net_out_mbps,
+    }
+    return metrics, meta
+
+
+def _build_live_system_metrics_from_layer1(metrics: dict, meta: dict) -> dict:
+    global _telemetry_history_buffer
+
+    cpu_pct = float(metrics.get("cpu_usage_percent") or 0.0)
+    mem_pct = float(metrics.get("memory_percent") or 0.0)
+    mem_used = float(metrics.get("memory_used") or 0.0)
+    mem_avail = float(metrics.get("memory_available") or 0.0)
+    mem_total = meta.get("memory_total")
+    if not mem_total:
+        mem_total = mem_used + mem_avail
+
+    mem_used_gb = round(mem_used / (1024**3), 2)
+    mem_total_gb = round(float(mem_total) / (1024**3), 1) if mem_total else 0.0
+
+    disk_read_mb = round(max(0.0, float(metrics.get("disk_read") or 0.0)), 1)
+    disk_write_mb = round(max(0.0, float(metrics.get("disk_write") or 0.0)), 1)
+
+    net_in_mb = meta.get("net_in_mbps")
+    net_out_mb = meta.get("net_out_mbps")
+    if net_in_mb is None or net_out_mb is None:
+        net_rate_mb_s = float(metrics.get("net_rate_mb_s") or 0.0)
+        total_mbps = max(0.0, round(net_rate_mb_s * 8.0 * (1024 * 1024 / 1_000_000.0), 2))
+        net_in_mb = round(total_mbps * 0.5, 2) if net_in_mb is None else float(net_in_mb)
+        net_out_mb = round(total_mbps * 0.5, 2) if net_out_mb is None else float(net_out_mb)
+
+    total_procs = int(metrics.get("total_processes") or 0)
+    running_procs = int(metrics.get("running_processes") or total_procs)
+
+    now_str = _parse_timestamp(metrics.get("timestamp"))
+    _telemetry_history_buffer.append({
+        "timestamp": now_str,
+        "cpu": cpu_pct,
+        "ram": mem_pct,
+        "disk_read": disk_read_mb,
+        "disk_write": disk_write_mb,
+    })
+    if len(_telemetry_history_buffer) > 120:
+        _telemetry_history_buffer.pop(0)
+
+    iowait_pct = metrics.get("cpu_iowait_percent")
+    idle_pct = meta.get("idle_percent")
+    if idle_pct is None:
+        idle_pct = round(max(0.0, min(100.0, 100.0 - cpu_pct)), 2)
+
+    return {
+        "timestamp": now_str,
+        "cpu_pct": cpu_pct,
+        "cpu_sample_valid": bool(metrics.get("cpu_sample_valid", True)),
+        "cpu_sample_interval": float(metrics.get("cpu_sample_interval") or 0.0),
+        "cpu_user_pct": float(meta.get("user_percent") or 0.0),
+        "cpu_sys_pct": float(meta.get("system_percent") or 0.0),
+        "cpu_idle_pct": float(idle_pct),
+        "cpu_iowait_pct": round(float(iowait_pct), 2) if iowait_pct is not None else 0.0,
+        "memory_pct": mem_pct,
+        "memory_used_gb": mem_used_gb,
+        "memory_total_gb": mem_total_gb,
+        "load_avg1": round(float(metrics.get("load_avg1") or 0.0), 2),
+        "load_avg5": round(float(metrics.get("load_avg5") or 0.0), 2),
+        "load_avg15": round(float(metrics.get("load_avg15") or 0.0), 2),
+        "disk_read_mb": disk_read_mb,
+        "disk_write_mb": disk_write_mb,
+        "net_in_mb": float(net_in_mb),
+        "net_out_mb": float(net_out_mb),
+        "total_procs": total_procs,
+        "running_procs": running_procs,
+        "net_interface": _get_cached_active_interface(),
+    }
+
+
 @_ttl_cache(ttl=1.0)
-def _cached_live_system_metrics(_sim_key: str) -> dict:
+def _cached_live_system_metrics(_sim_key: str, db_path: str) -> dict:
     global _last_io_counters, _telemetry_history_buffer, _sim_last_state_hash, _sim_dynamic_history, _last_sim_live_cpu
 
     # Check if active simulation is broadcasting
@@ -519,6 +718,15 @@ def _cached_live_system_metrics(_sim_key: str) -> dict:
             "running_procs": len(sim.get("processes", [])) or 4,
             "net_interface": "eth0 (simulated stream)"
         }
+
+    # Prefer atomic cached Layer 1 snapshot or fresh SQLite layer1_sys row (zero /proc + psutil sweeps)
+    cached_l1 = get_cached_layer1_snapshot(max_age_sec=5.0, include_meta=True)
+    if cached_l1 is not None:
+        return _build_live_system_metrics_from_layer1(cached_l1[0], cached_l1[1])
+
+    db_l1 = _read_fresh_sqlite_layer1(db_path, max_age_sec=15.0)
+    if db_l1 is not None:
+        return _build_live_system_metrics_from_layer1(db_l1[0], db_l1[1])
 
     cpu_sample = sample_system_cpu(min_interval_sec=0.05)
     cpu_pct = cpu_sample["cpu_usage_percent"]
@@ -618,7 +826,7 @@ def _cached_live_system_metrics(_sim_key: str) -> dict:
 
 def get_live_system_metrics():
     """Fetches real-time system metrics (CPU, RAM, Disk I/O, Network)."""
-    return _cached_live_system_metrics(_get_sim_cache_key())
+    return _cached_live_system_metrics(_get_sim_cache_key(), _resolve_db_path())
 
 
 @_ttl_cache(ttl=1.0)
@@ -1233,6 +1441,14 @@ def _get_throttled_fallback_layer1_metrics() -> dict:
     from collectors import layer1_system
     collect_fn = layer1_system.collect_layer1_metrics
     now = time.monotonic()
+
+    if collect_fn is _ORIG_COLLECT_LAYER1:
+        cached = get_cached_layer1_snapshot(max_age_sec=_FALLBACK_LAYER1_TTL_SEC)
+        if cached is not None:
+            return cached
+        db_l1 = _read_fresh_sqlite_layer1(_resolve_db_path(), max_age_sec=15.0)
+        if db_l1 is not None:
+            return dict(db_l1[0])
 
     if (
         _fallback_layer1_cache["metrics"] is not None
