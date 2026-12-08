@@ -1,0 +1,551 @@
+"""Isolation Forest anomaly prediction for OS Doctor — workload-aware with rolling IQR & kernel guardrails."""
+from collections import deque
+import json
+import logging
+import os
+import sqlite3
+import time
+import warnings
+
+import joblib
+import numpy as np
+import pandas as pd
+
+import config
+from config import ALERTS_TABLE_NAME, DB_PATH, WORKLOADS
+from os_doctor import alerts_db
+from os_doctor.alerts_db import write_to_alerts_table
+from os_doctor.featuring import (
+    HOST_CALIBRATED_FEATURES,
+    ML_FEATURES,
+    evaluate_kernel_guardrails,
+    get_inference_payload_predict,
+)
+
+logger = logging.getLogger("os_doctor.predict")
+
+_HOST_CALIBRATED_INDICES = tuple(ML_FEATURES.index(f) for f in HOST_CALIBRATED_FEATURES)
+
+
+class RollingIQRCalibrator:
+    """
+    Maintains a bounded per-workload window of healthy ticks to blend host-local
+    medians and IQRs into RobustScaler centers/scales for host-dependent features
+    (CPU, RAM, scheduler rate, disk throughput/latency).
+
+    Anomalous ticks (IsolationForest outliers or kernel guardrail violations) are
+    strictly excluded from updating the window so active incidents never corrupt
+    baseline centers.
+    """
+
+    def __init__(
+        self,
+        window_size: int | None = None,
+        min_ticks: int | None = None,
+        warmup_ticks: int | None = None,
+        max_blend: float | None = None,
+    ):
+        self.window_size = int(
+            window_size
+            if window_size is not None
+            else getattr(config, "OS_DOCTOR_ROLLING_WINDOW", 120)
+        )
+        self.min_ticks = int(
+            min_ticks
+            if min_ticks is not None
+            else getattr(config, "OS_DOCTOR_ROLLING_MIN_TICKS", 5)
+        )
+        self.warmup_ticks = max(
+            1,
+            int(
+                warmup_ticks
+                if warmup_ticks is not None
+                else getattr(config, "OS_DOCTOR_ROLLING_WARMUP_TICKS", 20)
+            ),
+        )
+        self.max_blend = float(
+            max_blend
+            if max_blend is not None
+            else getattr(config, "OS_DOCTOR_ROLLING_MAX_BLEND", 0.80)
+        )
+        self._windows: dict[int, deque[np.ndarray]] = {
+            wid: deque(maxlen=self.window_size) for wid in WORKLOADS
+        }
+
+    def sample_count(self, workload_id: int) -> int:
+        buf = self._windows.get(workload_id)
+        return len(buf) if buf is not None else 0
+
+    def effective_center_and_scale(
+        self,
+        workload_id: int,
+        scaler,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return calibrated (center, scale) vectors in ML_FEATURES order."""
+        center = np.array(scaler.center_, dtype=np.float64, copy=True)
+        scale = np.maximum(np.array(scaler.scale_, dtype=np.float64, copy=True), 1e-9)
+
+        buf = self._windows.get(workload_id)
+        if buf is None or len(buf) < self.min_ticks:
+            return center, scale
+
+        hist = np.vstack(buf)[:, _HOST_CALIBRATED_INDICES]
+        alpha = min(self.max_blend, len(buf) / float(self.warmup_ticks))
+
+        host_med = np.median(hist, axis=0)
+        q25, q75 = np.percentile(hist, [25.0, 75.0], axis=0)
+        host_iqr = q75 - q25
+
+        idx_arr = np.array(_HOST_CALIBRATED_INDICES, dtype=np.intp)
+        center[idx_arr] = (1.0 - alpha) * center[idx_arr] + alpha * host_med
+        blended_scale = (1.0 - alpha) * scale[idx_arr] + alpha * host_iqr
+        # Never collapse scale below the static baseline IQR on steady-state hosts
+        scale[idx_arr] = np.maximum(np.maximum(scale[idx_arr], blended_scale), 1e-9)
+
+        return center, scale
+
+    def transform(self, workload_id: int, raw_values: np.ndarray, scaler) -> np.ndarray:
+        """Scale a (N, 24) raw array using host-calibrated RobustScaler parameters."""
+        center, scale = self.effective_center_and_scale(workload_id, scaler)
+        return (np.asarray(raw_values, dtype=np.float64) - center) / scale
+
+    def record_healthy_tick(self, workload_id: int, raw_vector: np.ndarray) -> bool:
+        """
+        Append a healthy tick to the workload's bounded rolling window.
+        Rejects saturated CPU/RAM readings as an additional cold-start safeguard.
+        """
+        if workload_id not in self._windows:
+            self._windows[workload_id] = deque(maxlen=self.window_size)
+
+        vec = np.asarray(raw_vector, dtype=np.float64).reshape(-1)
+        cpu_val = vec[ML_FEATURES.index("cpu_usage_percent")]
+        mem_val = vec[ML_FEATURES.index("memory_percent")]
+        if cpu_val >= 95.0 or mem_val >= 93.0:
+            return False
+
+        self._windows[workload_id].append(vec.copy())
+        return True
+
+
+def _load_workload_assets(workload_id: int, workloads_cfg: dict | None = None):
+    """
+    Load the model and scaler for a given workload.
+
+    Parameters
+    ----------
+    workload_id : int
+        0 = Idle, 1 = Browsing, 2 = Coding, 3 = Gaming
+
+    Returns
+    -------
+    (model, scaler, workload_name)
+
+    Raises
+    ------
+    FileNotFoundError
+        If the model or scaler has not been trained yet.
+    """
+    wl_table = workloads_cfg if workloads_cfg is not None else WORKLOADS
+    if workload_id not in wl_table:
+        raise ValueError(f"Unknown workload_id {workload_id}. Must be 0-3.")
+
+    workload = wl_table[workload_id]
+    model_path = workload["model_path"]
+    scaler_path = workload["scaler_path"]
+    name = workload["name"]
+
+    if not os.path.exists(model_path):
+        raise FileNotFoundError(
+            f"No trained model for workload '{name}' at '{model_path}'. "
+            "Run training first."
+        )
+    if not os.path.exists(scaler_path):
+        raise FileNotFoundError(
+            f"No fitted scaler for workload '{name}' at '{scaler_path}'. "
+            "Run training first."
+        )
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message="Setting the shape on a NumPy array",
+            category=DeprecationWarning,
+        )
+        model = joblib.load(model_path)
+        scaler = joblib.load(scaler_path)
+    return model, scaler, name
+
+
+def load_available_models(workloads_cfg: dict | None = None) -> dict[int, dict]:
+    """
+    Pre-load all available workload models and log explicit degraded states
+    for any missing workload baseline assets.
+    """
+    wl_table = workloads_cfg if workloads_cfg is not None else WORKLOADS
+    models: dict[int, dict] = {}
+    for wid in sorted(wl_table):
+        try:
+            model, scaler, name = _load_workload_assets(wid, workloads_cfg=wl_table)
+            models[wid] = {"model": model, "scaler": scaler, "name": name}
+            print(f"[predict] Loaded model for workload '{name}'")
+        except FileNotFoundError as exc:
+            msg = (
+                f"[predict] DEGRADED STATE: Missing baseline assets for "
+                f"workload_id={wid} ('{wl_table[wid]['name']}'): {exc}"
+            )
+            logger.warning(msg)
+            print(msg)
+    return models
+
+
+def _get_default_workload_id():
+    """Default callback fetching latest workload from workload_events table or fallback."""
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=2.0)
+        cursor = conn.cursor()
+        cursor.execute("SELECT workload, ml_confidence FROM workload_events ORDER BY id DESC LIMIT 1")
+        row = cursor.fetchone()
+        conn.close()
+        if row:
+            wl_str = (row[0] or "").lower()
+            conf = float(row[1] or 0.85)
+            wl_map = {
+                "idle": 0, "browsing": 1, "coding": 2, "compilation": 2,
+                "media_processing": 2, "gaming": 3, "video_call": 1,
+            }
+            return wl_map.get(wl_str, 2), conf
+    except Exception:
+        pass
+    return 2, 0.85
+
+
+def _parse_workload_input(workload_input) -> tuple[int, float]:
+    if isinstance(workload_input, (tuple, list)):
+        wid = int(workload_input[0])
+        conf = (
+            float(workload_input[1])
+            if len(workload_input) > 1 and workload_input[1] is not None
+            else 0.85
+        )
+        return wid, conf
+    if isinstance(workload_input, dict):
+        wid = int(workload_input.get("workload_id", 2))
+        conf = float(workload_input.get("confidence", 0.85))
+        return wid, conf
+    return int(workload_input), 0.85
+
+
+def evaluate_anomaly_tick(
+    raw_df: pd.DataFrame,
+    metadata: dict,
+    workload_id: int,
+    focusos_confidence: float,
+    models: dict[int, dict],
+    calibrator: RollingIQRCalibrator,
+    *,
+    persist_alert: bool = True,
+    alert_writer=write_to_alerts_table,
+) -> dict:
+    """
+    Score a single telemetry tick for `workload_id` using:
+      1. Host-calibrated RobustScaler + workload-specific IsolationForest (never substituting another workload)
+      2. Deterministic Linux kernel guardrails for zero-at-rest and stall/leak counters
+
+    Writes standard {raw, scaled, workload_id, workload_name, focusos_confidence, anomaly_score}
+    payloads to alerts.db whenever IsolationForest or kernel guardrails fire.
+    """
+    sub_df = raw_df[ML_FEATURES]
+    if all(pd.api.types.is_numeric_dtype(dt) for dt in sub_df.dtypes):
+        raw_array = np.nan_to_num(sub_df.to_numpy(dtype=np.float64, copy=True), nan=0.0)
+    else:
+        raw_array = sub_df.apply(pd.to_numeric, errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+    raw_dict = {ML_FEATURES[i]: float(raw_array[0, i]) for i in range(len(ML_FEATURES))}
+
+    guardrail_result = evaluate_kernel_guardrails(raw_dict)
+    guardrail_fired = guardrail_result["triggered"]
+
+    if workload_id not in models:
+        expected_name = WORKLOADS.get(workload_id, {}).get("name", f"unknown_{workload_id}")
+        msg = (
+            f"[predict] DEGRADED STATE: Workload '{expected_name}' (workload_id={workload_id}) "
+            "assets are missing; skipping ML baseline scoring without fallback substitution."
+        )
+        logger.warning(msg)
+        print(msg)
+
+        if guardrail_fired:
+            anomaly_score = guardrail_result["guardrail_score"]
+            payload = {
+                "raw": raw_dict,
+                "scaled": dict(raw_dict),
+                "workload_id": workload_id,
+                "workload_name": expected_name,
+                "focusos_confidence": focusos_confidence,
+                "anomaly_score": anomaly_score,
+                "guardrails": guardrail_result["violations"],
+            }
+            if persist_alert and alert_writer is not None:
+                alert_writer(payload, metadata)
+            return {
+                "is_anomaly": True,
+                "degraded": True,
+                "workload_id": workload_id,
+                "workload_name": expected_name,
+                "anomaly_score": anomaly_score,
+                "if_triggered": False,
+                "guardrail_triggered": True,
+                "violations": guardrail_result["violations"],
+                "payload": payload,
+            }
+
+        return {
+            "is_anomaly": False,
+            "degraded": True,
+            "workload_id": workload_id,
+            "workload_name": expected_name,
+            "anomaly_score": None,
+            "if_triggered": False,
+            "guardrail_triggered": False,
+            "violations": [],
+            "payload": None,
+        }
+
+    assets = models[workload_id]
+    model = assets["model"]
+    scaler = assets["scaler"]
+    name = assets["name"]
+
+    scaled_array = calibrator.transform(workload_id, raw_array, scaler)
+
+    # IsolationForest.predict(X) internally calls decision_function(X) < 0.0;
+    # evaluating decision_function once avoids traversing all 100 trees twice per tick.
+    if_score = float(model.decision_function(scaled_array)[0])
+    if_fired = bool(if_score < 0.0)
+
+    is_anomaly = if_fired or guardrail_fired
+
+    if is_anomaly:
+        scaled_dict = {ML_FEATURES[i]: round(float(scaled_array[0, i]), 6) for i in range(len(ML_FEATURES))}
+        effective_score = (
+            round(min(if_score, guardrail_result["guardrail_score"]), 4)
+            if guardrail_fired
+            else round(if_score, 4)
+        )
+        trigger_source = (
+            "IF+guardrail" if (if_fired and guardrail_fired)
+            else ("guardrail" if guardrail_fired else "IsolationForest")
+        )
+        print(
+            f"[{name}] ⚠ ANOMALY detected ({trigger_source})! "
+            f"Score: {effective_score} (FocusOS conf: {focusos_confidence})"
+        )
+
+        payload = {
+            "raw": raw_dict,
+            "scaled": scaled_dict,
+            "workload_id": workload_id,
+            "workload_name": name,
+            "focusos_confidence": focusos_confidence,
+            "anomaly_score": effective_score,
+        }
+        if guardrail_fired:
+            payload["guardrails"] = guardrail_result["violations"]
+
+        if persist_alert and alert_writer is not None:
+            alert_writer(payload, metadata)
+
+        return {
+            "is_anomaly": True,
+            "degraded": False,
+            "workload_id": workload_id,
+            "workload_name": name,
+            "anomaly_score": effective_score,
+            "if_score": round(if_score, 4),
+            "if_triggered": if_fired,
+            "guardrail_triggered": guardrail_fired,
+            "violations": guardrail_result["violations"],
+            "payload": payload,
+        }
+
+    # Healthy tick: update per-workload rolling IQR calibration window.
+    calibrator.record_healthy_tick(workload_id, raw_array[0])
+    rounded_score = round(if_score, 4)
+    print(f"[{name}] Anomaly score: {rounded_score} (FocusOS conf: {focusos_confidence})")
+    return {
+        "is_anomaly": False,
+        "degraded": False,
+        "workload_id": workload_id,
+        "workload_name": name,
+        "anomaly_score": rounded_score,
+        "if_score": rounded_score,
+        "if_triggered": False,
+        "guardrail_triggered": False,
+        "violations": [],
+        "payload": None,
+    }
+
+
+def _load_alerted_row_markers(alerts_db_path: str | None = None) -> tuple[set[int], set[str]]:
+    """
+    Seed already-alerted layer1_sys row IDs (and timestamps for legacy rows) from alerts.db
+    so OS Doctor restarts never re-score previously alerted telemetry rows into duplicates.
+    """
+    target_path = alerts_db_path or alerts_db.ALERTS_DB_PATH
+    scored_ids: set[int] = set()
+    scored_timestamps: set[str] = set()
+    if not target_path or not os.path.exists(target_path):
+        return scored_ids, scored_timestamps
+
+    conn = None
+    try:
+        conn = sqlite3.connect(target_path, timeout=2.0)
+        tbl = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+            (ALERTS_TABLE_NAME,),
+        ).fetchone()
+        if not tbl:
+            return scored_ids, scored_timestamps
+
+        rows = conn.execute(f"SELECT metadata FROM {ALERTS_TABLE_NAME}").fetchall()
+        for (meta_raw,) in rows:
+            if not meta_raw:
+                continue
+            try:
+                meta_obj = json.loads(meta_raw)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(meta_obj, dict):
+                continue
+            sys_id = meta_obj.get("sys_id")
+            if sys_id is not None:
+                try:
+                    scored_ids.add(int(sys_id))
+                except (TypeError, ValueError):
+                    pass
+            ts_val = meta_obj.get("timestamp")
+            if ts_val is not None:
+                scored_timestamps.add(str(ts_val))
+    except sqlite3.Error:
+        pass
+    finally:
+        if conn is not None:
+            conn.close()
+    return scored_ids, scored_timestamps
+
+
+def flag_anomaly(
+    get_workload_id=None,
+    *,
+    stop_event=None,
+    max_ticks: int | None = None,
+    poll_interval: float = 5.0,
+    db_path: str | None = None,
+    workloads_cfg: dict | None = None,
+    calibrator: RollingIQRCalibrator | None = None,
+    alert_writer=write_to_alerts_table,
+    scored_sys_ids: set[int] | None = None,
+):
+    """
+    Continuously predict anomalies using the workload-specific Linux baseline,
+    rolling host IQR calibration, and deterministic kernel guardrails.
+    """
+    if get_workload_id is None:
+        get_workload_id = _get_default_workload_id
+
+    target_db_path = db_path or DB_PATH
+    wl_table = workloads_cfg if workloads_cfg is not None else WORKLOADS
+    models = load_available_models(workloads_cfg=wl_table)
+
+    if not models:
+        msg = "[predict] DEGRADED STATE: No trained models found. Cannot start ML prediction."
+        logger.error(msg)
+        print(msg)
+        return []
+
+    if len(models) < len(wl_table):
+        missing = [wl_table[w]["name"] for w in sorted(wl_table) if w not in models]
+        msg = (
+            f"[predict] DEGRADED STATE: Starting with {len(models)}/{len(wl_table)} "
+            f"workload models loaded (missing: {', '.join(missing)})."
+        )
+        logger.warning(msg)
+        print(msg)
+    else:
+        print(f"[predict] Anomaly detection started. {len(models)} workload model(s) loaded.")
+
+    host_calibrator = calibrator if calibrator is not None else RollingIQRCalibrator()
+    seen_sys_ids: set[int] = set(scored_sys_ids) if scored_sys_ids is not None else set()
+    seen_timestamps: set[str] = set()
+    if alert_writer is write_to_alerts_table:
+        persisted_ids, persisted_ts = _load_alerted_row_markers()
+        seen_sys_ids.update(persisted_ids)
+        seen_timestamps.update(persisted_ts)
+
+    results = []
+    ticks_run = 0
+
+    try:
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                break
+
+            try:
+                workload_id, focusos_confidence = _parse_workload_input(get_workload_id())
+                raw_df, _, metadata = get_inference_payload_predict(target_db_path)
+
+                if raw_df is not None and metadata is not None:
+                    raw_sys_id = metadata.get("sys_id")
+                    sys_id = None
+                    if raw_sys_id is not None:
+                        try:
+                            sys_id = int(raw_sys_id)
+                        except (TypeError, ValueError):
+                            sys_id = None
+                    sys_ts = str(metadata["timestamp"]) if metadata.get("timestamp") is not None else None
+
+                    already_scored = (
+                        (sys_id is not None and sys_id in seen_sys_ids)
+                        or (sys_ts is not None and sys_ts in seen_timestamps)
+                    )
+                    if already_scored:
+                        print(
+                            f"[predict] Skipping already-scored layer1_sys row "
+                            f"(sys_id={sys_id}, timestamp={sys_ts})."
+                        )
+                    else:
+                        if sys_id is not None:
+                            seen_sys_ids.add(sys_id)
+                        if sys_ts is not None:
+                            seen_timestamps.add(sys_ts)
+                        if scored_sys_ids is not None and sys_id is not None:
+                            scored_sys_ids.add(sys_id)
+
+                        tick_res = evaluate_anomaly_tick(
+                            raw_df=raw_df,
+                            metadata=metadata,
+                            workload_id=workload_id,
+                            focusos_confidence=focusos_confidence,
+                            models=models,
+                            calibrator=host_calibrator,
+                            persist_alert=True,
+                            alert_writer=alert_writer,
+                        )
+                        results.append(tick_res)
+            except Exception as exc:
+                print(f"[predict] Error in flag_anomaly: {exc}")
+
+            ticks_run += 1
+            if max_ticks is not None and ticks_run >= max_ticks:
+                break
+
+            if poll_interval > 0:
+                if stop_event is not None:
+                    if stop_event.wait(timeout=poll_interval):
+                        break
+                else:
+                    time.sleep(poll_interval)
+
+    except KeyboardInterrupt:
+        print("\n[predict] Anomaly detection stopped.")
+
+    return results

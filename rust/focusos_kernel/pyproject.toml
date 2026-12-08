@@ -1,0 +1,13 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "focusos-kernel"
+version = "0.1.0"
+description = "Rust PyO3 kernel for CogniOS FocusOS feature engineering, RegexSet vocabulary matching, and attribution math"
+requires-python = ">=3.10"
+
+[tool.maturin]
+module-name = "focusos_kernel"
+bindings = "pyo3"
