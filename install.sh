@@ -317,6 +317,23 @@ if ! verify_opt_venv; then
     warn "Pinned Python packages could not be verified offline; they will be synced on first run when internet is connected."
 fi
 
+if [[ -f /opt/cognios/rust/focusos_kernel/Cargo.toml ]]; then
+    if as_user bash -lc 'export PATH="$HOME/.cargo/bin:$PATH"; command -v cargo >/dev/null 2>&1 && command -v rustc >/dev/null 2>&1'; then
+        if as_user /opt/cognios/.venv/bin/python -m pip show maturin >/dev/null 2>&1 || as_user /opt/cognios/.venv/bin/python -m pip install --upgrade maturin >/dev/null 2>&1; then
+            if as_user env PATH="$TARGET_HOME/.cargo/bin:$PATH" VIRTUAL_ENV="/opt/cognios/.venv" PYO3_PYTHON="/opt/cognios/.venv/bin/python" \
+                /opt/cognios/.venv/bin/maturin develop --release --manifest-path /opt/cognios/rust/focusos_kernel/Cargo.toml; then
+                say "Built focusos_kernel Rust extension into /opt/cognios/.venv."
+            else
+                warn "Failed to build focusos_kernel Rust extension; falling back to pure Python."
+            fi
+        else
+            warn "maturin unavailable; skipping focusos_kernel Rust extension build and using Python fallback."
+        fi
+    else
+        warn "cargo/rustc not found; skipping focusos_kernel Rust extension build and using Python fallback."
+    fi
+fi
+
 mkdir -p /usr/share/applications /usr/share/icons/hicolor/256x256/apps
 if [[ -f /opt/cognios/assets/image.png ]]; then
     install -m 644 /opt/cognios/assets/image.png /usr/share/icons/hicolor/256x256/apps/cognios.png

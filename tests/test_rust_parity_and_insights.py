@@ -16,12 +16,14 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
 import unittest
 from unittest.mock import patch
 
+import joblib
 import numpy as np
 import pandas as pd
 
@@ -359,15 +361,15 @@ class TestRustParityAndInsights(unittest.TestCase):
             conn.close()
 
     def test_05_os_doctor_rust_isolation_forest_sys_features_and_iqr_shrinkage(self):
-        """RustIsolationForest & engineer_os_doctor_sys_rs match sklearn/Python within 1e-9; bidirectional IQR & DVFS gate work."""
-        models = load_available_models()
+        """RustIsolationForest & engineer_os_doctor_sys_rs match sklearn/Python within 1e-9; zero joblib.load on JSON startup."""
+        with patch.object(joblib, "load", side_effect=AssertionError("joblib.load must not run when JSON forests exist")):
+            models = load_available_models()
         self.assertEqual(sorted(models.keys()), [0, 1, 2, 3])
 
         # Verify RustIsolationForest parity against numpy tree fallback and raw sklearn traversal across all 4 workloads
         rng = np.random.default_rng(2027)
         for wid, bundle in models.items():
             m = bundle["model"]
-            scaler = bundle["scaler"]
             X_eval = rng.normal(loc=0.0, scale=2.5, size=(32, len(ML_FEATURES)))
             for row in X_eval:
                 x2 = np.ascontiguousarray(row.reshape(1, -1), dtype=np.float64)
@@ -375,6 +377,10 @@ class TestRustParityAndInsights(unittest.TestCase):
                 with force_python_fallback():
                     py_score = float(m.decision_function(x2)[0])
                 self.assertAlmostEqual(rs_score, py_score, delta=1e-9)
+            rs_batch = m.decision_function(X_eval)
+            with force_python_fallback():
+                py_batch = m.decision_function(X_eval)
+            np.testing.assert_allclose(rs_batch, py_batch, atol=1e-9, rtol=0.0)
 
         # Bidirectional RollingIQRCalibrator shrinks 64 GB coding scale and catches 95% leak
         coding_df, _ = generate_linux_workload_dataframe(2, n_rows=256, seed=71)
@@ -453,6 +459,15 @@ class TestRustParityAndInsights(unittest.TestCase):
 
         # Layer 1 lock is initialized cleanly
         self.assertIsNotNone(getattr(l1, "_LAST_LOCK", None))
+
+        # install.sh syntax is valid and packages Rust focusos_kernel with fallback
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        install_path = os.path.join(repo_root, "install.sh")
+        install_txt = open(install_path, "r", encoding="utf-8").read()
+        self.assertIn("focusos_kernel", install_txt)
+        self.assertIn("maturin", install_txt)
+        chk = subprocess.run(["bash", "-n", install_path], capture_output=True, text=True)
+        self.assertEqual(chk.returncode, 0, chk.stderr)
 
 
 if __name__ == "__main__":
