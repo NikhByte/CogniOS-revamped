@@ -254,7 +254,7 @@ Single-row table (`id = 1`):
 - **WAL mode**: reads don't block writes; uncommitted writes survive an abrupt daemon crash.
 - **`synchronous=NORMAL`**: balances 1 Hz write throughput with disk durability.
 - **`busy_timeout=5000`**: avoids `SQLITE_BUSY` errors under concurrent access.
-- **`_conn_locks`**: `id(conn) → threading.Lock()` mapping in `recorder.py`, ensuring thread-safe access across the daemon's threads. Assumes a single long-lived connection per process — if connections are ever created/destroyed dynamically, revisit this, since Python object IDs can be reused after garbage collection.
+- **`_conn_locks`**: `WeakKeyDictionary` mapping `_LockedConnection → threading.Lock()` in `recorder.py`, ensuring thread-safe access across concurrent daemon and dashboard threads. `_LockedConnection.close()` immediately removes closed connections from `_conn_locks`, and weak references automatically release locks if connections are garbage-collected without an explicit `.close()` call, preventing unbounded lock retention or `id(conn)` reuse collisions.
 
 ---
 
@@ -263,7 +263,7 @@ Single-row table (`id = 1`):
 From `config.py` (project root):
 
 ```python
-BLACKBOX_DB_PATH          = "blackbox/blackbox.db"
+BLACKBOX_DB_PATH          = os.path.join(BASE_DIR, "blackbox", "blackbox.db")
 BLACKBOX_WINDOW_SEC       = 1800   # Rolling retention window (30 min)
 BLACKBOX_CRASH_GAP_SEC    = 30     # Heartbeat gap threshold for crash detection
 GROQ_MODEL                = "qwen/qwen3.6-27b"

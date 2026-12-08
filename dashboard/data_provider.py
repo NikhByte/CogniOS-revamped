@@ -8,21 +8,30 @@ Organized by functional subsystem:
   - Section 5: BlackBox Flight Recorder & AI Forensics (BlackBox)
 """
 
-import os
-import sys
-import time
 import json
+import logging
 import math
+import os
 import random
 import re
 import signal
 import socket
 import sqlite3
 import subprocess
+import sys
+import time
 from datetime import datetime
 from urllib.parse import urlparse
 import pandas as pd
 import psutil
+
+try:
+    import streamlit as st
+    logging.getLogger("streamlit.runtime.caching.cache_data_api").setLevel(logging.ERROR)
+    _HAS_STREAMLIT_CACHE = True
+except Exception:
+    st = None
+    _HAS_STREAMLIT_CACHE = False
 
 # Ensure root workspace directory is on python path
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -40,19 +49,30 @@ if not os.path.isabs(DB_PATH):
 if not os.path.isabs(ALERTS_DB_PATH):
     ALERTS_DB_PATH = os.path.join(BASE_DIR, ALERTS_DB_PATH)
 
+_INIT_BLACKBOX_DB_PATH = BLACKBOX_DB_PATH
+_INIT_DB_PATH = DB_PATH
+_INIT_ALERTS_DB_PATH = ALERTS_DB_PATH
+
 SIMULATION_STATE_PATH = os.path.join(BASE_DIR, "simulation_state.json")
 
 # Subsystem Imports with Safe Fallbacks
 from blackbox.recorder import get_blackbox_conn, get_window_rows
 try:
-    from blackbox.replay import replay, build_llm_context
+    from blackbox.replay import (
+        replay,
+        build_llm_context,
+        analyze_window_numpy,
+        get_last_replay_analytics,
+    )
 except ImportError:
+    analyze_window_numpy = None
+    get_last_replay_analytics = None
     try:
         from blackbox.replay import replay
         try:
             from blackbox.replay import generate_llm_context
             def build_llm_context(conn, crash_time=None, **kwargs):
-                rep = replay(conn, crash_time=crash_time)
+                rep = kwargs.get("replay_result") or replay(conn, crash_time=crash_time)
                 res = generate_llm_context(rep)
                 return res.get("prompt", str(res)) if isinstance(res, dict) else str(res)
         except ImportError:
@@ -80,8 +100,91 @@ from utils.helpers import contiguous_suffix_start_index, format_local_hms, to_ut
 
 
 # =====================================================================
-# COMMON UTILITIES & CACHE
+# COMMON UTILITIES, PATH RESOLVERS & TTL CACHE REGISTRY
 # =====================================================================
+
+_CACHED_FUNCTIONS = []
+
+
+def _ttl_cache(ttl: float):
+    """Wraps a function in @st.cache_data(ttl=...) and registers it for explicit invalidation."""
+    def _decorator(fn):
+        if _HAS_STREAMLIT_CACHE and st is not None:
+            wrapped = st.cache_data(ttl=ttl, show_spinner=False)(fn)
+            _CACHED_FUNCTIONS.append(wrapped)
+            return wrapped
+        return fn
+    return _decorator
+
+
+def _anchor_path(raw_path: str) -> str:
+    if not raw_path:
+        return raw_path
+    return raw_path if os.path.isabs(raw_path) else os.path.join(BASE_DIR, raw_path)
+
+
+def _resolve_blackbox_db_path() -> str:
+    raw = (
+        BLACKBOX_DB_PATH
+        if BLACKBOX_DB_PATH != _INIT_BLACKBOX_DB_PATH
+        else getattr(config, "BLACKBOX_DB_PATH", BLACKBOX_DB_PATH)
+    )
+    return _anchor_path(str(raw))
+
+
+def _resolve_db_path() -> str:
+    raw = (
+        DB_PATH
+        if DB_PATH != _INIT_DB_PATH
+        else getattr(config, "DB_PATH", DB_PATH)
+    )
+    return _anchor_path(str(raw))
+
+
+def _resolve_alerts_db_path() -> str:
+    raw = (
+        ALERTS_DB_PATH
+        if ALERTS_DB_PATH != _INIT_ALERTS_DB_PATH
+        else getattr(config, "ALERTS_DB_PATH", ALERTS_DB_PATH)
+    )
+    return _anchor_path(str(raw))
+
+
+def _blackbox_config_signature() -> tuple:
+    return (
+        int(getattr(config, "BLACKBOX_WINDOW_SEC", 1800)),
+        float(getattr(config, "BLACKBOX_Z_THRESHOLD", 2.8)),
+        float(getattr(config, "BLACKBOX_SLOPE_THRESHOLD", 0.003)),
+        float(getattr(config, "BLACKBOX_SUSTAINED_SEC", 30)),
+        float(getattr(config, "BLACKBOX_SUSTAINED_RATIO", 0.6)),
+        float(getattr(config, "BLACKBOX_TREND_WINDOW", 600)),
+        float(getattr(config, "BLACKBOX_CPU_CRITICAL", 90.0)),
+        float(getattr(config, "BLACKBOX_MEM_CRITICAL", 90.0)),
+        int(getattr(config, "BLACKBOX_ZOMBIE_LIMIT", 10)),
+        float(getattr(config, "BLACKBOX_TEMP_CRITICAL", 85.0)),
+        float(getattr(config, "BLACKBOX_SWAP_CRITICAL", 80.0)),
+        float(getattr(config, "BLACKBOX_CRASH_GAP_SEC", 30)),
+    )
+
+
+def clear_dashboard_caches() -> None:
+    """Clears all @st.cache_data snapshots and throttled fallback telemetry caches."""
+    for cached_fn in _CACHED_FUNCTIONS:
+        try:
+            cached_fn.clear()
+        except Exception:
+            pass
+    if _HAS_STREAMLIT_CACHE and st is not None:
+        try:
+            st.cache_data.clear()
+        except Exception:
+            pass
+    _fallback_layer1_cache["time"] = 0.0
+    _fallback_layer1_cache["metrics"] = None
+
+
+clear_blackbox_caches = clear_dashboard_caches
+
 
 def _parse_timestamp(raw_ts):
     """Converts ISO, epoch float/int, or SQLite UTC timestamp string into local HH:MM:SS format."""
@@ -108,6 +211,15 @@ _sim_dynamic_history = []
 _last_sim_live_cpu = 20.0
 _telemetry_history_buffer = []
 
+# Persistent FocusOS fallback WorkloadStateManager & throttled Layer 1 metrics cache
+_fallback_state_manager = None
+_FALLBACK_LAYER1_TTL_SEC = 3.0
+_fallback_layer1_cache = {
+    "time": 0.0,
+    "fn": None,
+    "metrics": None,
+}
+
 
 # =====================================================================
 # SECTION 1: DAEMON LIFECYCLE & PROCESS MANAGEMENT
@@ -118,6 +230,8 @@ def get_daemon_status():
     daemon_pid = None
     is_running = False
     start_time = None
+    bb_db_path = _resolve_blackbox_db_path()
+    telem_db_path = _resolve_db_path()
 
     # 1. Check .cognios_daemon.pid file
     pid_file = os.path.join(BASE_DIR, ".cognios_daemon.pid")
@@ -149,9 +263,9 @@ def get_daemon_status():
                 pass
 
     # 3. Fallback: check if BlackBox heartbeat was updated within the last 8 seconds
-    if not is_running and os.path.exists(BLACKBOX_DB_PATH):
+    if not is_running and os.path.exists(bb_db_path):
         try:
-            hb_conn = sqlite3.connect(BLACKBOX_DB_PATH, timeout=0.5)
+            hb_conn = sqlite3.connect(bb_db_path, timeout=0.5)
             hb_row = hb_conn.execute("SELECT last_beat FROM blackbox_heartbeat WHERE id = 1").fetchone()
             hb_conn.close()
             if hb_row and hb_row[0] and (time.time() - float(hb_row[0])) < 8.0:
@@ -163,14 +277,14 @@ def get_daemon_status():
 
     wal_mode = False
     latency_ms = 0
-    db_to_check = DB_PATH if os.path.exists(DB_PATH) else (BLACKBOX_DB_PATH if os.path.exists(BLACKBOX_DB_PATH) else None)
+    db_to_check = telem_db_path if os.path.exists(telem_db_path) else (bb_db_path if os.path.exists(bb_db_path) else None)
     if db_to_check and os.path.exists(db_to_check):
         try:
             start_t = time.perf_counter()
             conn = sqlite3.connect(db_to_check, timeout=1.0)
             res = conn.execute("PRAGMA journal_mode;").fetchone()
             end_t = time.perf_counter()
-            
+
             latency_ms = max(1, int(round((end_t - start_t) * 1000)))
             if res and str(res[0]).lower() == "wal":
                 wal_mode = True
@@ -271,6 +385,16 @@ def get_active_simulation():
     return None
 
 
+def _get_sim_cache_key() -> str:
+    sim = get_active_simulation()
+    if not sim:
+        return ""
+    try:
+        return json.dumps(sim, sort_keys=True)
+    except Exception:
+        return str(sim)
+
+
 def _calculate_tick_fluctuation(workload, base_cpu, base_ram, base_read, base_write, t_sec):
     wl = str(workload).lower()
     if "browse" in wl:
@@ -310,10 +434,10 @@ def _calculate_tick_fluctuation(workload, base_cpu, base_ram, base_read, base_wr
     return cpu, ram, d_r, d_w
 
 
-def get_live_system_metrics():
-    """Fetches real-time system metrics (CPU, RAM, Disk I/O, Network)."""
+@_ttl_cache(ttl=1.0)
+def _cached_live_system_metrics(_sim_key: str) -> dict:
     global _last_io_counters, _telemetry_history_buffer, _sim_last_state_hash, _sim_dynamic_history, _last_sim_live_cpu
-    
+
     # Check if active simulation is broadcasting
     sim = get_active_simulation()
     if sim:
@@ -424,7 +548,7 @@ def get_live_system_metrics():
     else:
         disk_read_mb = max(0.0, round((d_read - _last_io_counters["disk_read"]) / (1024 * 1024 * dt), 1))
         disk_write_mb = max(0.0, round((d_write - _last_io_counters["disk_write"]) / (1024 * 1024 * dt), 1))
-        
+
         if disk_read_mb == 0.0 and disk_write_mb == 0.0:
             _last_io_counters["zero_disk_count"] = _last_io_counters.get("zero_disk_count", 0) + 1
             if _last_io_counters["zero_disk_count"] > 120:
@@ -492,20 +616,25 @@ def get_live_system_metrics():
     }
 
 
-def get_telemetry_history(limit=60):
-    """Retrieves history of CPU & RAM metrics from DB or live ring-buffer."""
+def get_live_system_metrics():
+    """Fetches real-time system metrics (CPU, RAM, Disk I/O, Network)."""
+    return _cached_live_system_metrics(_get_sim_cache_key())
+
+
+@_ttl_cache(ttl=1.0)
+def _cached_telemetry_history(limit: int, db_path: str, _sim_key: str) -> pd.DataFrame:
     sim = get_active_simulation()
     if sim and _sim_dynamic_history:
         return pd.DataFrame(_sim_dynamic_history[-limit:])
 
     try:
-        if os.path.exists(DB_PATH):
-            conn = sqlite3.connect(DB_PATH, timeout=2.0)
+        if os.path.exists(db_path):
+            conn = sqlite3.connect(db_path, timeout=2.0)
             df = pd.read_sql(f"""
                 SELECT id, timestamp, cpu_usage_percent as cpu, memory_percent as ram, 
                        disk_read_mb_s as disk_read, disk_write_mb_s as disk_write
                 FROM layer1_sys 
-                ORDER BY id DESC LIMIT {limit}
+                ORDER BY id DESC LIMIT {int(limit)}
             """, conn)
             conn.close()
             if not df.empty:
@@ -686,6 +815,17 @@ def _read_fresh_sqlite_processes(max_age_sec: float = 15.0):
     return results
 
 
+def get_telemetry_history(limit=60):
+    """Retrieves history of CPU & RAM metrics from DB or live ring-buffer."""
+    return _cached_telemetry_history(int(limit), _resolve_db_path(), _get_sim_cache_key())
+
+
+@_ttl_cache(ttl=1.0)
+def _cached_primed_processes() -> list[dict]:
+    """Samples all active processes once per 1s window via the primed ProcessMonitor singleton."""
+    return get_process_monitor().sample(top_n=None)
+
+
 def get_top_processes_list(limit=10):
     """Retrieves live active process list (PID, Name, CPU%, RAM%)."""
     sim = get_active_simulation()
@@ -717,14 +857,14 @@ def get_top_processes_list(limit=10):
 # SECTION 3: OS DOCTOR AI ANOMALY DIAGNOSTICS (OS DOCTOR AI)
 # =====================================================================
 
-def get_os_doctor_anomaly_score():
-    """Calculates dynamic Isolation Forest anomaly score (0-100) from alerts.db & live telemetry."""
+@_ttl_cache(ttl=2.0)
+def _cached_os_doctor_anomaly_score(alerts_db_path: str, _sim_key: str) -> dict:
     score = 12
     status = "LOW RISK"
 
     try:
-        if os.path.exists(ALERTS_DB_PATH):
-            conn = sqlite3.connect(ALERTS_DB_PATH, timeout=2.0)
+        if os.path.exists(alerts_db_path):
+            conn = sqlite3.connect(alerts_db_path, timeout=2.0)
             cursor = conn.cursor()
             check_tbl = cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='alerts'").fetchone()
             if check_tbl:
@@ -752,6 +892,11 @@ def get_os_doctor_anomaly_score():
         pass
 
     return {"score": score, "status": status}
+
+
+def get_os_doctor_anomaly_score():
+    """Calculates dynamic Isolation Forest anomaly score (0-100) from alerts.db & live telemetry."""
+    return _cached_os_doctor_anomaly_score(_resolve_alerts_db_path(), _get_sim_cache_key())
 
 
 def get_resource_hogs_heatmap():
@@ -789,6 +934,7 @@ def get_resource_hogs_heatmap():
     return hogs[:18]
 
 
+@_ttl_cache(ttl=2.0)
 def get_process_drilldown(pid):
     """Fetches detailed Layer 4 diagnostic info for a specific PID."""
     try:
@@ -800,21 +946,21 @@ def get_process_drilldown(pid):
                 open_files = len(p.open_files())
             except Exception:
                 open_files = "N/A"
-            
+
             try:
                 cpu_times = p.cpu_times()
                 u_time = round(cpu_times.user, 1)
                 s_time = round(cpu_times.system, 1)
             except Exception:
                 u_time, s_time = "N/A", "N/A"
-                
+
             try:
                 ctx = p.num_ctx_switches()
                 vol_ctx = ctx.voluntary
                 invol_ctx = ctx.involuntary
             except Exception:
                 vol_ctx, invol_ctx = "N/A", "N/A"
-                
+
             sockets = []
             try:
                 conns = p.net_connections(kind='inet')
@@ -855,19 +1001,19 @@ def get_process_drilldown(pid):
         }
 
 
-def get_os_doctor_diagnoses(limit=20, severity_filter=None, search_query=None):
-    """Fetches human-readable LLM diagnostic explanations from os_doctor/alerts.db."""
+@_ttl_cache(ttl=2.0)
+def _cached_os_doctor_diagnoses(alerts_db_path: str, limit: int, severity_filter, search_query) -> list[dict]:
     diagnoses = []
     try:
-        if os.path.exists(ALERTS_DB_PATH):
-            conn = sqlite3.connect(ALERTS_DB_PATH, timeout=2.0)
+        if os.path.exists(alerts_db_path):
+            conn = sqlite3.connect(alerts_db_path, timeout=2.0)
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
-            
+
             check_tbl = cursor.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='diagnoses'"
             ).fetchone()
-            
+
             if check_tbl:
                 query = """
                     SELECT d.id, d.alert_id, d.issue, d.cause, d.severity,
@@ -879,28 +1025,28 @@ def get_os_doctor_diagnoses(limit=20, severity_filter=None, search_query=None):
                     LIMIT ?
                 """
                 rows = cursor.execute(query, (limit * 2,)).fetchall()
-                
+
                 for r in rows:
                     row_dict = dict(r)
-                    
+
                     sev = row_dict.get("severity") or "Low"
                     if severity_filter and severity_filter != "All" and sev.lower() != severity_filter.lower():
                         continue
-                        
+
                     cause = row_dict.get("cause") or ""
                     issue = row_dict.get("issue") or ""
                     action = row_dict.get("suggested_action") or ""
-                    
+
                     if search_query:
                         sq = search_query.lower()
                         if sq not in cause.lower() and sq not in issue.lower() and sq not in action.lower():
                             continue
-                            
+
                     try:
                         meta_obj = json.loads(row_dict.get("metadata") or "{}")
                     except Exception:
                         meta_obj = {}
-                        
+
                     try:
                         data_obj = json.loads(row_dict.get("data") or "{}")
                     except Exception:
@@ -919,13 +1065,13 @@ def get_os_doctor_diagnoses(limit=20, severity_filter=None, search_query=None):
                         "raw_metrics": data_obj.get("raw", {}),
                         "scaled_metrics": data_obj.get("scaled", {}),
                     })
-                    
+
                     if len(diagnoses) >= limit:
                         break
             conn.close()
     except Exception as e:
         print(f"[dashboard] Error fetching OS Doctor diagnoses: {e}")
-        
+
     return diagnoses
 
 
@@ -997,24 +1143,29 @@ def detect_active_llm_provider() -> str:
     return "Offline (No LLM)"
 
 
-def get_os_doctor_summary_stats():
-    """Calculates summary statistics for OS Doctor AI diagnoses."""
+def get_os_doctor_diagnoses(limit=20, severity_filter=None, search_query=None):
+    """Fetches human-readable LLM diagnostic explanations from os_doctor/alerts.db."""
+    return _cached_os_doctor_diagnoses(_resolve_alerts_db_path(), int(limit), severity_filter, search_query)
+
+
+@_ttl_cache(ttl=2.0)
+def _cached_os_doctor_summary_stats(alerts_db_path: str) -> dict:
     stats = {
         "total_diagnoses": 0,
         "critical_high_count": 0,
         "avg_confidence": 0.0,
         "latest_issue": "None",
-        "provider": detect_active_llm_provider(),
+        "provider": "",
     }
     try:
-        if os.path.exists(ALERTS_DB_PATH):
-            conn = sqlite3.connect(ALERTS_DB_PATH, timeout=2.0)
+        if os.path.exists(alerts_db_path):
+            conn = sqlite3.connect(alerts_db_path, timeout=2.0)
             cursor = conn.cursor()
-            
+
             check_tbl = cursor.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='diagnoses'"
             ).fetchone()
-            
+
             if check_tbl:
                 row = cursor.execute("""
                     SELECT COUNT(*), 
@@ -1022,20 +1173,27 @@ def get_os_doctor_summary_stats():
                            AVG(confidence)
                     FROM diagnoses
                 """).fetchone()
-                
+
                 if row and row[0]:
                     stats["total_diagnoses"] = row[0]
                     stats["critical_high_count"] = row[1] or 0
                     stats["avg_confidence"] = round(row[2] or 60.0, 1)
-                    
+
                 latest_row = cursor.execute("SELECT issue FROM diagnoses ORDER BY id DESC LIMIT 1").fetchone()
                 if latest_row and latest_row[0]:
                     stats["latest_issue"] = latest_row[0]
-                    
+
             conn.close()
     except Exception:
         pass
-        
+
+    return stats
+
+
+def get_os_doctor_summary_stats():
+    """Calculates summary statistics for OS Doctor AI diagnoses."""
+    stats = dict(_cached_os_doctor_summary_stats(_resolve_alerts_db_path()))
+    stats["provider"] = detect_active_llm_provider()
     return stats
 
 
@@ -1064,8 +1222,44 @@ def get_focusos_detected_workload():
     }
 
 
+@_ttl_cache(ttl=2.0)
+def _cached_predict_live_workload(db_path: str) -> dict:
+    from focusos.models.classifier import predict_live_workload
+    return predict_live_workload(db_path=db_path)
+
+
+def _get_throttled_fallback_layer1_metrics() -> dict:
+    """Throttles blocking `collect_layer1_metrics()` calls across 1s offline fallback ticks."""
+    from collectors import layer1_system
+    collect_fn = layer1_system.collect_layer1_metrics
+    now = time.monotonic()
+
+    if (
+        _fallback_layer1_cache["metrics"] is not None
+        and _fallback_layer1_cache["fn"] is collect_fn
+        and (now - _fallback_layer1_cache["time"]) < _FALLBACK_LAYER1_TTL_SEC
+    ):
+        return dict(_fallback_layer1_cache["metrics"])
+
+    fresh = collect_fn()
+    _fallback_layer1_cache["time"] = now
+    _fallback_layer1_cache["fn"] = collect_fn
+    _fallback_layer1_cache["metrics"] = dict(fresh) if isinstance(fresh, dict) else fresh
+    return fresh
+
+
+def reset_fallback_focusos_state() -> None:
+    """Resets the persistent fallback WorkloadStateManager (useful in tests)."""
+    global _fallback_state_manager
+    _fallback_state_manager = None
+    _fallback_layer1_cache["time"] = 0.0
+    _fallback_layer1_cache["metrics"] = None
+
+
 def get_latest_focusos_state():
     """Fetches the most recent deterministic workload state snapshot from SQLite workload_events."""
+    global _fallback_state_manager
+
     sim = get_active_simulation()
     if sim:
         sim_cpu = float(_last_sim_live_cpu if _last_sim_live_cpu > 0 else (sim.get("cpu_pct") or sim.get("cpu") or 25.0))
@@ -1110,16 +1304,17 @@ def get_latest_focusos_state():
             "consecutive_cycles": int(sim.get("consecutive_cycles", 10)),
         }
 
+    telem_db_path = _resolve_db_path()
     try:
-        if os.path.exists(DB_PATH):
-            conn = sqlite3.connect(DB_PATH, timeout=2.0)
+        if os.path.exists(telem_db_path):
+            conn = sqlite3.connect(telem_db_path, timeout=2.0)
             conn.row_factory = sqlite3.Row
             cur = conn.cursor()
             row = cur.execute(
                 "SELECT * FROM workload_events ORDER BY rowid DESC LIMIT 1"
             ).fetchone()
             conn.close()
-            
+
             if row:
                 row_dict = dict(row)
                 ts = row_dict.get("timestamp")
@@ -1148,17 +1343,18 @@ def get_latest_focusos_state():
                     }
     except Exception as e:
         print(f"[get_latest_focusos_state] error: {e}")
-    
+
     # If no recent row in DB, evaluate live telemetry on the fly (Daemon offline mode)
     try:
-        from focusos.models.classifier import predict_live_workload
         from focusos.rules.rule_engine import evaluate
         from focusos.state_manager import WorkloadStateManager
-        from collectors.layer1_system import collect_layer1_metrics
 
-        ml_result = predict_live_workload(db_path=DB_PATH)
-        sys_metrics = collect_layer1_metrics()
-        
+        if _fallback_state_manager is None:
+            _fallback_state_manager = WorkloadStateManager()
+
+        ml_result = _cached_predict_live_workload(telem_db_path)
+        sys_metrics = _get_throttled_fallback_layer1_metrics()
+
         sys_metrics_norm = dict(sys_metrics)
         mem_bytes = sys_metrics_norm.get("memory_used", 0)
         sys_metrics_norm["memory_used"] = float(mem_bytes) / (1024 * 1024) if mem_bytes > 1024 else float(mem_bytes)
@@ -1169,10 +1365,13 @@ def get_latest_focusos_state():
                 p["cpu_percent"] = p.get("cpu", 0.0)
                 p["memory_rss_mb"] = p.get("rss_mb", 0.0)
 
-        scores = evaluate(active_processes, sys_metrics_norm)
-        sm = WorkloadStateManager()
-        state = sm.update(scores, sys_metrics_norm, ml_inference=ml_result)
-        
+        scores = evaluate(
+            active_processes,
+            sys_metrics_norm,
+            persistence_ratios=_fallback_state_manager.get_persistence_ratios(),
+        )
+        state = _fallback_state_manager.update(scores, sys_metrics_norm, ml_inference=ml_result)
+
         return {
             "workload": state["workload"],
             "state": state["state"],
@@ -1208,8 +1407,8 @@ def get_latest_focusos_state():
     }
 
 
-def get_processor_affinity_matrix():
-    """Generates core allocation matrix and live utilization for Performance and Efficiency cores."""
+@_ttl_cache(ttl=1.0)
+def _cached_processor_affinity_matrix(_sim_key: str) -> dict:
     try:
         from collectors.cpu_topology import get_topology
         topo = get_topology()
@@ -1273,18 +1472,23 @@ def get_processor_affinity_matrix():
     }
 
 
-def get_focusos_events():
-    """Returns optimization actions log dynamically from optimization_events table."""
+def get_processor_affinity_matrix():
+    """Generates core allocation matrix and live utilization for Performance and Efficiency cores."""
+    return _cached_processor_affinity_matrix(_get_sim_cache_key())
+
+
+@_ttl_cache(ttl=1.0)
+def _cached_focusos_events(db_path: str) -> list[dict]:
     try:
-        if os.path.exists(DB_PATH):
-            conn = sqlite3.connect(DB_PATH, timeout=2.0)
+        if os.path.exists(db_path):
+            conn = sqlite3.connect(db_path, timeout=2.0)
             df = pd.read_sql(
                 "SELECT timestamp, pid, process_name, workload, action, old_value, new_value, reason, success "
                 "FROM optimization_events ORDER BY rowid DESC LIMIT 20",
                 conn
             )
             conn.close()
-            
+
             if not df.empty:
                 events = []
                 for _, r in df.iterrows():
@@ -1297,10 +1501,10 @@ def get_focusos_events():
                     reason = r["reason"]
                     workload = str(r.get("workload") or "SYSTEM").upper()
                     success = bool(int(r["success"])) if pd.notna(r.get("success")) else True
-                    
+
                     msg = f"{p_name} (PID {pid}): {act} [{old_v} -> {new_v}] — {reason}"
                     evt_type = "PRIO" if "nice" in str(act).lower() else ("RESTORE" if "restore" in str(act).lower() else "SCHED")
-                    
+
                     events.append({
                         "time": ts,
                         "type": evt_type,
@@ -1321,68 +1525,79 @@ def get_focusos_events():
     return []
 
 
+def get_focusos_events():
+    """Returns optimization actions log dynamically from optimization_events table."""
+    return _cached_focusos_events(_resolve_db_path())
+
+
 # =====================================================================
 # SECTION 5: BLACKBOX FLIGHT RECORDER & AI FORENSICS (BLACKBOX)
 # =====================================================================
 
-def get_blackbox_buffer_status():
-    """Fetches rolling buffer storage & retention metrics from blackbox.db."""
+@_ttl_cache(ttl=2.0)
+def _cached_blackbox_buffer_status(bb_db_path: str, retention_min: int) -> dict:
     try:
-        if os.path.exists(BLACKBOX_DB_PATH):
-            conn = sqlite3.connect(BLACKBOX_DB_PATH, timeout=1.0)
+        if os.path.exists(bb_db_path):
+            conn = sqlite3.connect(bb_db_path, timeout=1.0)
             row_count = conn.execute("SELECT count(*) FROM blackbox_telemetry").fetchone()[0]
             oldest_row = conn.execute("SELECT min(timestamp), max(timestamp) FROM blackbox_telemetry").fetchone()
             conn.close()
-            
-            size_kb = round(os.path.getsize(BLACKBOX_DB_PATH) / 1024, 1)
+
+            size_kb = round(os.path.getsize(bb_db_path) / 1024, 1)
             oldest_ts, newest_ts = oldest_row if oldest_row else (None, None)
-            
+
             if oldest_ts and newest_ts:
                 span_min = round((newest_ts - oldest_ts) / 60, 1)
                 span_str = f"{span_min} min span"
             else:
                 span_str = "Collecting..."
-                
+
             return {
                 "exists": True,
                 "row_count": row_count,
                 "size_kb": size_kb,
-                "retention_min": 30,
+                "retention_min": retention_min,
                 "span_str": span_str,
                 "journal_mode": "WAL (Crash-safe)",
                 "status": "BUFFER ACTIVE" if row_count > 0 else "BUFFER INITIALIZING"
             }
     except Exception:
         pass
-        
+
     return {
         "exists": False,
         "row_count": 0,
         "size_kb": 0.0,
-        "retention_min": 30,
+        "retention_min": retention_min,
         "span_str": "Standby",
         "journal_mode": "WAL",
         "status": "STANDBY"
     }
 
 
-def get_blackbox_heartbeat_status():
-    """Fetches real heartbeat & crash status from blackbox.db blackbox_heartbeat table."""
+def get_blackbox_buffer_status():
+    """Fetches rolling buffer storage & retention metrics from blackbox.db."""
+    retention_min = max(1, int(getattr(config, "BLACKBOX_WINDOW_SEC", 1800)) // 60)
+    return _cached_blackbox_buffer_status(_resolve_blackbox_db_path(), retention_min)
+
+
+@_ttl_cache(ttl=2.0)
+def _cached_blackbox_heartbeat_status(bb_db_path: str, telem_db_path: str, crash_gap_sec: float) -> dict:
     try:
-        db_path = BLACKBOX_DB_PATH if os.path.exists(BLACKBOX_DB_PATH) else DB_PATH
+        db_path = bb_db_path if os.path.exists(bb_db_path) else telem_db_path
         if os.path.exists(db_path):
             conn = sqlite3.connect(db_path, timeout=1.0)
             row = conn.execute("SELECT last_beat, graceful_shutdown FROM blackbox_heartbeat WHERE id = 1").fetchone()
             conn.close()
             if row:
                 last_beat, graceful = row
-                gap = round(time.time() - last_beat, 1)
-                is_crash = (graceful == 0 and gap > 15.0)
+                gap = max(0.0, round(time.time() - last_beat, 1))
+                is_crash = (graceful == 0 and gap > crash_gap_sec)
                 return {
                     "last_beat": _parse_timestamp(last_beat),
                     "graceful_shutdown": bool(graceful),
                     "is_crash": is_crash,
-                    "gap_sec": max(0.0, gap),
+                    "gap_sec": gap,
                     "status_label": "UNGRACEFUL CRASH DETECTED" if is_crash else ("CLEAN SHUTDOWN" if graceful else "ACTIVE HEARTBEAT")
                 }
     except Exception:
@@ -1397,111 +1612,18 @@ def get_blackbox_heartbeat_status():
     }
 
 
-def get_blackbox_incident_status(scrub_minutes=0):
-    """Calculates dynamic baseline metrics and active incident counts for BlackBox."""
-    try:
-        conn = get_blackbox_conn()
-        now = time.time()
-        end_time = now + (scrub_minutes * 60)
-        rep = replay(conn, crash_time=end_time, window_minutes=30)
-        conn.close()
-        
-        events = rep.get('events', [])
-        rows_count = rep.get('total_rows', 0)
-        trend_summary = rep.get('trend_summary', 'N/A')
-        has_incidents = len(events) > 0
-        
-        return {
-            "has_incidents": has_incidents,
-            "incident_count": len(events),
-            "trend_summary": trend_summary,
-            "total_rows": rows_count,
-            "status_label": f"{len(events)} INCIDENTS DETECTED" if has_incidents else "ALL BASELINES NOMINAL",
-            "status_color": "#ef4444" if has_incidents else "#00f5c4"
-        }
-    except Exception:
-        return {
-            "has_incidents": False,
-            "incident_count": 0,
-            "trend_summary": "System operating normally within baselines",
-            "total_rows": 0,
-            "status_label": "ALL BASELINES NOMINAL",
-            "status_color": "#00f5c4"
-        }
+def get_blackbox_heartbeat_status():
+    """Fetches real heartbeat & crash status from blackbox.db blackbox_heartbeat table."""
+    crash_gap_sec = float(getattr(config, "BLACKBOX_CRASH_GAP_SEC", 30))
+    return _cached_blackbox_heartbeat_status(
+        _resolve_blackbox_db_path(),
+        _resolve_db_path(),
+        crash_gap_sec,
+    )
 
 
-def get_blackbox_zscore_series(scrub_minutes=0):
-    """Calculates Z-score statistical deviations for CPU & Memory from real SQLite telemetry."""
-    try:
-        target_db = BLACKBOX_DB_PATH if os.path.exists(BLACKBOX_DB_PATH) else DB_PATH
-        if os.path.exists(target_db):
-            table_name = "blackbox_telemetry" if os.path.exists(BLACKBOX_DB_PATH) else "layer1_sys"
-            conn = sqlite3.connect(target_db, timeout=2.0)
-
-            now = time.time()
-            end_time = now + (scrub_minutes * 60)
-
-            # Compute dynamic baseline across the full 30-minute rolling buffer
-            base_df = pd.read_sql(
-                f"SELECT cpu_usage_percent, memory_percent FROM {table_name} "
-                f"ORDER BY id DESC LIMIT 1200",
-                conn,
-            )
-
-            if table_name == "blackbox_telemetry":
-                df = pd.read_sql(
-                    f"SELECT timestamp, cpu_usage_percent, memory_percent FROM {table_name} "
-                    f"WHERE timestamp <= ? ORDER BY timestamp DESC LIMIT 60",
-                    conn,
-                    params=(end_time,),
-                )
-                # When scrubbed to the oldest edge (-30m), show earliest available window
-                if len(df) < 5:
-                    df = pd.read_sql(
-                        f"SELECT timestamp, cpu_usage_percent, memory_percent FROM {table_name} "
-                        f"ORDER BY timestamp ASC LIMIT 60",
-                        conn,
-                    )
-                else:
-                    df = df.iloc[::-1].reset_index(drop=True)
-            else:
-                df = pd.read_sql(
-                    f"SELECT timestamp, cpu_usage_percent, memory_percent FROM {table_name} "
-                    f"ORDER BY id DESC LIMIT 60",
-                    conn,
-                ).iloc[::-1].reset_index(drop=True)
-
-            conn.close()
-
-            if not df.empty and len(df) >= 3:
-                ref_df = base_df if (not base_df.empty and len(base_df) >= 5) else df
-                timestamps = [_parse_timestamp(t) for t in df["timestamp"]]
-                raw_cpu = [round(float(c or 0.0), 1) for c in df["cpu_usage_percent"]]
-                raw_mem = [round(float(m or 0.0), 1) for m in df["memory_percent"]]
-
-                cpu_mean = float(ref_df["cpu_usage_percent"].mean())
-                cpu_std = max(float(ref_df["cpu_usage_percent"].std() or 0.0), 0.5)
-                mem_mean = float(ref_df["memory_percent"].mean())
-                mem_std = max(float(ref_df["memory_percent"].std() or 0.0), 0.2)
-
-                z_scores = [round((val - cpu_mean) / cpu_std, 2) for val in raw_cpu]
-                mem_z_scores = [round((val - mem_mean) / mem_std, 2) for val in raw_mem]
-
-                return {
-                    "timestamps": timestamps,
-                    "z_scores": z_scores,
-                    "mem_z_scores": mem_z_scores,
-                    "raw_cpu": raw_cpu,
-                    "raw_mem": raw_mem,
-                    "max_z": max((abs(z) for z in z_scores + mem_z_scores), default=0.0),
-                    "cpu_baseline": round(cpu_mean, 1),
-                    "mem_baseline": round(mem_mean, 1),
-                }
-    except Exception:
-        pass
-
-    now = time.time() + (scrub_minutes * 60)
-    dummy_ts = [time.strftime("%H:%M:%S", time.localtime(now - (30 - i) * 60)) for i in range(30)]
+def _empty_zscore_series(end_time: float) -> dict:
+    dummy_ts = [time.strftime("%H:%M:%S", time.localtime(end_time - (30 - i) * 60)) for i in range(30)]
     return {
         "timestamps": dummy_ts,
         "z_scores": [0.0] * 30,
@@ -1510,56 +1632,187 @@ def get_blackbox_zscore_series(scrub_minutes=0):
         "raw_mem": [0.0] * 30,
         "max_z": 0.0,
         "cpu_baseline": 0.0,
-        "mem_baseline": 0.0
+        "mem_baseline": 0.0,
     }
+
+
+def _format_zscore_series_from_analytics(analytics: dict | None, end_time: float) -> dict:
+    if not analytics or analytics.get("total_rows", 0) < 3 or not analytics.get("series_raw_ts"):
+        return _empty_zscore_series(end_time)
+    return {
+        "timestamps": [_parse_timestamp(t) for t in analytics["series_raw_ts"]],
+        "z_scores": list(analytics["z_scores"]),
+        "mem_z_scores": list(analytics["mem_z_scores"]),
+        "raw_cpu": list(analytics["raw_cpu"]),
+        "raw_mem": list(analytics["raw_mem"]),
+        "max_z": float(analytics["max_z"]),
+        "cpu_baseline": float(analytics["cpu_baseline"]),
+        "mem_baseline": float(analytics["mem_baseline"]),
+    }
+
+
+@_ttl_cache(ttl=2.0)
+def _cached_blackbox_snapshot(
+    scrub_minutes: int,
+    bb_db_path: str,
+    telem_db_path: str,
+    config_sig: tuple,
+) -> dict:
+    """
+    Computes and caches a unified BlackBox snapshot per 2s tick and `scrub_minutes` offset.
+    Executes `replay()` at most once per TTL window and aligns incident status, forensic
+    event chain, Z-score baselines/series, and AI post-mortem context.
+    """
+    now = time.time()
+    window_minutes = max(1, int(config_sig[0]) // 60)
+    end_time = now + (int(scrub_minutes) * 60)
+    start_time = end_time - (window_minutes * 60)
+
+    default_incident_status = {
+        "has_incidents": False,
+        "incident_count": 0,
+        "trend_summary": "System operating normally within baselines",
+        "total_rows": 0,
+        "status_label": "ALL BASELINES NOMINAL",
+        "status_color": "#00f5c4",
+    }
+
+    if os.path.exists(bb_db_path):
+        conn = None
+        try:
+            conn = get_blackbox_conn(bb_db_path)
+            rep = replay(conn, crash_time=end_time, window_minutes=window_minutes)
+            analytics = (
+                get_last_replay_analytics(end_time, window_minutes)
+                if get_last_replay_analytics is not None
+                else None
+            )
+            if analytics is None and analyze_window_numpy is not None:
+                rows = get_window_rows(conn, start_time, end_time)
+                analytics = analyze_window_numpy(rows)
+        except Exception:
+            rep = None
+            analytics = None
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        if isinstance(rep, dict) and rep:
+            chain = rep.get("chain") if "chain" in rep else rep.get("events", [])
+            chain = list(chain or [])
+            incident_count = len(chain)
+            has_incidents = incident_count > 0
+            rows_count = int(rep.get("total_rows", 0))
+            trend_summary = rep.get("trend_summary", "N/A")
+
+            incident_status = {
+                "has_incidents": has_incidents,
+                "incident_count": incident_count,
+                "trend_summary": trend_summary,
+                "total_rows": rows_count,
+                "status_label": f"{incident_count} INCIDENTS DETECTED" if has_incidents else "ALL BASELINES NOMINAL",
+                "status_color": "#ef4444" if has_incidents else "#00f5c4",
+            }
+
+            forensic_chain = []
+            for ev in chain:
+                sev = ev.get("severity", "medium")
+                ev_type = ev.get("type", "incident")
+                color = "#ef4444" if sev == "high" else "#03ef55"
+                level = "CRIT" if sev == "high" else "EVENT"
+                forensic_chain.append({
+                    "time": ev.get("time", "??:??"),
+                    "level": level,
+                    "color": color,
+                    "type": ev_type,
+                    "msg": ev.get("detail", "Anomaly event detected"),
+                    "severity": sev,
+                })
+
+            zscore_series = _format_zscore_series_from_analytics(analytics, end_time)
+            return {
+                "exists": True,
+                "end_time": end_time,
+                "replay": rep,
+                "incident_status": incident_status,
+                "forensic_chain": forensic_chain,
+                "zscore_series": zscore_series,
+            }
+
+    # Fallback Z-score series from layer1_sys only when blackbox.db does not exist
+    zscore_series = _empty_zscore_series(end_time)
+    if not os.path.exists(bb_db_path) and os.path.exists(telem_db_path) and analyze_window_numpy is not None:
+        try:
+            conn = sqlite3.connect(telem_db_path, timeout=2.0)
+            cur = conn.execute(
+                "SELECT timestamp, cpu_usage_percent, memory_percent, swap_percent "
+                "FROM layer1_sys ORDER BY id DESC LIMIT 1800"
+            )
+            cols = [d[0] for d in cur.description]
+            raw_rows = [dict(zip(cols, r)) for r in cur.fetchall()][::-1]
+            conn.close()
+            filtered = []
+            for r in raw_rows:
+                ep = to_utc_epoch(r.get("timestamp"))
+                if ep is not None and start_time <= ep <= end_time:
+                    r_copy = dict(r)
+                    r_copy["timestamp"] = ep
+                    filtered.append(r_copy)
+            if len(filtered) >= 3:
+                zscore_series = _format_zscore_series_from_analytics(analyze_window_numpy(filtered), end_time)
+        except Exception:
+            pass
+
+    return {
+        "exists": False,
+        "end_time": end_time,
+        "replay": None,
+        "incident_status": default_incident_status,
+        "forensic_chain": [],
+        "zscore_series": zscore_series,
+    }
+
+
+def _get_blackbox_snapshot(scrub_minutes: int = 0) -> dict:
+    return _cached_blackbox_snapshot(
+        int(scrub_minutes),
+        _resolve_blackbox_db_path(),
+        _resolve_db_path(),
+        _blackbox_config_signature(),
+    )
+
+
+def get_blackbox_incident_status(scrub_minutes=0):
+    """Calculates dynamic baseline metrics and deduplicated incident counts for BlackBox."""
+    return _get_blackbox_snapshot(scrub_minutes)["incident_status"]
+
+
+def get_blackbox_zscore_series(scrub_minutes=0):
+    """Calculates Z-score statistical deviations for CPU & Memory from shared BlackBox window."""
+    return _get_blackbox_snapshot(scrub_minutes)["zscore_series"]
 
 
 def get_forensic_event_chain(scrub_minutes=0):
     """Generates real forensic event chain using BlackBox replay causal detection."""
-    events = []
-    try:
-        if os.path.exists(BLACKBOX_DB_PATH):
-            conn = get_blackbox_conn()
-            now = time.time()
-            end_time = now + (scrub_minutes * 60)
-            rep = replay(conn, crash_time=end_time, window_minutes=30)
-            conn.close()
-            
-            raw_events = rep.get('chain') or rep.get('events') or []
-            for ev in raw_events:
-                sev = ev.get('severity', 'medium')
-                ev_type = ev.get('type', 'incident')
-                color = "#ef4444" if sev == "high" else "#03ef55"
-                level = "CRIT" if sev == "high" else "EVENT"
-                events.append({
-                    "time": ev.get('time', '??:??'),
-                    "level": level,
-                    "color": color,
-                    "type": ev_type,
-                    "msg": ev.get('detail', 'Anomaly event detected'),
-                    "severity": sev
-                })
-            if events:
-                return events
-    except Exception:
-        pass
-
-    return []
+    return _get_blackbox_snapshot(scrub_minutes)["forensic_chain"]
 
 
 def format_ai_response_to_html(md_text: str) -> str:
     """Converts LLM markdown output into beautifully structured HTML for the terminal container."""
     if not md_text:
         return "<p style='color:#64748b;'>No AI analysis available.</p>"
-    
+
     text = md_text.strip()
     text = re.sub(r"\*\*(.*?)\*\*", r"<strong>\1</strong>", text)
-    
+
     lines = text.split("\n")
     formatted_chunks = []
     in_list = False
     list_type = "ul"
-    
+
     for line in lines:
         stripped = line.strip()
         if not stripped:
@@ -1567,10 +1820,10 @@ def format_ai_response_to_html(md_text: str) -> str:
                 formatted_chunks.append(f"</{list_type}>")
                 in_list = False
             continue
-        
+
         is_header = False
         header_title = ""
-        
+
         if stripped.startswith("###"):
             header_title = stripped.lstrip("#").strip()
             is_header = True
@@ -1580,7 +1833,7 @@ def format_ai_response_to_html(md_text: str) -> str:
                     header_title = kw
                     is_header = True
                     break
-        
+
         if is_header:
             if in_list:
                 formatted_chunks.append(f"</{list_type}>")
@@ -1588,7 +1841,7 @@ def format_ai_response_to_html(md_text: str) -> str:
             clean_title = re.sub(r"^(⚡|🔍|🎯|💡|⚠️|📌|\*|:)*\s*", "", header_title).strip()
             formatted_chunks.append(f"<h4 style='color:#00f5c4; font-size:13px; font-weight:800; font-family:\"JetBrains Mono\", monospace; text-transform:uppercase; letter-spacing:1px; margin-top:14px; margin-bottom:6px; border-bottom:1px solid rgba(0, 245, 196, 0.15); padding-bottom:4px;'>{clean_title}</h4>")
             continue
-            
+
         if stripped.startswith("- ") or stripped.startswith("* "):
             if not in_list:
                 list_type = "ul"
@@ -1610,32 +1863,32 @@ def format_ai_response_to_html(md_text: str) -> str:
             clean_p = re.sub(r"^(⚡|🔍|🎯|💡|⚠️|📌)\s*", "", stripped)
             if clean_p:
                 formatted_chunks.append(f"<p style='margin-bottom:8px; line-height:1.6;'>{clean_p}</p>")
-                
+
     if in_list:
         formatted_chunks.append(f"</{list_type}>")
-        
+
     return "".join(formatted_chunks)
 
 
 def get_ai_post_mortem(user_query=None, scrub_minutes=0):
     """Generates real-time AI post-mortem report using Groq / LLM query engine,
-    falling back to local deterministic analysis if API key is not configured."""
-    conn = None
+    reusing the shared cached BlackBox replay snapshot without a second replay() call."""
     try:
-        conn = get_blackbox_conn()
-        now = time.time()
-        target_time = now + (scrub_minutes * 60)
-        context = build_llm_context(conn, crash_time=target_time)
-        rep = replay(conn, crash_time=target_time, window_minutes=30)
-        
+        snap = _get_blackbox_snapshot(scrub_minutes)
+        rep = snap.get("replay")
+        if rep is None:
+            raise RuntimeError("BlackBox database snapshot unavailable")
+
+        target_time = rep.get("crash_time", snap.get("end_time", time.time()))
+        context = build_llm_context(None, crash_time=target_time, replay_result=rep)
+
         groq_key = os.environ.get("GROQ_API_KEY")
         try:
-            from config import GROQ_API_KEY as CFG_GROQ_KEY
             if not groq_key:
-                groq_key = CFG_GROQ_KEY
+                groq_key = getattr(config, "GROQ_API_KEY", "")
         except Exception:
             pass
-            
+
         groq_model = os.environ.get("GROQ_MODEL") or getattr(config, "GROQ_MODEL", "llama-3.3-70b-versatile")
 
         if groq_key and groq_key != "your_groq_api_key_here" and len(groq_key) > 10:
@@ -1651,25 +1904,27 @@ def get_ai_post_mortem(user_query=None, scrub_minutes=0):
             if ai_resp:
                 return ai_resp
 
-        # Deterministic local report from replay engine
-        trend_str = rep.get('trend_summary', 'N/A')
-        event_count = len(rep.get('events', []))
-        
+        # Deterministic local report from shared replay engine
+        trend_str = rep.get("trend_summary", "N/A")
+        chain = rep.get("chain") if "chain" in rep else rep.get("events", [])
+        event_count = len(chain or [])
+        z_thresh = float(getattr(config, "BLACKBOX_Z_THRESHOLD", 2.8))
+
         trend_clean = re.sub(r'(\d+\.\d{2})\d+', r'\1', str(trend_str))
         trend_parts = [p.strip() for p in trend_clean.split('|') if p.strip()]
         trend_bullets = "\n".join(
             f"- **{p.split(':')[0].strip()}**: {p.split(':', 1)[1].strip()}" if ":" in p else f"- {p}"
             for p in trend_parts
         )
-        
+
         summary = (
             f"Incident scan detected {event_count} significant event(s) in the 30-minute window."
             if event_count > 0
             else "System parameters remained within steady-state dynamic baselines during this window."
         )
-        
-        obs_block = f"{trend_bullets}\n- **Telemetry Window**: {rep.get('total_rows', 0)} data samples evaluated\n- **Anomaly Threshold**: Dynamic Z-score active (σ > 2.0)"
-        
+
+        obs_block = f"{trend_bullets}\n- **Telemetry Window**: {rep.get('total_rows', 0)} data samples evaluated\n- **Anomaly Threshold**: Dynamic Z-score active (σ > {z_thresh})"
+
         return f"""### Executive Summary
 {summary}
 
@@ -1691,10 +1946,4 @@ System operating normally with active real-time telemetry streaming.
 
 ### Recommendations
 - **BlackBox Active**: 30-minute rolling buffer and crash sentinel operational.
-- **Alert Thresholds**: Monitoring memory spikes above 85%."""
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+- **Alert Thresholds**: Monitoring memory spikes above {int(getattr(config, 'BLACKBOX_MEM_CRITICAL', 90))}%."""
