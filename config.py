@@ -26,6 +26,16 @@ OS_DOCTOR_ROLLING_MIN_TICKS = 5
 OS_DOCTOR_ROLLING_WARMUP_TICKS = 20
 OS_DOCTOR_ROLLING_MAX_BLEND = 0.80
 
+# Persistent host feature reservoir & rate-limited background refit settings
+OS_DOCTOR_RESERVOIR_CAP = 1024
+OS_DOCTOR_REFIT_MIN_ROWS = 256
+OS_DOCTOR_REFIT_COOLDOWN_SEC = 1800.0
+OS_DOCTOR_REFIT_MIN_NEW_ROWS = 64
+
+# Stateful multi-tick kernel guardrail persistence & DVFS thermal cooldown
+OS_DOCTOR_GUARDRAIL_PERSISTENCE_TICKS = 3
+OS_DOCTOR_GUARDRAIL_DVFS_THERMAL_COOLDOWN = 3
+
 # Workload-specific baselines.
 # Integer ID -> { name, table, model_path, scaler_path }
 # 0 = Idle, 1 = Browsing, 2 = Coding, 3 = Gaming
