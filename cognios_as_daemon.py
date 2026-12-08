@@ -23,10 +23,11 @@ from db import (
 import db
 from collectors.layer1_system import collect_layer1_metrics
 from collectors.layer2_process import collect_layer2_metrics
+from collectors.process_monitor import get_process_monitor, get_process_publisher
 from config import DB_PATH
 import config
 from logging_utils import get_layer_logger
-from notifier import run_notifier, update_metrics, notify, notify_critical
+from notifier import run_notifier, update_metrics, get_latest_metrics, notify, notify_critical
 
 from blackbox.recorder import get_blackbox_conn, create_blackbox_table, write_telemetry
 from blackbox.heartbeat import (
@@ -60,7 +61,7 @@ def _humanize_duration(seconds):
     return parts[0] if parts else "0 seconds"
 
 
-def run_layer1_loop(stop_event):
+def run_layer1_loop(stop_event, publisher=None):
     logger = get_layer_logger("layer1")
     logger.info(f"Starting Layer 1 collection. Saving metrics to '{DB_PATH}' every 1 second.")
 
@@ -98,9 +99,14 @@ def run_layer1_loop(stop_event):
 
     try:
         while not stop_event.is_set():
+            cycle_start = time.monotonic()
             tick += 1
             try:
-                metrics = collect_layer1_metrics()
+                if publisher is not None:
+                    snap = publisher.get_latest_snapshot(max_age_sec=5.0)
+                    metrics = collect_layer1_metrics(process_snapshot=snap)
+                else:
+                    metrics = collect_layer1_metrics()
 
                 # --- Write to permanent DB (cognios_telemetry.db) ---
                 write_layer1(
@@ -160,7 +166,8 @@ def run_layer1_loop(stop_event):
             except Exception as e:
                 logger.error(f"Error collecting or writing metrics: {e}")
 
-            time.sleep(1)
+            elapsed = time.monotonic() - cycle_start
+            stop_event.wait(timeout=max(0.0, 1.0 - elapsed))
 
     finally:
         logger.info("Stopping Layer 1 collection. Shutting down gracefully...")
@@ -168,19 +175,35 @@ def run_layer1_loop(stop_event):
         conn.close()
         bb_conn.close()
 
-def run_layer2_loop(stop_event, retry_delay: float = 5.0):
+def run_layer2_loop(stop_event, retry_delay: float = 5.0, publisher=None, poll_interval: float = 5.0):
     logger = get_layer_logger("layer2")
     conn = None
     baselines = {}
     logger.info("Starting Layer 2 collection.")
     try:
         while not stop_event.is_set():
+            active_pub = publisher
+            if active_pub is None:
+                global_pub = get_process_publisher()
+                if global_pub.is_running():
+                    active_pub = global_pub
+
+            if active_pub is not None:
+                if stop_event.wait(timeout=poll_interval):
+                    break
+
             try:
                 if conn is None:
                     conn = create_layer2_connection()
                     init_layer2_db(conn)
 
-                top_cpu, top_mem, baselines = collect_layer2_metrics(baselines)
+                if publisher is not None:
+                    top_cpu, top_mem, baselines = collect_layer2_metrics(
+                        baselines,
+                        publisher=publisher,
+                    )
+                else:
+                    top_cpu, top_mem, baselines = collect_layer2_metrics(baselines)
                 write_layer2(conn, top_cpu, top_mem)
                 top_cpu_desc = (
                     f"{top_cpu[0]['name']} score={top_cpu[0]['cpu_score']}"
@@ -215,7 +238,7 @@ def run_layer2_loop(stop_event, retry_delay: float = 5.0):
         logger.info("Layer 2 thread exited.")
 
 
-def run_rule_engine_loop(stop_event):
+def run_rule_engine_loop(stop_event, publisher=None, eval_interval: float = 2.0):
     logger = get_layer_logger("focusos")
     logger.info("Starting FocusOS Deterministic Rule Engine loop.")
     
@@ -227,9 +250,19 @@ def run_rule_engine_loop(stop_event):
         db.init_workload_events_table(conn)
         db.init_optimization_events_table(conn)
 
-        baselines = {}
-
         while not stop_event.is_set():
+            active_pub = publisher
+            if active_pub is None:
+                global_pub = get_process_publisher()
+                if global_pub.is_running() or global_pub.has_snapshot(max_age_sec=5.0):
+                    active_pub = global_pub
+
+            if active_pub is not None and active_pub.is_running() and active_pub.delta_tick_count == 0:
+                active_pub.wait_for_delta_tick(stop_event, timeout=1.5)
+                if stop_event.is_set():
+                    break
+
+            cycle_start = time.monotonic()
             try:
                 contention_threshold = float(getattr(config, "RULE_SYSTEM_CPU_CONTENTION", 35.0))
                 # If synthetic simulation mode is active, do not overwrite simulated workload state
@@ -243,26 +276,30 @@ def run_rule_engine_loop(stop_event):
                     except Exception:
                         pass
 
-                # Sample active processes via layer 2 collector (broader sample window)
-                top_cpu, top_mem, baselines = collect_layer2_metrics(baselines, top_n=20)
-                # Normalize field names and deduplicate processes appearing in both top_cpu and top_mem
-                seen_pids = set()
-                active_processes = []
-                for p in (top_cpu + top_mem):
-                    pid = p.get("pid")
-                    if pid is not None and pid in seen_pids:
-                        continue
-                    if pid is not None:
-                        seen_pids.add(pid)
-                    active_processes.append({
-                        "pid": pid,
-                        "name": p.get("name", ""),
-                        "cpu_percent": float(p.get("cpu_peak") or p.get("cpu_percent") or 0.0),
-                        "memory_rss_mb": float(p.get("ram_peak") or p.get("memory_rss_mb") or 0.0),
-                    })
+                # Read active processes from shared 1 Hz publisher snapshot (or non-blocking ProcessMonitor fallback)
+                if active_pub is not None:
+                    active_processes = active_pub.get_focusos_processes(top_n=20)
+                else:
+                    sampled = get_process_monitor().sample(top_n=20, min_interval_sec=0.1)
+                    active_processes = [
+                        {
+                            "pid": p.get("pid"),
+                            "name": p.get("name", ""),
+                            "cpu_percent": float(p.get("cpu_percent") or p.get("cpu") or 0.0),
+                            "memory_rss_mb": float(p.get("memory_rss_mb") or p.get("rss_mb") or 0.0),
+                        }
+                        for p in sampled
+                    ]
 
-                # Get latest system metrics snapshot
-                sys_metrics = collect_layer1_metrics()
+                # Read fresh shared Layer 1 system metrics when available, else sample once
+                sys_metrics = get_latest_metrics(max_age_sec=5.0)
+                if sys_metrics is None:
+                    if active_pub is not None:
+                        sys_metrics = collect_layer1_metrics(
+                            process_snapshot=active_pub.get_latest_snapshot(max_age_sec=5.0)
+                        )
+                    else:
+                        sys_metrics = collect_layer1_metrics()
                 now = time.time()
 
                 # memory_used comes in bytes from layer1 — convert to MB for attribution math
@@ -337,7 +374,8 @@ def run_rule_engine_loop(stop_event):
             except Exception as e:
                 logger.error(f"Error in Rule Engine loop: {e}")
 
-            stop_event.wait(timeout=2)
+            elapsed = time.monotonic() - cycle_start
+            stop_event.wait(timeout=max(0.0, eval_interval - elapsed))
 
     except Exception as e:
         logger.error(f"Fatal error initializing Rule Engine loop: {e}")
@@ -376,9 +414,12 @@ def run_daemon():
 
     notify("CogniOS", "CogniOS started")
 
-    t1 = threading.Thread(target=run_layer1_loop, args=(stop_event,), daemon=True)
-    t2 = threading.Thread(target=run_layer2_loop, args=(stop_event,), daemon=True)
-    t3 = threading.Thread(target=run_rule_engine_loop, args=(stop_event,), daemon=True)
+    publisher = get_process_publisher()
+    publisher.start(stop_event)
+
+    t1 = threading.Thread(target=run_layer1_loop, args=(stop_event, publisher), daemon=True)
+    t2 = threading.Thread(target=run_layer2_loop, args=(stop_event, 5.0, publisher), daemon=True)
+    t3 = threading.Thread(target=run_rule_engine_loop, args=(stop_event, publisher), daemon=True)
     t4 = threading.Thread(target=flag_anomaly, args=(_get_workload_for_doctor,), daemon=True)
     t5 = threading.Thread(target=run_llm_daemon, daemon=True)
     t6 = threading.Thread(target=run_notifier, args=(stop_event,), daemon=True)
@@ -395,10 +436,12 @@ def run_daemon():
             time.sleep(1)
     except KeyboardInterrupt:
         stop_event.set()
+        publisher.stop(timeout=2)
         t1.join(timeout=2)
         t2.join(timeout=2)
         t3.join(timeout=2)
     finally:
+        publisher.stop(timeout=2)
         if os.path.exists(pid_file):
             try:
                 os.remove(pid_file)
