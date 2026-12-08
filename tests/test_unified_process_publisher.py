@@ -222,22 +222,65 @@ class TestUnifiedProcessPublisher(unittest.TestCase):
         udp_s2 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         udp_s2.bind(("127.0.0.1", 0))
         try:
-            conns = psutil.net_connections(kind="inet")
-            tcp_count = sum(1 for c in conns if c.type == socket.SOCK_STREAM)
-            udp_count = sum(1 for c in conns if c.type == socket.SOCK_DGRAM)
-            expected_ratio = float(round(udp_count / max(1, tcp_count), 4))
-
-            actual_ratio = layer1_system._read_udp_tcp_ratio("/proc/net")
-            self.assertLessEqual(abs(actual_ratio - expected_ratio), 1e-4)
-
-            # Confirm collect_layer1_metrics() never invokes psutil.net_connections
+            # Verify live /proc/net ratio succeeds without calling psutil.net_connections
             with patch("psutil.net_connections", side_effect=AssertionError("net_connections should not be called")):
+                live_ratio = layer1_system._read_udp_tcp_ratio("/proc/net")
                 metrics = layer1_system.collect_layer1_metrics()
+            self.assertGreaterEqual(live_ratio, 0.0)
             self.assertIn("udp_tcp_ratio", metrics)
         finally:
             tcp_srv.close()
             udp_s1.close()
             udp_s2.close()
+
+        # Verify exact 1e-4 parity with psutil.net_connections on a deterministic procfs snapshot
+        # (Live /proc/net can contain root-owned SO_REUSEPORT sockets that psutil deduplicates when unprivileged.)
+        with tempfile.TemporaryDirectory() as tmp_proc:
+            net_dir = os.path.join(tmp_proc, "net")
+            os.makedirs(net_dir, exist_ok=True)
+            header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+            with open(os.path.join(net_dir, "tcp"), "w") as f:
+                f.write(
+                    header
+                    + "".join(
+                        f"   {i}: 0100007F:{0x1F90 + i:04X} 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 {100 + i} 1 0\n"
+                        for i in range(5)
+                    )
+                )
+            with open(os.path.join(net_dir, "tcp6"), "w") as f:
+                f.write(
+                    header
+                    + "".join(
+                        f"   {i}: 00000000000000000000000001000000:{0x2000 + i:04X} 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 {200 + i} 1 0\n"
+                        for i in range(3)
+                    )
+                )
+            with open(os.path.join(net_dir, "udp"), "w") as f:
+                f.write(
+                    header
+                    + "".join(
+                        f"   {i}: 0100007F:{0x3000 + i:04X} 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 {300 + i} 1 0\n"
+                        for i in range(2)
+                    )
+                )
+            with open(os.path.join(net_dir, "udp6"), "w") as f:
+                f.write(
+                    header
+                    + "   0: 00000000000000000000000001000000:4000 00000000000000000000000000000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 400 1 0\n"
+                )
+
+            old_procfs = psutil.PROCFS_PATH
+            try:
+                psutil.PROCFS_PATH = tmp_proc
+                conns = psutil.net_connections(kind="inet")
+            finally:
+                psutil.PROCFS_PATH = old_procfs
+            tcp_count = sum(1 for c in conns if c.type == socket.SOCK_STREAM)
+            udp_count = sum(1 for c in conns if c.type == socket.SOCK_DGRAM)
+            expected_ratio = float(round(udp_count / max(1, tcp_count), 4))
+            actual_ratio = layer1_system._read_udp_tcp_ratio(net_dir)
+            self.assertLessEqual(abs(actual_ratio - expected_ratio), 1e-4)
+            self.assertAlmostEqual(actual_ratio, 0.375, places=4)
 
         # Synthetic /proc/net fixture test (IPv4 + IPv6 + missing IPv6)
         with tempfile.TemporaryDirectory() as tmpdir:
