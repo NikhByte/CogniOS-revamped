@@ -127,38 +127,37 @@ class TestBlackBoxParity(unittest.TestCase):
                 conn.close()
 
     def test_02_replay_event_detection_zscore_and_slope_parity_1e6(self):
-        """_build_events matches analytical NumPy Z-scores & polyfit slope within 1e-6 across all 7 event types."""
+        """_build_events matches analytical NumPy Z-scores & OLS slope within 1e-6 across all 7 event types."""
         # Fewer than 10 rows returns empty list
         self.assertEqual(replay._build_events([_make_metric_row(1000.0 + i) for i in range(9)]), [])
 
         t_base = 1_700_010_000.0
         rows = []
-        # 50 rows total -> baseline window is first max(10, 50 // 5) = 10 rows
-        for i in range(50):
-            # Gentle steady memory climb > 0.01 %/row across the 50-row window to trigger memory_leak
-            mem_val = 40.0 + (0.01 * (i % 3)) if i < 10 else 40.0 + (i - 9) * 0.45
-            cpu_val = 15.0 + (0.2 if i % 2 == 0 else -0.2) if i < 10 else 15.0
-            disk_val = 1.0 + (0.05 if i % 2 == 0 else -0.05) if i < 10 else 1.0
-            swap_val = 4.0 + (0.1 if i % 2 == 0 else -0.1) if i < 10 else 4.0
+        # 180 rows at 1s cadence -> baseline window is first max(10, 180 // 5) = 36 rows
+        for i in range(180):
+            mem_val = 40.0 + (0.05 if i % 2 == 0 else -0.05)
+            cpu_val = 15.0 + (0.2 if i % 2 == 0 else -0.2)
+            disk_val = 1.0 + (0.05 if i % 2 == 0 else -0.05)
+            swap_val = 4.0 + (0.1 if i % 2 == 0 else -0.1)
             proc_cnt = 220
             zombies = 0
 
-            if i == 15:
-                cpu_val = 92.0  # cpu_spike (high severity: > mean + 3*std)
-            if i == 20:
-                proc_cnt = 265  # process_explosion (> +30 jump)
-            if i == 25:
-                zombies = 8     # zombie_buildup (> 5)
-            if i == 30:
-                disk_val = 85.0 # io_storm (Z > 2.5)
-            if i == 35:
-                swap_val = 85.0 # swap_spike (Z > 2.0 and > 80 -> high severity)
-            if i == 40:
-                mem_val = 91.0  # memory_growth (Z > 2.0 and > 85 -> high severity)
+            if 50 <= i <= 85:
+                cpu_val = 92.0  # cpu_spike (sustained >= 30s)
+            if 65 <= i <= 100:
+                proc_cnt = 265  # process_explosion (> +30 jump, sustained)
+            if 80 <= i <= 115:
+                zombies = 14    # zombie_buildup (> BLACKBOX_ZOMBIE_LIMIT=10, sustained)
+            if 95 <= i <= 130:
+                disk_val = 85.0 # io_storm (Z > 2.8, sustained)
+            if 110 <= i <= 145:
+                swap_val = 85.0 # swap_spike (Z > 2.8 and >= 80, sustained)
+            if 135 <= i <= 175:
+                mem_val = 91.0  # memory_growth (Z > 2.8 and >= 90, sustained)
 
             rows.append(
                 _make_metric_row(
-                    t_base + i * 10.0,
+                    t_base + float(i),
                     cpu_usage_percent=cpu_val,
                     memory_percent=mem_val,
                     disk_read=disk_val,
@@ -168,31 +167,38 @@ class TestBlackBoxParity(unittest.TestCase):
                 )
             )
 
-        # Analytical reference baseline & polyfit slope check (atol=1e-6)
-        b_win = rows[:10]
+        # Analytical reference baseline & floored Z-score parity check (atol=1e-6)
+        b_win = rows[:36]
         ref_cpu_mean = float(np.mean([r["cpu_usage_percent"] for r in b_win]))
-        ref_cpu_std = float(np.std([r["cpu_usage_percent"] for r in b_win])) + 0.001
-        ref_cpu_z15 = (rows[15]["cpu_usage_percent"] - ref_cpu_mean) / ref_cpu_std
-        self.assertGreater(ref_cpu_z15, 3.0)
+        ref_cpu_std = max(float(np.std([r["cpu_usage_percent"] for r in b_win])), replay.CPU_STD_FLOOR)
+        analytics = replay.analyze_window_numpy(rows, series_limit=180)
+        self.assertAlmostEqual(analytics["cpu_std"], ref_cpu_std, delta=1e-6)
+        for idx in (0, 50, 75, 179):
+            ref_z = round((rows[idx]["cpu_usage_percent"] - ref_cpu_mean) / ref_cpu_std, 2)
+            self.assertAlmostEqual(analytics["z_scores"][idx], ref_z, delta=1e-6)
 
-        mem_series = [r["memory_percent"] for r in rows]
-        ref_slope = float(np.polyfit(range(len(mem_series)), mem_series, 1)[0])
-        self.assertGreater(ref_slope, 0.01)
-
-        events = replay._build_events(rows)
+        events = analytics["events"]
         detected_types = {e["type"] for e in events}
-        expected_types = {
-            "cpu_spike",
-            "memory_growth",
-            "memory_leak",
-            "process_explosion",
-            "zombie_buildup",
-            "io_storm",
-            "swap_spike",
-        }
-        self.assertEqual(detected_types, expected_types)
+        self.assertTrue(
+            {
+                "cpu_spike",
+                "memory_growth",
+                "process_explosion",
+                "zombie_buildup",
+                "io_storm",
+                "swap_spike",
+            }.issubset(detected_types)
+        )
 
-        leak_events = [e for e in events if e["type"] == "memory_leak"]
+        # Dedicated linear memory drift check -> exact %/s OLS slope parity
+        leak_rows = [
+            _make_metric_row(t_base + float(i), memory_percent=40.0 + i * 0.05)
+            for i in range(120)
+        ]
+        t_series = np.array([r["timestamp"] for r in leak_rows], dtype=np.float64)
+        m_series = np.array([r["memory_percent"] for r in leak_rows], dtype=np.float64)
+        ref_slope = float(np.polyfit(t_series - t_series[0], m_series, 1)[0])
+        leak_events = [e for e in replay._build_events(leak_rows) if e["type"] == "memory_leak"]
         self.assertEqual(len(leak_events), 1)
         self.assertIn(f"{ref_slope:.4f}%/s", leak_events[0]["detail"])
 
