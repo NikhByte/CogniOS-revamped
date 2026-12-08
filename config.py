@@ -7,6 +7,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "cognios_telemetry.db")
 SLIDING_WIND_N = 30
 AUTO_REFRESH = 2  # seconds between dashboard refreshes
+TELEMETRY_RETENTION_SEC = 86400  # 24-hour rolling retention for layer1_sys and layer2_proc
+TELEMETRY_PRUNE_INTERVAL_SEC = 60  # Run telemetry retention cleanup once every 60 seconds
 
 
 # OS Doctor Config
