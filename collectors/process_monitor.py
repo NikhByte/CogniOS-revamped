@@ -540,6 +540,9 @@ class ProcessSnapshotPublisher:
             self._stop_event = stop_event if stop_event is not None else threading.Event()
             if self._latest_mono == 0.0 or (time.monotonic() - self._latest_mono) > 5.0:
                 self._tracked.clear()
+                if self._rust_scanner is not None:
+                    self._rust_scanner.reset()
+                self._using_rust_backend = False
                 self._latest_snapshot = None
                 self._tick_seq = 0
                 self._delta_tick_count = 0
