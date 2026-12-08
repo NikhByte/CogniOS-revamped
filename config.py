@@ -34,25 +34,25 @@ WORKLOADS = {
         "name": "idle",
         "table": "os_doctor_train_i",
         "model_path": os.path.join(OS_DOCTOR_MODELS_DIR, "iso_forest_idle.joblib"),
-        "scaler_path": os.path.join(OS_DOCTOR_MODELS_DIR, "scaler_idle.joblib"),
+        "scaler_path": os.path.join(OS_DOCTOR_MODELS_DIR, "scaler_idle.json"),
     },
     1: {
         "name": "browsing",
         "table": "os_doctor_train_b",
         "model_path": os.path.join(OS_DOCTOR_MODELS_DIR, "iso_forest_browsing.joblib"),
-        "scaler_path": os.path.join(OS_DOCTOR_MODELS_DIR, "scaler_browsing.joblib"),
+        "scaler_path": os.path.join(OS_DOCTOR_MODELS_DIR, "scaler_browsing.json"),
     },
     2: {
         "name": "coding",
         "table": "os_doctor_train_c",
         "model_path": os.path.join(OS_DOCTOR_MODELS_DIR, "iso_forest_coding.joblib"),
-        "scaler_path": os.path.join(OS_DOCTOR_MODELS_DIR, "scaler_coding.joblib"),
+        "scaler_path": os.path.join(OS_DOCTOR_MODELS_DIR, "scaler_coding.json"),
     },
     3: {
         "name": "gaming",
         "table": "os_doctor_train_g",
         "model_path": os.path.join(OS_DOCTOR_MODELS_DIR, "iso_forest_gaming.joblib"),
-        "scaler_path": os.path.join(OS_DOCTOR_MODELS_DIR, "scaler_gaming.joblib"),
+        "scaler_path": os.path.join(OS_DOCTOR_MODELS_DIR, "scaler_gaming.json"),
     },
 }
 

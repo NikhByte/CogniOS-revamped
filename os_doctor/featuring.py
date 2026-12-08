@@ -10,10 +10,6 @@ import time
 import numpy as np
 import pandas as pd
 
-#scaling
-from sklearn.preprocessing import RobustScaler
-import joblib
-
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # single source of truth for where the fitted scaler lives (absolute path)
 from config import DB_PATH
@@ -595,13 +591,143 @@ def build_unified_vector(sys_vec, proc_vec, max_proc_lag_sec=MAX_PROC_LAG_SEC):
 # Metadata (PID, PPID, process name) is never touched — it was already stripped out by build_unified_vector() before this stage runs.
 
 
-def fit_and_save_scaler(ml_features_df, scaler_path):
+SCALER_SCHEMA_VERSION = 1
+SCALER_FORMAT = "cognios.os_doctor.robust_scaler"
+
+
+class JsonRobustScaler:
+    """
+    Portable JSON-backed RobustScaler replacement (pure NumPy, zero pickle/joblib dependency).
+
+    Persists feature medians (`center_`), IQRs (`scale_`), ordered `feature_names_in_`,
+    and IsolationForest `threshold_` / `offset_` metadata in a versioned JSON artifact.
+    """
+
+    def __init__(
+        self,
+        center: list[float],
+        scale: list[float],
+        feature_names: list[str] | None = None,
+        *,
+        threshold: float = 0.0,
+        offset: float = 0.0,
+    ):
+        names = list(feature_names) if feature_names is not None else list(ML_FEATURES)
+        self.center_ = np.asarray(center, dtype=np.float64)
+        raw_scale = np.asarray(scale, dtype=np.float64)
+        self.scale_ = np.where(raw_scale == 0.0, 1.0, raw_scale)
+        self.n_features_in_ = int(len(self.center_))
+        if len(self.scale_) != self.n_features_in_:
+            raise ValueError(
+                f"RobustScaler scale length ({len(self.scale_)}) != center length ({self.n_features_in_})."
+            )
+        if len(names) != self.n_features_in_:
+            raise ValueError(
+                f"RobustScaler feature_names length ({len(names)}) != center length ({self.n_features_in_})."
+            )
+        self.feature_names_in_ = np.asarray([str(f) for f in names], dtype=object)
+        self.threshold_ = float(threshold)
+        self.offset_ = float(offset)
+
+    def transform(self, X) -> np.ndarray:
+        arr = X.to_numpy(dtype=np.float64) if hasattr(X, "to_numpy") else np.asarray(X, dtype=np.float64)
+        if arr.shape[-1] != self.n_features_in_:
+            raise ValueError(
+                f"Input has {arr.shape[-1]} features, expected {self.n_features_in_}."
+            )
+        safe_scale = np.where(self.scale_ == 0.0, 1.0, self.scale_)
+        return (arr - self.center_) / safe_scale
+
+    def to_dict(self) -> dict:
+        return {
+            "schema_version": SCALER_SCHEMA_VERSION,
+            "format": SCALER_FORMAT,
+            "type": "RobustScaler",
+            "n_features_in": self.n_features_in_,
+            "feature_names": [str(f) for f in self.feature_names_in_],
+            "center": [float(v) for v in self.center_],
+            "scale": [float(v) for v in self.scale_],
+            "threshold": float(self.threshold_),
+            "offset": float(self.offset_),
+        }
+
+    def save_json(self, scaler_path: str) -> None:
+        parent = os.path.dirname(scaler_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(scaler_path, "w", encoding="utf-8") as fh:
+            json.dump(self.to_dict(), fh, indent=2)
+
+    @classmethod
+    def from_sklearn(
+        cls,
+        scaler,
+        feature_names: list[str] | None = None,
+        *,
+        threshold: float = 0.0,
+        offset: float = 0.0,
+    ) -> "JsonRobustScaler":
+        names = (
+            list(feature_names)
+            if feature_names is not None
+            else (
+                [str(f) for f in scaler.feature_names_in_]
+                if hasattr(scaler, "feature_names_in_")
+                else list(ML_FEATURES)
+            )
+        )
+        return cls(
+            center=scaler.center_.tolist(),
+            scale=scaler.scale_.tolist(),
+            feature_names=names,
+            threshold=threshold,
+            offset=offset,
+        )
+
+    @classmethod
+    def load_json(cls, scaler_path: str) -> "JsonRobustScaler":
+        with open(scaler_path, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        if not isinstance(payload, dict):
+            raise ValueError(f"Invalid scaler JSON at '{scaler_path}': expected JSON object.")
+        version = payload.get("schema_version")
+        if version != SCALER_SCHEMA_VERSION:
+            raise ValueError(
+                f"Unsupported scaler schema_version={version!r} in '{scaler_path}' "
+                f"(expected {SCALER_SCHEMA_VERSION})."
+            )
+        feature_names = payload.get("feature_names")
+        if not isinstance(feature_names, list) or feature_names != ML_FEATURES:
+            raise ValueError(
+                f"Scaler feature_names mismatch in '{scaler_path}': expected {ML_FEATURES}, got {feature_names!r}."
+            )
+        center = payload.get("center")
+        scale = payload.get("scale")
+        if not isinstance(center, list) or not isinstance(scale, list):
+            raise ValueError(f"Scaler '{scaler_path}' must contain 'center' and 'scale' lists.")
+        return cls(
+            center=center,
+            scale=scale,
+            feature_names=feature_names,
+            threshold=float(payload.get("threshold", 0.0)),
+            offset=float(payload.get("offset", 0.0)),
+        )
+
+
+def fit_and_save_scaler(
+    ml_features_df,
+    scaler_path,
+    *,
+    threshold: float = 0.0,
+    offset: float = 0.0,
+):
     """
     OFFLINE TRAINING ONLY.
 
     Fits a RobustScaler on the historical/offline training feature matrix
-    and persists it to disk with joblib. This is the ONLY place in the
-    codebase where `.fit()` / `.fit_transform()` is called on the scaler.
+    and persists its medians, IQRs, feature names, and threshold metadata
+    as a versioned JSON artifact (`scaler_*.json`). This is the ONLY place
+    in the codebase where `.fit()` / `.fit_transform()` is called on the scaler.
 
     Parameters
     ----------
@@ -610,17 +736,19 @@ def fit_and_save_scaler(ml_features_df, scaler_path):
         removed, as produced by build_unified_vector / concatenation of
         many historical ticks).
     scaler_path : str
-        Where to persist the fitted scaler.
+        Where to persist the fitted JSON scaler.
 
     Returns
     -------
-    scaler : RobustScaler (fitted)
+    scaler : JsonRobustScaler (fitted)
     ml_features_scaled_df : pd.DataFrame (scaled training features)
     """
-    ml_features_df = ml_features_df[ML_FEATURES]   # fixed column order
-    scaler = RobustScaler()
+    from sklearn.preprocessing import RobustScaler
 
-    scaled_array = scaler.fit_transform(ml_features_df.values)  # fit ONLY here
+    ml_features_df = ml_features_df[ML_FEATURES]   # fixed column order
+    sk_scaler = RobustScaler()
+
+    scaled_array = sk_scaler.fit_transform(ml_features_df.values)  # fit ONLY here
 
     ml_features_scaled_df = pd.DataFrame(
         scaled_array,
@@ -628,19 +756,24 @@ def fit_and_save_scaler(ml_features_df, scaler_path):
         index=ml_features_df.index,
     )
 
-    os.makedirs(os.path.dirname(scaler_path), exist_ok=True)
-    joblib.dump(scaler, scaler_path)
+    json_scaler = JsonRobustScaler.from_sklearn(
+        sk_scaler,
+        feature_names=ML_FEATURES,
+        threshold=threshold,
+        offset=offset,
+    )
+    json_scaler.save_json(scaler_path)
 
-    return scaler, ml_features_scaled_df
+    return json_scaler, ml_features_scaled_df
 
 
-def load_scaler(scaler_path):
+def load_scaler(scaler_path) -> JsonRobustScaler:
     """
     INFERENCE / RUNTIME ONLY.
 
-    Loads the previously fitted RobustScaler from disk. Never fits.
-    Raises a clear error if training hasn't happened yet, rather than
-    silently falling back to an unfitted scaler.
+    Loads the previously fitted RobustScaler parameters from JSON (`scaler_*.json`)
+    without `joblib.load`. Never fits. Raises a clear error if training hasn't
+    happened yet or if the JSON schema is invalid.
     """
     if not os.path.exists(scaler_path):
         raise FileNotFoundError(
@@ -648,7 +781,7 @@ def load_scaler(scaler_path):
             "Run offline training (fit_and_save_scaler) before starting "
             "real-time inference."
         )
-    return joblib.load(scaler_path)
+    return JsonRobustScaler.load_json(scaler_path)
 
 
 def scale_features(ml_features_df, scaler):

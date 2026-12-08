@@ -8,6 +8,7 @@ missing modules strictly inside the project's .venv virtual environment.
 import sys
 import os
 import subprocess
+import importlib.metadata
 import importlib.util
 
 # Map PyPI package names to their Python import module names
@@ -85,21 +86,99 @@ def parse_requirements(req_file: str = None) -> list[str]:
     return requirements
 
 
+def _marker_applies(req: str) -> bool:
+    """Return True if the requirement has no PEP 508 marker or its marker matches this runtime."""
+    no_comment = req.split("#", 1)[0].strip()
+    if ";" not in no_comment:
+        return True
+    marker = no_comment.split(";", 1)[1].strip()
+    py_tuple = (sys.version_info.major, sys.version_info.minor)
+    for op in (">=", "<=", "==", "!=", ">", "<"):
+        if f"python_version" in marker and op in marker:
+            lhs, rhs = marker.split(op, 1)
+            if lhs.strip() == "python_version":
+                ver_str = rhs.strip().strip("'\"")
+                parts = tuple(int(p) for p in ver_str.split(".") if p.isdigit())
+                if op == ">=":
+                    return py_tuple >= parts
+                if op == "<=":
+                    return py_tuple <= parts
+                if op == "==":
+                    return py_tuple == parts
+                if op == "!=":
+                    return py_tuple != parts
+                if op == ">":
+                    return py_tuple > parts
+                if op == "<":
+                    return py_tuple < parts
+    return True
+
+
+def _extract_pkg_and_spec(req: str) -> tuple[str, str | None, str | None]:
+    """Return (package_name, operator, version_str) from a requirement specifier."""
+    cleaned = req.strip().split("#", 1)[0].split(";", 1)[0].strip()
+    for op in ("==", ">=", "<=", "~=", "!=", ">", "<"):
+        if op in cleaned:
+            pkg, ver = cleaned.split(op, 1)
+            return pkg.strip(), op, ver.strip()
+    return cleaned, None, None
+
+
+def _is_version_satisfied(pkg_name: str, op: str | None, target_ver: str | None) -> bool:
+    """Validate installed distribution metadata against pinned requirement specifiers."""
+    if op is None or not target_ver:
+        return True
+    try:
+        installed_ver = importlib.metadata.version(pkg_name)
+    except importlib.metadata.PackageNotFoundError:
+        return False
+
+    if op == "==":
+        return installed_ver == target_ver
+    if op == "!=":
+        return installed_ver != target_ver
+
+    def _num_parts(v: str) -> tuple[int, ...] | None:
+        parts = []
+        for token in v.split("."):
+            digits = "".join(ch for ch in token if ch.isdigit())
+            if not digits:
+                return None
+            parts.append(int(digits))
+        return tuple(parts)
+
+    inst_t = _num_parts(installed_ver)
+    targ_t = _num_parts(target_ver)
+    if inst_t is None or targ_t is None:
+        return True
+    max_len = max(len(inst_t), len(targ_t))
+    inst_pad = inst_t + (0,) * (max_len - len(inst_t))
+    targ_pad = targ_t + (0,) * (max_len - len(targ_t))
+    if op == ">=":
+        return inst_pad >= targ_pad
+    if op == "<=":
+        return inst_pad <= targ_pad
+    if op == ">":
+        return inst_pad > targ_pad
+    if op == "<":
+        return inst_pad < targ_pad
+    return True
+
+
 def check_missing_packages(req_file: str = None) -> list[tuple[str, str]]:
     """
     Returns a list of tuples: (raw_requirement_spec, package_name)
-    for packages missing in the current Python runtime.
+    for packages missing or failing pinned version constraints in the current Python runtime.
     """
     requirements = parse_requirements(req_file)
     missing = []
 
     for req in requirements:
+        if not _marker_applies(req):
+            continue
         mod_name = get_module_name(req)
-        if not is_module_installed(mod_name):
-            pkg_name = req.strip().split(";")[0].strip()
-            for op in [">=", "<=", "==", "~=", "!=", ">", "<"]:
-                if op in pkg_name:
-                    pkg_name = pkg_name.split(op)[0].strip()
+        pkg_name, op, target_ver = _extract_pkg_and_spec(req)
+        if not is_module_installed(mod_name) or not _is_version_satisfied(pkg_name, op, target_ver):
             missing.append((req, pkg_name))
 
     return missing

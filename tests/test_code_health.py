@@ -37,9 +37,7 @@ DELETED_FILES = (
 )
 
 EXPECTED_FOCUSOS_ARTIFACT_SHA256 = {
-    "feature_columns.json": "c66b7b2bb1bc507e5724cc70f47d8db157a01531a36677e99b423b7ced26fd0d",
-    "label_encoder.json": "7e7dedcac18a866e0cce01bc269abbcb7a4586d5b60c218c7da9ebd7ca748241",
-    "scaler.json": "b0c65472ec97ced3b57219f4b703e9ff8b822b5dd38e3ddf871a0e38d8d19aa8",
+    "preprocessor.json": "d785e53ff594d43053c221cfe911a53c9c37a065f569d765b7f098302cdb1a1f",
     "xgboost_model.json": "a0108b1808542c336a63ea264cbbe9234c28ee7546fc30c0dbee45971b7dbf94",
 }
 
@@ -406,7 +404,7 @@ print(json.dumps({"sqlite_calls": sqlite_calls, "fit_calls": fit_calls, "importe
         with tempfile.TemporaryDirectory() as tmpdir:
             temp_train_db = os.path.join(tmpdir, "os_doctor.db")
             temp_model = os.path.join(tmpdir, "iso_forest_idle.joblib")
-            temp_scaler = os.path.join(tmpdir, "scaler_idle.joblib")
+            temp_scaler = os.path.join(tmpdir, "scaler_idle.json")
 
             df, timestamps = generate_linux_workload_dataframe(0, n_rows=256, seed=7)
             with mock.patch.dict(sys.modules, {"sqlalchemy": None}):

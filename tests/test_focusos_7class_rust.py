@@ -55,6 +55,7 @@ from focusos.kernel import force_python_fallback, is_rust_kernel_active
 from focusos.models.classifier import (
     EXPECTED_CLASSES,
     MODELS_DIR,
+    PREPROCESSOR_FILENAME,
     WorkloadPredictor,
     predict_live_workload,
 )
@@ -270,13 +271,12 @@ def test_02_new_dataset_7_classes_and_unit_alignment(tmp_path):
 
 
 def test_03_json_artifacts_7class_predictions_and_consumer_compat(tmp_path):
-    for mdir in (MODELS_DIR,):
-        assert os.path.exists(os.path.join(mdir, "scaler.json"))
-        assert os.path.exists(os.path.join(mdir, "label_encoder.json"))
-        assert os.path.exists(os.path.join(mdir, "feature_columns.json"))
-        assert os.path.exists(os.path.join(mdir, "xgboost_model.json"))
-        pkl_files = [f for f in os.listdir(mdir) if f.endswith(".pkl")]
-        assert pkl_files == [], f"Unexpected pickle files in {mdir}: {pkl_files}"
+    assert os.path.exists(os.path.join(MODELS_DIR, PREPROCESSOR_FILENAME))
+    assert os.path.exists(os.path.join(MODELS_DIR, "xgboost_model.json"))
+    pkl_files = [f for f in os.listdir(MODELS_DIR) if f.endswith(".pkl")]
+    assert pkl_files == [], f"Unexpected pickle files in {MODELS_DIR}: {pkl_files}"
+    duplicate_mirror = os.path.join(os.path.dirname(os.path.dirname(MODELS_DIR)), "models_saved")
+    assert not os.path.exists(duplicate_mirror), f"Duplicate directory still exists: {duplicate_mirror}"
 
     predictor = WorkloadPredictor()
     assert set(predictor.label_encoder.classes_) == SEVEN_CLASSES

@@ -1,16 +1,17 @@
 """Isolation Forest anomaly prediction for OS Doctor — workload-aware with rolling IQR & kernel guardrails."""
 from collections import deque
+import hashlib
 import json
 import logging
 import os
 import sqlite3
 import time
 import types
-import warnings
 
 import joblib
 import numpy as np
 import pandas as pd
+import sklearn
 from sklearn.ensemble._iforest import _average_path_length
 
 import config
@@ -22,7 +23,9 @@ from os_doctor.featuring import (
     ML_FEATURES,
     evaluate_kernel_guardrails,
     get_inference_payload_predict,
+    load_scaler,
 )
+from os_doctor.i_forest_train import MANIFEST_FILENAME, MANIFEST_SCHEMA_VERSION
 
 logger = logging.getLogger("os_doctor.predict")
 
@@ -184,8 +187,14 @@ class RollingIQRCalibrator:
         if cached is not None:
             return cached
 
-        center = np.array(scaler.center_, dtype=np.float64, copy=True)
-        scale = np.maximum(np.array(scaler.scale_, dtype=np.float64, copy=True), 1e-9)
+        if isinstance(scaler, dict):
+            raw_center = scaler["center"]
+            raw_scale = scaler["scale"]
+        else:
+            raw_center = scaler.center_
+            raw_scale = scaler.scale_
+        center = np.array(raw_center, dtype=np.float64, copy=True)
+        scale = np.maximum(np.array(raw_scale, dtype=np.float64, copy=True), 1e-9)
 
         buf = self._windows.get(workload_id)
         if buf is None or len(buf) < self.min_ticks:
@@ -231,9 +240,81 @@ class RollingIQRCalibrator:
         return True
 
 
+def _compute_file_sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_forest_manifest_entry(model_path: str, workload_id: int, workload_name: str) -> dict:
+    """
+    Validate manifest.json metadata for an IsolationForest .joblib model BEFORE unpickling.
+
+    Checks schema_version, pinned scikit-learn version match, feature ordering/count,
+    and SHA-256 digest integrity so mismatched or tampered pickles never load silently.
+    """
+    manifest_path = os.path.join(os.path.dirname(os.path.abspath(model_path)), MANIFEST_FILENAME)
+    if not os.path.exists(manifest_path):
+        raise FileNotFoundError(
+            f"Missing OS Doctor forest manifest at '{manifest_path}' for workload '{workload_name}'."
+        )
+
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Invalid OS Doctor forest manifest at '{manifest_path}': expected JSON object.")
+
+    version = manifest.get("schema_version")
+    if version != MANIFEST_SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported forest manifest schema_version={version!r} in '{manifest_path}' "
+            f"(expected {MANIFEST_SCHEMA_VERSION})."
+        )
+
+    models_map = manifest.get("models")
+    model_file = os.path.basename(model_path)
+    if not isinstance(models_map, dict) or model_file not in models_map:
+        raise ValueError(
+            f"Model '{model_file}' (workload_id={workload_id}, '{workload_name}') is missing from '{manifest_path}'."
+        )
+
+    entry = models_map[model_file]
+    if not isinstance(entry, dict):
+        raise ValueError(f"Invalid manifest entry for '{model_file}' in '{manifest_path}'.")
+
+    expected_sklearn = entry.get("sklearn_version")
+    runtime_sklearn = str(sklearn.__version__)
+    if expected_sklearn != runtime_sklearn:
+        raise ValueError(
+            f"scikit-learn version mismatch for '{model_file}': manifest pins "
+            f"{expected_sklearn!r}, runtime has {runtime_sklearn!r}. Re-export OS Doctor models."
+        )
+
+    feat_names = entry.get("feature_names")
+    n_features = entry.get("n_features_in")
+    if feat_names != ML_FEATURES or n_features != len(ML_FEATURES):
+        raise ValueError(
+            f"Feature schema mismatch in manifest for '{model_file}': expected {len(ML_FEATURES)} "
+            f"ML_FEATURES, got n_features_in={n_features!r}."
+        )
+
+    expected_sha = entry.get("sha256")
+    actual_sha = _compute_file_sha256(model_path)
+    if not expected_sha or expected_sha != actual_sha:
+        raise ValueError(
+            f"SHA-256 digest mismatch for '{model_file}': manifest has {expected_sha!r}, "
+            f"disk file has {actual_sha!r}."
+        )
+
+    return entry
+
+
 def _load_workload_assets(workload_id: int, workloads_cfg: dict | None = None):
     """
-    Load the model and scaler for a given workload.
+    Load the IsolationForest model and JSON scaler for a given workload.
 
     Parameters
     ----------
@@ -247,7 +328,9 @@ def _load_workload_assets(workload_id: int, workloads_cfg: dict | None = None):
     Raises
     ------
     FileNotFoundError
-        If the model or scaler has not been trained yet.
+        If the model, scaler JSON, or manifest.json has not been exported yet.
+    ValueError
+        If manifest.json or scaler_*.json fails schema, version, or digest validation.
     """
     wl_table = workloads_cfg if workloads_cfg is not None else WORKLOADS
     if workload_id not in wl_table:
@@ -269,14 +352,9 @@ def _load_workload_assets(workload_id: int, workloads_cfg: dict | None = None):
             "Run training first."
         )
 
-    with warnings.catch_warnings():
-        warnings.filterwarnings(
-            "ignore",
-            message="Setting the shape on a NumPy array",
-            category=DeprecationWarning,
-        )
-        model = joblib.load(model_path)
-        scaler = joblib.load(scaler_path)
+    scaler = load_scaler(scaler_path)
+    verify_forest_manifest_entry(model_path, workload_id, name)
+    model = joblib.load(model_path)
     _bind_fast_single_row_scoring(model)
     return model, scaler, name
 
@@ -284,7 +362,7 @@ def _load_workload_assets(workload_id: int, workloads_cfg: dict | None = None):
 def load_available_models(workloads_cfg: dict | None = None) -> dict[int, dict]:
     """
     Pre-load all available workload models and log explicit degraded states
-    for any missing workload baseline assets.
+    for any missing or invalid workload baseline assets.
     """
     wl_table = workloads_cfg if workloads_cfg is not None else WORKLOADS
     models: dict[int, dict] = {}
@@ -293,9 +371,9 @@ def load_available_models(workloads_cfg: dict | None = None) -> dict[int, dict]:
             model, scaler, name = _load_workload_assets(wid, workloads_cfg=wl_table)
             models[wid] = {"model": model, "scaler": scaler, "name": name}
             print(f"[predict] Loaded model for workload '{name}'")
-        except FileNotFoundError as exc:
+        except (FileNotFoundError, ValueError) as exc:
             msg = (
-                f"[predict] DEGRADED STATE: Missing baseline assets for "
+                f"[predict] DEGRADED STATE: Baseline assets unavailable for "
                 f"workload_id={wid} ('{wl_table[wid]['name']}'): {exc}"
             )
             logger.warning(msg)
