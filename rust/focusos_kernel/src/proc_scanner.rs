@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -133,32 +134,126 @@ fn parse_pid_stat_str(content: &str) -> Option<ProcStatFields> {
     })
 }
 
-/// Parses `/proc/<pid>/status` for VmRSS, Threads, PPid, State, and nonvoluntary_ctxt_switches.
-fn parse_pid_status_str(content: &str) -> ProcStatusFields {
+/// Reads a small `/proc` pseudo-file into a reusable scratch buffer without `fstat` or progressive reallocs.
+fn read_proc_into<'a>(path: &Path, buf: &'a mut Vec<u8>) -> Option<&'a [u8]> {
+    let mut file = File::open(path).ok()?;
+    let mut stack_buf = [0u8; 4096];
+    let n = loop {
+        match file.read(&mut stack_buf) {
+            Ok(n) => break n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    };
+    buf.clear();
+    buf.extend_from_slice(&stack_buf[..n]);
+    if n == stack_buf.len() {
+        let _ = file.read_to_end(buf);
+    }
+    Some(buf.as_slice())
+}
+
+#[inline]
+fn parse_u64_ascii(bytes: &[u8]) -> Option<u64> {
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() || !bytes[i].is_ascii_digit() {
+        return None;
+    }
+    let mut val: u64 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        val = val.checked_mul(10)?.checked_add((bytes[i] - b'0') as u64)?;
+        i += 1;
+    }
+    Some(val)
+}
+
+#[inline]
+fn parse_i64_ascii(bytes: &[u8]) -> Option<i64> {
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    let neg = if bytes[i] == b'-' {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    if i >= bytes.len() || !bytes[i].is_ascii_digit() {
+        return None;
+    }
+    let mut val: i64 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        val = val.checked_mul(10)?.checked_add((bytes[i] - b'0') as i64)?;
+        i += 1;
+    }
+    Some(if neg { -val } else { val })
+}
+
+/// Parses `/proc/<pid>/status` bytes for VmRSS, Threads, PPid, State, and (optionally) nonvoluntary_ctxt_switches.
+fn parse_pid_status_bytes(content: &[u8], need_invol: bool) -> ProcStatusFields {
     let mut out = ProcStatusFields::default();
-    for line in content.lines() {
-        if let Some(rest) = line.strip_prefix("State:") {
-            if let Some(ch) = rest.trim_start().chars().next() {
-                out.state_char = Some(ch);
-            }
-        } else if let Some(rest) = line.strip_prefix("PPid:") {
-            if let Ok(v) = rest.trim().parse::<i64>() {
-                out.ppid = Some(v);
-            }
-        } else if let Some(rest) = line.strip_prefix("VmRSS:") {
-            if let Some(tok) = rest.split_whitespace().next() {
-                if let Ok(kb) = tok.parse::<u64>() {
-                    out.vm_rss_bytes = Some(kb.saturating_mul(1024));
+    let mut found_mask: u8 = 0;
+    let target_mask: u8 = if need_invol { 0b1_1111 } else { 0b0_1111 };
+
+    for line in content.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        match line[0] {
+            b'S' => {
+                if let Some(rest) = line.strip_prefix(b"State:") {
+                    for &b in rest {
+                        if !b.is_ascii_whitespace() {
+                            out.state_char = Some(b as char);
+                            found_mask |= 0b0_0001;
+                            break;
+                        }
+                    }
                 }
             }
-        } else if let Some(rest) = line.strip_prefix("Threads:") {
-            if let Ok(v) = rest.trim().parse::<u64>() {
-                out.threads = Some(v);
+            b'P' => {
+                if let Some(rest) = line.strip_prefix(b"PPid:") {
+                    if let Some(v) = parse_i64_ascii(rest) {
+                        out.ppid = Some(v);
+                        found_mask |= 0b0_0010;
+                    }
+                }
             }
-        } else if let Some(rest) = line.strip_prefix("nonvoluntary_ctxt_switches:") {
-            if let Ok(v) = rest.trim().parse::<u64>() {
-                out.invol_ctx_switches = Some(v);
+            b'V' => {
+                if let Some(rest) = line.strip_prefix(b"VmRSS:") {
+                    if let Some(kb) = parse_u64_ascii(rest) {
+                        out.vm_rss_bytes = Some(kb.saturating_mul(1024));
+                        found_mask |= 0b0_0100;
+                    }
+                }
             }
+            b'T' => {
+                if let Some(rest) = line.strip_prefix(b"Threads:") {
+                    if let Some(v) = parse_u64_ascii(rest) {
+                        out.threads = Some(v);
+                        found_mask |= 0b0_1000;
+                    }
+                }
+            }
+            b'n' if need_invol => {
+                if let Some(rest) = line.strip_prefix(b"nonvoluntary_ctxt_switches:") {
+                    if let Some(v) = parse_u64_ascii(rest) {
+                        out.invol_ctx_switches = Some(v);
+                        found_mask |= 0b1_0000;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if found_mask == target_mask {
+            break;
         }
     }
     out
@@ -166,29 +261,33 @@ fn parse_pid_status_str(content: &str) -> ProcStatusFields {
 
 /// Resolves full process name when `/proc/<pid>/stat` comm is truncated at 15 chars,
 /// matching `psutil._pslinux.Process.name()`.
-fn resolve_proc_name(pid_dir: &Path, comm: String) -> String {
+fn resolve_proc_name_buf(
+    cmdline_path: &Path,
+    comm: &str,
+    scratch: &mut Vec<u8>,
+) -> String {
     if comm.len() < 15 {
-        return comm;
+        return comm.to_string();
     }
-    let Ok(raw) = fs::read(pid_dir.join("cmdline")) else {
-        return comm;
+    let Some(raw) = read_proc_into(cmdline_path, scratch) else {
+        return comm.to_string();
     };
     if raw.is_empty() {
-        return comm;
+        return comm.to_string();
     }
     let first_arg = raw.split(|&b| b == 0).next().unwrap_or(&[]);
     if first_arg.is_empty() {
-        return comm;
+        return comm.to_string();
     }
     let arg_str = String::from_utf8_lossy(first_arg);
     let base = match arg_str.rsplit_once('/') {
         Some((_, b)) if !b.is_empty() => b,
         _ => arg_str.as_ref(),
     };
-    if base.starts_with(&comm) {
+    if base.starts_with(comm) {
         base.to_string()
     } else {
-        comm
+        comm.to_string()
     }
 }
 
@@ -252,6 +351,7 @@ struct TrackedProc {
     cpu_window: VecDeque<f64>,
     ram_window: VecDeque<f64>,
     ppid: i64,
+    raw_comm: String,
     name: String,
     status: &'static str,
     nice: i64,
@@ -296,6 +396,7 @@ struct RawProcSample {
     create_time: f64,
     cur_cputime: f64,
     ppid: i64,
+    raw_comm: String,
     name: String,
     status: &'static str,
     nice: i64,
@@ -304,46 +405,39 @@ struct RawProcSample {
     invol_ctx: Option<u64>,
 }
 
-fn scan_proc_dir(
+fn scan_proc_chunk(
     proc_root: &Path,
+    pids: &[(i64, String)],
     boot_time_sec: f64,
-    clk_tck: f64,
-    page_size: u64,
+    safe_tck: f64,
+    safe_page: u64,
+    need_invol: bool,
+    prev_tracked: Option<&HashMap<(i64, u64), TrackedProc>>,
 ) -> Vec<RawProcSample> {
-    let Ok(entries) = fs::read_dir(proc_root) else {
-        return Vec::new();
-    };
-    let safe_tck = if clk_tck.is_finite() && clk_tck > 0.0 {
-        clk_tck
-    } else {
-        100.0
-    };
-    let safe_page = page_size.max(1);
-    let mut out = Vec::with_capacity(256);
+    let mut out = Vec::with_capacity(pids.len());
+    let mut scratch: Vec<u8> = Vec::with_capacity(4096);
+    let mut path_buf = proc_root.to_path_buf();
 
-    for entry in entries.flatten() {
-        let fname = entry.file_name();
-        let Some(name_str) = fname.to_str() else {
-            continue;
-        };
-        if name_str.is_empty() || !name_str.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let Ok(pid) = name_str.parse::<i64>() else {
+    for (pid, pid_str) in pids {
+        path_buf.push(pid_str);
+
+        path_buf.push("stat");
+        let stat_opt = read_proc_into(&path_buf, &mut scratch).and_then(|bytes| {
+            let s = std::str::from_utf8(bytes).ok()?;
+            parse_pid_stat_str(s)
+        });
+        path_buf.pop();
+
+        let Some(stat) = stat_opt else {
+            path_buf.pop();
             continue;
         };
 
-        let pid_dir = entry.path();
-        let Ok(stat_raw) = fs::read_to_string(pid_dir.join("stat")) else {
-            continue;
-        };
-        let Some(stat) = parse_pid_stat_str(&stat_raw) else {
-            continue;
-        };
-
-        let status_parsed = fs::read_to_string(pid_dir.join("status"))
-            .map(|s| parse_pid_status_str(&s))
+        path_buf.push("status");
+        let status_parsed = read_proc_into(&path_buf, &mut scratch)
+            .map(|bytes| parse_pid_status_bytes(bytes, need_invol))
             .unwrap_or_default();
+        path_buf.pop();
 
         let state_ch = status_parsed.state_char.unwrap_or(stat.state_char);
         let status = state_char_to_status(state_ch);
@@ -353,16 +447,38 @@ fn scan_proc_dir(
             .vm_rss_bytes
             .unwrap_or_else(|| stat.rss_pages.saturating_mul(safe_page));
 
-        let name = resolve_proc_name(&pid_dir, stat.comm);
+        let raw_comm = stat.comm;
+        let name = if raw_comm.len() < 15 || ((*pid == 2 || ppid == 2) && stat.rss_pages == 0) {
+            raw_comm.clone()
+        } else if let Some(cached) = prev_tracked.and_then(|m| m.get(&(*pid, stat.starttime_ticks)))
+        {
+            if cached.raw_comm == raw_comm {
+                cached.name.clone()
+            } else {
+                path_buf.push("cmdline");
+                let resolved = resolve_proc_name_buf(&path_buf, &raw_comm, &mut scratch);
+                path_buf.pop();
+                resolved
+            }
+        } else {
+            path_buf.push("cmdline");
+            let resolved = resolve_proc_name_buf(&path_buf, &raw_comm, &mut scratch);
+            path_buf.pop();
+            resolved
+        };
+
+        path_buf.pop();
+
         let cur_cputime = ((stat.utime.saturating_add(stat.stime)) as f64) / safe_tck;
         let create_time = boot_time_sec + (stat.starttime_ticks as f64) / safe_tck;
 
         out.push(RawProcSample {
-            pid,
+            pid: *pid,
             starttime_ticks: stat.starttime_ticks,
             create_time,
             cur_cputime,
             ppid,
+            raw_comm,
             name,
             status,
             nice: stat.nice,
@@ -373,6 +489,96 @@ fn scan_proc_dir(
     }
 
     out
+}
+
+fn scan_proc_dir(
+    proc_root: &Path,
+    boot_time_sec: f64,
+    clk_tck: f64,
+    page_size: u64,
+    need_invol: bool,
+    prev_tracked: Option<&HashMap<(i64, u64), TrackedProc>>,
+) -> Vec<RawProcSample> {
+    let Ok(entries) = fs::read_dir(proc_root) else {
+        return Vec::new();
+    };
+    let safe_tck = if clk_tck.is_finite() && clk_tck > 0.0 {
+        clk_tck
+    } else {
+        100.0
+    };
+    let safe_page = page_size.max(1);
+
+    let mut pids: Vec<(i64, String)> = Vec::with_capacity(512);
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        if name_str.is_empty() || !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(pid) = name_str.parse::<i64>() {
+            pids.push((pid, name_str.to_owned()));
+        }
+    }
+
+    let workers = if pids.len() >= 320 {
+        4
+    } else if pids.len() >= 160 {
+        2
+    } else {
+        1
+    };
+    if workers == 1 {
+        return scan_proc_chunk(
+            proc_root,
+            &pids,
+            boot_time_sec,
+            safe_tck,
+            safe_page,
+            need_invol,
+            prev_tracked,
+        );
+    }
+
+    let chunk_size = pids.len().div_ceil(workers);
+    let chunks: Vec<&[(i64, String)]> = pids.chunks(chunk_size).collect();
+    let mut results: Vec<Vec<RawProcSample>> = Vec::with_capacity(chunks.len());
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(chunks.len().saturating_sub(1));
+        for chunk in &chunks[1..] {
+            handles.push(s.spawn(move || {
+                scan_proc_chunk(
+                    proc_root,
+                    chunk,
+                    boot_time_sec,
+                    safe_tck,
+                    safe_page,
+                    need_invol,
+                    prev_tracked,
+                )
+            }));
+        }
+        results.push(scan_proc_chunk(
+            proc_root,
+            chunks[0],
+            boot_time_sec,
+            safe_tck,
+            safe_page,
+            need_invol,
+            prev_tracked,
+        ));
+        for h in handles {
+            results.push(h.join().unwrap_or_default());
+        }
+    });
+    let total_samples: usize = results.iter().map(|v| v.len()).sum();
+    let mut merged = Vec::with_capacity(total_samples);
+    for mut part in results {
+        merged.append(&mut part);
+    }
+    merged
 }
 
 struct TickOutput {
@@ -459,7 +665,14 @@ impl RustProcScanner {
         let boot_time = guard.boot_time_sec;
         let total_ram = guard.total_system_ram.max(1) as f64;
 
-        let samples = scan_proc_dir(&self.proc_root, boot_time, self.clk_tck, self.page_size);
+        let samples = scan_proc_dir(
+            &self.proc_root,
+            boot_time,
+            self.clk_tck,
+            self.page_size,
+            collect_layer1_status,
+            Some(&guard.tracked),
+        );
         let sample_mono = now.unwrap_or_else(monotonic_now_sec);
 
         let mut seen_keys: HashSet<(i64, u64)> = HashSet::with_capacity(samples.len());
@@ -511,6 +724,7 @@ impl RustProcScanner {
                 }
                 tracker.ram_window.push_back(rss_mb);
                 tracker.ppid = s.ppid;
+                tracker.raw_comm = s.raw_comm;
                 tracker.name = if s.name.is_empty() {
                     "Unknown".to_string()
                 } else {
@@ -538,6 +752,7 @@ impl RustProcScanner {
                         cpu_window: VecDeque::with_capacity(self.window_ticks),
                         ram_window,
                         ppid: s.ppid,
+                        raw_comm: s.raw_comm,
                         name: if s.name.is_empty() {
                             "Unknown".to_string()
                         } else {
@@ -805,7 +1020,14 @@ impl RustProcScanner {
         }
         let boot_time = guard.boot_time_sec;
         let total_ram = guard.total_system_ram.max(1) as f64;
-        let samples = scan_proc_dir(&self.proc_root, boot_time, self.clk_tck, self.page_size);
+        let samples = scan_proc_dir(
+            &self.proc_root,
+            boot_time,
+            self.clk_tck,
+            self.page_size,
+            false,
+            None,
+        );
         let sample_mono = now.unwrap_or_else(monotonic_now_sec);
 
         for s in samples {
@@ -824,6 +1046,7 @@ impl RustProcScanner {
                     cpu_window: VecDeque::with_capacity(self.window_ticks),
                     ram_window: VecDeque::with_capacity(self.window_ticks),
                     ppid: s.ppid,
+                    raw_comm: s.raw_comm,
                     name: if s.name.is_empty() {
                         format!("proc_{}", s.pid)
                     } else {
@@ -858,7 +1081,14 @@ impl RustProcScanner {
         let total_ram = guard.total_system_ram.max(1) as f64;
         let cores = self.total_cores.max(1) as f64;
 
-        let samples = scan_proc_dir(&self.proc_root, boot_time, self.clk_tck, self.page_size);
+        let samples = scan_proc_dir(
+            &self.proc_root,
+            boot_time,
+            self.clk_tck,
+            self.page_size,
+            false,
+            Some(&guard.tracked),
+        );
         let sample_mono = now.unwrap_or_else(monotonic_now_sec);
 
         let mut seen_keys: HashSet<(i64, u64)> = HashSet::with_capacity(samples.len());
@@ -878,6 +1108,12 @@ impl RustProcScanner {
                 tracker.last_cputime = s.cur_cputime;
                 tracker.last_time = sample_mono;
                 tracker.last_cpu_percent = pct;
+                tracker.raw_comm = s.raw_comm;
+                tracker.name = if s.name.is_empty() {
+                    format!("proc_{}", s.pid)
+                } else {
+                    s.name.clone()
+                };
                 pct
             } else {
                 guard.tracked.insert(
@@ -892,6 +1128,7 @@ impl RustProcScanner {
                         cpu_window: VecDeque::with_capacity(self.window_ticks),
                         ram_window: VecDeque::with_capacity(self.window_ticks),
                         ppid: s.ppid,
+                        raw_comm: s.raw_comm,
                         name: if s.name.is_empty() {
                             format!("proc_{}", s.pid)
                         } else {
@@ -1357,6 +1594,93 @@ mod tests {
         for rec in top_mem.iter().skip(5) {
             assert_eq!(rec.open_fds, 0);
         }
+
+        let _ = fs::remove_dir_all(&proc_root);
+    }
+
+    #[test]
+    fn test_cached_cmdline_invalidation_and_chunked_scan() {
+        let proc_root = make_temp_proc("chunked_cmdline");
+        let scanner = RustProcScanner::new(
+            proc_root.to_str().unwrap(),
+            5,
+            4,
+            16 * 1024 * 1024 * 1024,
+            100.0,
+            4096,
+        );
+
+        // Create 170 fake PIDs to exercise multi-worker chunked scanning (>= 160 threshold)
+        for i in 0..170 {
+            let pid = 6000 + i as i64;
+            write_fake_pid(
+                &proc_root,
+                pid,
+                &format!("worker_{}", i),
+                'S',
+                1,
+                10,
+                0,
+                0,
+                1,
+                100 + i as u64,
+                16 * 1024,
+                5,
+                0,
+            );
+        }
+        // Give PID 6000 a 15-char comm resolved via cmdline
+        write_fake_pid(
+            &proc_root,
+            6000,
+            "chrome_crashpad",
+            'S',
+            1,
+            10,
+            0,
+            0,
+            2,
+            100,
+            64 * 1024,
+            15,
+            0,
+        );
+        fs::write(
+            proc_root.join("6000").join("cmdline"),
+            b"/opt/google/chrome/chrome_crashpad_handler\0",
+        )
+        .unwrap();
+
+        let snap1 = scanner.tick_core(Some(10.0), true);
+        assert_eq!(snap1.total_processes, 170);
+        // chrome_crashpad_handler resolved & excluded -> 169 non-excluded num_threads entries
+        assert_eq!(snap1.num_threads.len(), 169);
+
+        // Verify cmdline cache invalidates when raw_comm changes on same (pid, starttime)
+        write_fake_pid(
+            &proc_root,
+            6000,
+            "custom_worker_1",
+            'R',
+            1,
+            25,
+            0,
+            0,
+            2,
+            100,
+            64 * 1024,
+            20,
+            0,
+        );
+        fs::write(
+            proc_root.join("6000").join("cmdline"),
+            b"/usr/bin/custom_worker_1_daemon\0",
+        )
+        .unwrap();
+        let snap2 = scanner.tick_core(Some(11.0), true);
+        assert_eq!(snap2.num_threads.len(), 170);
+        let focus = scanner.focusos_processes_core(200);
+        assert!(focus.iter().any(|p| p.pid == 6000 && p.name == "custom_worker_1_daemon"));
 
         let _ = fs::remove_dir_all(&proc_root);
     }

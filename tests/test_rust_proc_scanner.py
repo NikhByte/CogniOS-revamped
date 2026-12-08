@@ -361,6 +361,18 @@ class TestRustProcScanner(unittest.TestCase):
         self.assertTrue(len(rs_rows) > 0 and len(py_rows) > 0)
         self.assertEqual(set(rs_rows[0].keys()), set(py_rows[0].keys()))
 
+        # Stale start() resets Rust scanner counters cleanly
+        stale_pub = ProcessSnapshotPublisher(interval_sec=1.0, window_ticks=5)
+        stale_pub.tick(collect_layer1_status=False)
+        stale_pub.tick(collect_layer1_status=False)
+        self.assertEqual(stale_pub.tick_count, 2)
+        stale_pub._latest_mono = time.monotonic() - 10.0
+        try:
+            stale_pub.start()
+            self.assertEqual(stale_pub.tick_count, 1)
+        finally:
+            stale_pub.stop(timeout=1.0)
+
     def test_04_live_scan_latency_under_10ms_and_1core_burner_accuracy(self):
         """Single-pass Rust /proc scan completes in <10 ms and measures a 1-core burner at 95%-105%."""
         pub = ProcessSnapshotPublisher(interval_sec=1.0, window_ticks=5)
