@@ -20,7 +20,6 @@ import unittest
 from unittest.mock import patch
 import contextlib
 
-import joblib
 import numpy as np
 import pandas as pd
 
@@ -35,6 +34,7 @@ from config import (
 import db
 from focusos import feature_engineer
 from focusos.feature_engineer import FEATURE_COLUMNS, extract_features, extract_features_py
+from focusos.kernel import force_python_fallback
 from focusos.models import classifier
 from focusos.models.classifier import WorkloadPredictor, predict_live_workload
 from focusos.rules import process_vocab
@@ -396,18 +396,35 @@ class TestOSDoctorFeaturingAndParity(unittest.TestCase):
 
         loaded_models = i_forest_predict.load_available_models()
         for wid, cfg in WORKLOADS.items():
-            raw_unpatched = joblib.load(cfg["model_path"])
+            with force_python_fallback():
+                py_ref_model = i_forest_predict.JsonIsolationForest.from_json_file(cfg["model_path"])
             scaler = loaded_models[wid]["scaler"]
             fast_model = loaded_models[wid]["model"]
 
             df, _ = generate_linux_workload_dataframe(wid, n_rows=256, seed=300 + wid)
             X_scaled = scaler.transform(df[ML_FEATURES].to_numpy(dtype=np.float64))
 
-            ref_scores = np.array([float(raw_unpatched.decision_function(X_scaled[i : i + 1])[0]) for i in range(64)])
+            ref_scores = np.array([float(py_ref_model.decision_function(X_scaled[i : i + 1])[0]) for i in range(64)])
             fast_scores = np.array([float(fast_model.decision_function(X_scaled[i : i + 1])[0]) for i in range(64)])
 
             self.assertTrue(np.allclose(fast_scores, ref_scores, atol=1e-6, rtol=0.0))
             np.testing.assert_array_equal(fast_scores < 0.0, ref_scores < 0.0)
+
+        from os_doctor.i_forest_train import fit_and_export_from_dataframe
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_m = os.path.join(tmpdir, "iso_forest_idle.json")
+            tmp_s = os.path.join(tmpdir, "scaler_idle.json")
+            df_idle, _ = generate_linux_workload_dataframe(0, n_rows=256, seed=901)
+            raw_sk, fitted_scaler = fit_and_export_from_dataframe(0, df_idle, model_path=tmp_m, scaler_path=tmp_s)
+            json_models = i_forest_predict.load_available_models(
+                workloads_cfg={0: {"name": "idle", "table": "os_doctor_train_i", "model_path": tmp_m, "scaler_path": tmp_s}}
+            )
+            X_s = fitted_scaler.transform(df_idle[ML_FEATURES].to_numpy(dtype=np.float64))
+            sk_scores = raw_sk.decision_function(X_s[:64])
+            rust_scores = np.array([float(json_models[0]["model"].decision_function(X_s[i : i + 1])[0]) for i in range(64)])
+            self.assertTrue(np.allclose(rust_scores, sk_scores, atol=1e-6, rtol=0.0))
+            np.testing.assert_array_equal(rust_scores < 0.0, sk_scores < 0.0)
 
 
 class TestFocusOSVectorizationAndParity(unittest.TestCase):

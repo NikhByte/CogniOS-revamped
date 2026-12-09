@@ -4,12 +4,12 @@ import io
 import json
 import os
 import sqlite3
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 import warnings
 
-import joblib
 import numpy as np
 import pandas as pd
 import sklearn
@@ -29,6 +29,7 @@ from os_doctor.featuring import (
     load_scaler,
 )
 from os_doctor.i_forest_predict import (
+    JsonIsolationForest,
     RollingIQRCalibrator,
     evaluate_anomaly_tick,
     flag_anomaly,
@@ -151,25 +152,27 @@ class TestOSDoctorBaselines(unittest.TestCase):
     """End-to-end validation of Linux baselines, rolling IQR calibration, and kernel guardrails."""
 
     def test_01_shipped_models_exist_and_unpickle_cleanly(self):
-        """All 4 pinned .joblib models, 4 scaler_*.json files, and manifest.json load with zero warnings."""
+        """All 4 pinned JSON IsolationForest models, 4 scaler_*.json files, and manifest.json load cleanly without joblib."""
         self.assertEqual(sorted(WORKLOADS.keys()), [0, 1, 2, 3])
         manifest_path = os.path.join(OS_DOCTOR_MODELS_DIR, MANIFEST_FILENAME)
         self.assertTrue(os.path.isfile(manifest_path), "Missing OS Doctor manifest.json")
-        stale_scaler_joblibs = [
+        stale_joblibs = [
             f for f in os.listdir(OS_DOCTOR_MODELS_DIR)
-            if f.startswith("scaler_") and f.endswith(".joblib")
+            if f.endswith(".joblib")
         ]
-        self.assertEqual(stale_scaler_joblibs, [], f"Legacy joblib scalers remain: {stale_scaler_joblibs}")
+        self.assertEqual(stale_joblibs, [], f"Legacy joblib files remain: {stale_joblibs}")
 
         for wid, cfg in WORKLOADS.items():
             self.assertTrue(os.path.isfile(cfg["model_path"]), f"Missing model for {cfg['name']}")
+            self.assertTrue(cfg["model_path"].endswith(".json"), f"Model path must be JSON: {cfg['model_path']}")
             self.assertTrue(os.path.isfile(cfg["scaler_path"]), f"Missing scaler for {cfg['name']}")
             self.assertTrue(cfg["scaler_path"].endswith(".json"), f"Scaler path must be JSON: {cfg['scaler_path']}")
 
-            with warnings.catch_warnings(record=True) as caught:
+            with warnings.catch_warnings(record=True) as caught, \
+                 patch.dict(sys.modules, {"joblib": None}):
                 warnings.simplefilter("always")
                 entry = verify_forest_manifest_entry(cfg["model_path"], wid, cfg["name"])
-                model = joblib.load(cfg["model_path"])
+                model = JsonIsolationForest.from_json_file(cfg["model_path"], manifest_entry=entry)
                 scaler = load_scaler(cfg["scaler_path"])
 
             sklearn_warns = [
@@ -188,7 +191,8 @@ class TestOSDoctorBaselines(unittest.TestCase):
     def test_02_shipped_models_max_samples_and_continuous_feature_splits(self):
         """Each shipped IsolationForest has max_samples_ == 256 and positive splits on all continuous Linux features."""
         for wid, cfg in WORKLOADS.items():
-            model = joblib.load(cfg["model_path"])
+            entry = verify_forest_manifest_entry(cfg["model_path"], wid, cfg["name"])
+            model = JsonIsolationForest.from_json_file(cfg["model_path"], manifest_entry=entry)
             scaler = load_scaler(cfg["scaler_path"])
             self.assertEqual(
                 model.max_samples_,
@@ -224,7 +228,7 @@ class TestOSDoctorBaselines(unittest.TestCase):
         """train_isolation_forest_model blocks export on non-Linux, <256 rows, or NULL /proc columns."""
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = os.path.join(tmpdir, "train_test.db")
-            m_path = os.path.join(tmpdir, "model.joblib")
+            m_path = os.path.join(tmpdir, "model.json")
             s_path = os.path.join(tmpdir, "scaler.json")
 
             df_valid, ts_valid = generate_linux_workload_dataframe(0, n_rows=260, seed=7)
@@ -332,7 +336,7 @@ class TestOSDoctorBaselines(unittest.TestCase):
 
             # 2. Missing idle assets: logs explicit DEGRADED STATE and NEVER substitutes coding (id=2)
             partial_workloads = {wid: dict(cfg) for wid, cfg in WORKLOADS.items()}
-            partial_workloads[0]["model_path"] = os.path.join(tmpdir, "nonexistent_idle.joblib")
+            partial_workloads[0]["model_path"] = os.path.join(tmpdir, "nonexistent_idle.json")
             partial_workloads[0]["scaler_path"] = os.path.join(tmpdir, "nonexistent_scaler.json")
 
             stdout_buf = io.StringIO()
@@ -618,8 +622,8 @@ class TestOSDoctorBaselines(unittest.TestCase):
                 np.testing.assert_allclose(reloaded.scale_, sk_scaler.scale_, atol=1e-6, rtol=0.0)
                 self.assertAlmostEqual(reloaded.offset_, -0.54, places=6)
 
-            # Verify rule_diagnosis loads all 4 baselines without ever touching joblib.load
-            with patch.object(joblib, "load", side_effect=AssertionError("joblib.load must not be called")):
+            # Verify rule_diagnosis loads all 4 baselines without ever importing or calling joblib
+            with patch.dict(sys.modules, {"joblib": None}):
                 rule_bases = rule_diagnosis.load_all_baselines()
 
             self.assertEqual(sorted(rule_bases.keys()), [0, 1, 2, 3])
@@ -630,41 +634,43 @@ class TestOSDoctorBaselines(unittest.TestCase):
                     self.assertAlmostEqual(rule_bases[wid]["scale"][feat], float(shipped_scaler.scale_[idx]), places=6)
 
     def test_12_manifest_version_and_digest_tamper_rejected_before_unpickling(self):
-        """Manifest validation rejects sklearn version drift, feature mismatch, and SHA-256 tampering before joblib.load."""
+        """Manifest validation rejects sklearn version drift, feature mismatch, and SHA-256 tampering before loading models."""
         import shutil
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            m_copy = os.path.join(tmpdir, "iso_forest_idle.joblib")
+            m_copy = os.path.join(tmpdir, "iso_forest_idle.json")
             s_copy = os.path.join(tmpdir, "scaler_idle.json")
             manifest_copy = os.path.join(tmpdir, MANIFEST_FILENAME)
             shutil.copy2(WORKLOADS[0]["model_path"], m_copy)
             shutil.copy2(WORKLOADS[0]["scaler_path"], s_copy)
             shutil.copy2(os.path.join(OS_DOCTOR_MODELS_DIR, MANIFEST_FILENAME), manifest_copy)
 
-            # 1. Version mismatch rejected before unpickling
+            # 1. Version mismatch rejected before loading
             with open(manifest_copy, "r", encoding="utf-8") as fh:
                 manifest_data = json.load(fh)
-            orig_ver = manifest_data["models"]["iso_forest_idle.joblib"]["sklearn_version"]
-            manifest_data["models"]["iso_forest_idle.joblib"]["sklearn_version"] = "1.9.0"
+            orig_ver = manifest_data["models"]["iso_forest_idle.json"]["sklearn_version"]
+            manifest_data["models"]["iso_forest_idle.json"]["sklearn_version"] = "1.9.0"
             with open(manifest_copy, "w", encoding="utf-8") as fh:
                 json.dump(manifest_data, fh)
 
-            with patch.object(joblib, "load", side_effect=AssertionError("joblib.load should not run on bad manifest")):
+            custom_cfg = {0: {"name": "idle", "table": "os_doctor_train_i", "model_path": m_copy, "scaler_path": s_copy}}
+            with patch.object(JsonIsolationForest, "from_json_file", side_effect=AssertionError("from_json_file should not run on bad manifest")):
                 with self.assertRaisesRegex(ValueError, "scikit-learn version mismatch"):
                     verify_forest_manifest_entry(m_copy, 0, "idle")
+                self.assertEqual(load_available_models(workloads_cfg=custom_cfg), {})
 
-            # Restore version, corrupt SHA-256 -> rejected before unpickling
-            manifest_data["models"]["iso_forest_idle.joblib"]["sklearn_version"] = orig_ver
-            manifest_data["models"]["iso_forest_idle.joblib"]["sha256"] = "0" * 64
+            # Restore version, corrupt SHA-256 -> rejected before loading
+            manifest_data["models"]["iso_forest_idle.json"]["sklearn_version"] = orig_ver
+            manifest_data["models"]["iso_forest_idle.json"]["sha256"] = "0" * 64
             with open(manifest_copy, "w", encoding="utf-8") as fh:
                 json.dump(manifest_data, fh)
 
-            with patch.object(joblib, "load", side_effect=AssertionError("joblib.load should not run on bad sha256")):
+            with patch.object(JsonIsolationForest, "from_json_file", side_effect=AssertionError("from_json_file should not run on bad sha256")):
                 with self.assertRaisesRegex(ValueError, "SHA-256 digest mismatch"):
                     verify_forest_manifest_entry(m_copy, 0, "idle")
+                self.assertEqual(load_available_models(workloads_cfg=custom_cfg), {})
 
             # Degraded mode cleanly handles manifest validation failure without crashing
-            custom_cfg = {0: {"name": "idle", "table": "os_doctor_train_i", "model_path": m_copy, "scaler_path": s_copy}}
             loaded = load_available_models(workloads_cfg=custom_cfg)
             self.assertEqual(loaded, {})
 
@@ -700,7 +706,7 @@ class TestOSDoctorBaselines(unittest.TestCase):
 
                 host_dir = os.path.join(tmpdir, "host_models")
                 os.makedirs(host_dir, exist_ok=True)
-                hm = os.path.join(host_dir, "iso_forest_idle.joblib")
+                hm = os.path.join(host_dir, "iso_forest_idle.json")
                 hs = os.path.join(host_dir, "scaler_idle.json")
                 with open(hm, "wb") as f1, open(hs, "w", encoding="utf-8") as f2:
                     f1.write(b"stub")

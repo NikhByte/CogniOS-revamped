@@ -13,12 +13,12 @@ import hashlib
 import json
 import os
 import random
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 import warnings
 
-import joblib
 import numpy as np
 import pandas as pd
 from sklearn.preprocessing import LabelEncoder, StandardScaler
@@ -298,7 +298,7 @@ class TestFocusOSParity(unittest.TestCase):
             _insert_window_into_db(tmp_db, win_df)
 
             with warnings.catch_warnings(record=True) as caught, \
-                 patch.object(joblib, "load", side_effect=AssertionError("joblib.load forbidden in FocusOS")):
+                 patch.dict(sys.modules, {"joblib": None}):
                 warnings.simplefilter("always")
                 reset_predictor()
                 predictor = WorkloadPredictor()

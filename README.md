@@ -222,7 +222,7 @@ CogniOS/
 | **OS & Kernel Telemetry** | Linux `/proc` (`stat`, `vmstat`, `pressure/*`, `net/snmp`), `psutil` |
 | **Storage Engine** | SQLite 3 in Write-Ahead Logging (`WAL`) mode |
 | **Workload Classification** | XGBoost, scikit-learn, Deterministic Rule Attribution |
-| **Anomaly Detection** | Workload-Specific Isolation Forests & `RobustScaler` (scikit-learn, joblib) |
+| **Anomaly Detection** | Workload-Specific Isolation Forests & `RobustScaler` (Rust PyO3 + portable JSON baselines) |
 | **AI Explainability & Synthesis** | Groq Cloud API (`llama-3.3-70b-versatile`, `llama-3.1-8b-instant`) with Gemini / Ollama fallback |
 | **Frontend & Desktop UI** | Streamlit, Plotly, PySide6 (`QtWebEngineWidgets`) |
 | **System Integration** | `systemd` user service, `os.setpriority`, `libnotify` (`notify-send`) |

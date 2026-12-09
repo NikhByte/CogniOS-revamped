@@ -70,7 +70,7 @@ os_doctor/
 ├── i_forest_predict.py   # Workload-aware inference, RollingIQRCalibrator & guardrail fusion
 ├── llm_layer.py          # Groq / Gemini / Ollama diagnosis writer with rule_diagnosis fallback
 ├── rule_diagnosis.py     # Deterministic IQR baseline-deviation Linux diagnosis engine
-├── models/               # Shipped iso_forest_<workload>.joblib & scaler_<workload>.joblib (0..3)
+├── models/               # Shipped iso_forest_<workload>.json & scaler_<workload>.json (0..3)
 └── README.md             # Module overview and architecture guide
 ```
 
@@ -126,13 +126,13 @@ This module bridges transactional database storage and in-memory multi-dimension
 **Description:** Handles `sqlite3`-backed Linux baseline collection, multi-tier synthetic seeding (`seed_linux_baseline_tables`), and validated per-workload model training (`train_isolation_forest_model`, `train_all_workloads`) across `WORKLOADS[0..3]` (`idle`, `browsing`, `coding`, `gaming`).
 
 ## 1. `write_to_os_doctor_train()` & `train_isolation_forest_model()`
-**Description:** Reads and writes workload-specific training tables (`os_doctor_train_idle`, `os_doctor_train_browsing`, `os_doctor_train_coding`, `os_doctor_train_gaming`) directly via `sqlite3`, validates non-null Linux `/proc` telemetry and row counts (`>= 256`), fits a `RobustScaler` and `IsolationForest` per workload, and persists `scaler_<workload>.joblib` and `iso_forest_<workload>.joblib`.
+**Description:** Reads and writes workload-specific training tables (`os_doctor_train_idle`, `os_doctor_train_browsing`, `os_doctor_train_coding`, `os_doctor_train_gaming`) directly via `sqlite3`, validates non-null Linux `/proc` telemetry and row counts (`>= 256`), fits a `RobustScaler` and `IsolationForest` per workload, and persists portable `scaler_<workload>.json` and `iso_forest_<workload>.json` baselines alongside `manifest.json`.
 
 **Workflow:**
 - Connects to `os_doctor.db` via Python's built-in `sqlite3` module (no external ORM required).
 - Validates all 24 `ML_FEATURES` and rejects NULL `/proc` columns or tables with fewer than 256 rows.
 - Standardizes feature vectors using `RobustScaler` (median / IQR) and fits `IsolationForest(n_estimators=100, contamination=0.002, max_samples=256, max_features=1.0, random_state=42)`.
-- Exports per-workload `scaler_<workload>.joblib` and `iso_forest_<workload>.joblib` artifacts into `os_doctor/models/`.
+- Exports per-workload `scaler_<workload>.json` and `iso_forest_<workload>.json` artifacts into `os_doctor/models/`.
 
 ---
 
