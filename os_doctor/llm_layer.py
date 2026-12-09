@@ -536,13 +536,30 @@ def call_gemma(user_prompt: str, retries: int = 2) -> Optional[str]:
 
 
 _rule_baselines: Optional[Dict[int, dict]] = None
+_rule_baselines_sig: Optional[tuple] = None
+
+
+def _host_baseline_signature() -> tuple:
+    """Return filesystem signature of host-adapted scaler files for hot-reload checks."""
+    host_table = getattr(config, "HOST_WORKLOADS", None) or {}
+    sig = []
+    for wid in sorted(host_table):
+        spath = host_table[wid].get("scaler_path", "")
+        try:
+            st = os.stat(spath)
+            sig.append((wid, spath, st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.append((wid, spath, 0, 0))
+    return tuple(sig)
 
 
 def _get_rule_baselines() -> Dict[int, dict]:
     """Lazily load RobustScaler IQR baselines for offline rule-based fallback diagnosis."""
-    global _rule_baselines
-    if not _rule_baselines:
+    global _rule_baselines, _rule_baselines_sig
+    sig = _host_baseline_signature()
+    if not _rule_baselines or (_rule_baselines_sig is not None and sig != _rule_baselines_sig):
         _rule_baselines = load_all_baselines()
+        _rule_baselines_sig = sig
     return _rule_baselines
 
 

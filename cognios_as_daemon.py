@@ -45,10 +45,45 @@ from focusos.policy import get_policy
 from focusos.optimisation import apply_policy, restore_workload_state
 from focusos.models.classifier import predict_live_workload
 
+_doctor_workload_lock = threading.Lock()
 _current_doctor_workload = {"id": 0, "confidence": 0.0}
+_DOCTOR_WL_MAP = {
+    "IDLE": 0,
+    "BROWSING": 1,
+    "CODING": 2,
+    "COMPILATION": 2,
+    "MEDIA_PROCESSING": 2,
+    "GAMING": 3,
+    "VIDEO_CALL": 1,
+}
+
+
+def sync_doctor_workload_from_state(state: dict) -> tuple[int, float]:
+    """Update and return OS Doctor's synced (workload_id, confidence) from FocusOS state."""
+    cur_state = state.get("state")
+    raw_score = state.get("score", 0.0)
+    raw_conf = state.get("ml_confidence", 0.0)
+    score_val = float(raw_score) if raw_score is not None else 0.0
+    conf_val = float(raw_conf) if raw_conf is not None else 0.0
+
+    with _doctor_workload_lock:
+        if cur_state in (WorkloadState.CONFIRMED, WorkloadState.OPTIMIZED):
+            next_id = _DOCTOR_WL_MAP.get(str(state.get("workload", "")).upper(), 0)
+            next_conf = max(0.0, min(1.0, max(score_val, conf_val)))
+            _current_doctor_workload["id"] = next_id
+            _current_doctor_workload["confidence"] = next_conf
+        elif cur_state == WorkloadState.IDLE:
+            next_conf = max(0.0, min(1.0, max(score_val, conf_val, 0.70)))
+            _current_doctor_workload["id"] = 0
+            _current_doctor_workload["confidence"] = next_conf
+        else:
+            _current_doctor_workload["confidence"] = 0.0
+        return _current_doctor_workload["id"], _current_doctor_workload["confidence"]
+
 
 def _get_workload_for_doctor():
-    return _current_doctor_workload["id"], _current_doctor_workload["confidence"]
+    with _doctor_workload_lock:
+        return _current_doctor_workload["id"], _current_doctor_workload["confidence"]
 
 
 def _sanitize_json_payload(obj):
@@ -335,18 +370,7 @@ def run_rule_engine_loop(stop_event, publisher=None, eval_interval: float = 2.0)
                 state = state_manager.update(scores, sys_metrics_norm, ml_inference=ml_result)
 
                 # Dynamically sync confirmed FocusOS workload to OS Doctor anomaly baseline
-                wl_map = {
-                    "IDLE": 0, "BROWSING": 1, "CODING": 2, "COMPILATION": 2,
-                    "MEDIA_PROCESSING": 2, "GAMING": 3, "VIDEO_CALL": 1,
-                }
-                cur_state = state.get("state")
-                if cur_state in (WorkloadState.CONFIRMED, WorkloadState.OPTIMIZED, WorkloadState.IDLE):
-                    _current_doctor_workload["id"] = wl_map.get(state.get("workload", "").upper(), 0)
-                    raw_conf = state.get("ml_confidence", 0.0)
-                    conf_val = float(raw_conf) if raw_conf is not None else 0.0
-                    _current_doctor_workload["confidence"] = conf_val
-                else:
-                    _current_doctor_workload["confidence"] = 0.0
+                sync_doctor_workload_from_state(state)
 
                 # Persist telemetry event snapshot
                 db.write_workload_event(
