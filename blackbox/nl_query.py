@@ -1,22 +1,15 @@
-"""Natural-language query engine for CogniOS telemetry using Groq LLM API."""
+"""Deterministic-first natural-language queries over BlackBox telemetry."""
 
 import os
 import sys
 import re
 import sqlite3
 import threading
-from dotenv import load_dotenv
-from pathlib import Path
-
-load_dotenv(dotenv_path=Path(__file__).resolve().parent.parent / ".env")
-
-from groq import Groq
+from dataclasses import replace
 from blackbox.recorder import get_blackbox_conn
 from blackbox.replay import build_llm_context
 import config
-from config import GROQ_API_KEY, GROQ_MODEL
-
-load_dotenv()
+from utils.llm_client import LLMConfig, generate_text
 
 MAX_CHAT_HISTORY = 10
 
@@ -238,11 +231,8 @@ def query_telemetry(
             heartbeat_gap=crash_info.get('heartbeat_gap') if crash_info else None,
             systemd_crash=crash_info.get('systemd_crash') if crash_info else None
         )
-        full_user_content = (
-            f"Here is the telemetry context from CogniOS BlackBox:\n\n"
-            f"{context_str}\n\n"
-            f"User Question: {user_query}"
-        )
+        deterministic_response = _build_deterministic_response(user_query, context_str)
+        full_user_content = _build_polishing_prompt(user_query, deterministic_response)
         user_msg = {"role": "user", "content": full_user_content}
         history_user_msg = {"role": "user", "content": user_query}
         with _chat_history_lock:
@@ -254,11 +244,17 @@ def query_telemetry(
             model=model,
             stream=stream,
             api_key=api_key,
-            history=bounded_history
+            history=bounded_history,
+            offline_fallback=deterministic_response,
         )
         with _chat_history_lock:
             _chat_history.append(history_user_msg)
-            _chat_history.append({"role": "assistant", "content": response})
+            history_response = response
+            if response == deterministic_response:
+                history_response = (
+                    "Deterministic BlackBox replay evidence was returned for this telemetry window."
+                )
+            _chat_history.append({"role": "assistant", "content": history_response})
             if len(_chat_history) > MAX_CHAT_HISTORY:
                 del _chat_history[:-MAX_CHAT_HISTORY]
         
@@ -274,6 +270,35 @@ def query_telemetry(
             conn.close()
 
 
+def _build_deterministic_response(user_query: str, context: str) -> str:
+    """Return replay evidence even when no optional text provider is configured."""
+    normalized_context = context.strip()
+    if not normalized_context:
+        return (
+            "BlackBox has no telemetry context for this query. "
+            "Collect a telemetry window and retry."
+        )
+
+    prefix = f"BlackBox telemetry evidence for: {user_query.strip()}"
+    if "Total telemetry rows: 0" in normalized_context:
+        prefix += (
+            "\nInsufficient telemetry rows are available for a diagnosis; "
+            "the replay evidence is shown below."
+        )
+    return f"{prefix}\n\n{normalized_context}"
+
+
+def _build_polishing_prompt(user_query: str, deterministic_response: str) -> str:
+    """Ask an optional provider to summarize evidence without inventing facts."""
+    return (
+        "Answer the user question using only the deterministic BlackBox replay below. "
+        "Keep all metric values faithful to the replay. If it lacks enough evidence, "
+        "say that explicitly. Do not add markdown fences.\n\n"
+        f"User Question: {user_query}\n\n"
+        f"Deterministic Replay:\n{deterministic_response}"
+    )
+
+
 def _resolve_groq_model(model: str | None) -> str:
     if hasattr(config, "reload_config_overrides_if_changed"):
         config.reload_config_overrides_if_changed()
@@ -283,101 +308,60 @@ def _resolve_groq_model(model: str | None) -> str:
     return str(candidate).strip() or "llama-3.3-70b-versatile"
 
 
-def _groq_chat_completion(client, model, messages, stream, max_tokens, temperature):
-    resolved_model = _resolve_groq_model(model)
-    models_to_try = [resolved_model]
-    for fb in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant"):
-        if fb not in models_to_try:
-            models_to_try.append(fb)
-
-    last_exc = None
-    for m in models_to_try:
-        kwargs = {
-            "model": m,
-            "messages": messages,
-            "temperature": temperature,
-            "max_completion_tokens": max_tokens,
-            "top_p": 1,
-            "stream": stream,
-            "stop": None,
-        }
-        if "deepseek" in m.lower() or "r1" in m.lower():
-            kwargs["reasoning_format"] = "hidden"
-        try:
-            return client.chat.completions.create(**kwargs)
-        except Exception as exc:
-            err_msg = str(exc).lower()
-            if "reasoning_format" in err_msg:
-                kwargs.pop("reasoning_format", None)
-                try:
-                    return client.chat.completions.create(**kwargs)
-                except Exception as inner_exc:
-                    last_exc = inner_exc
-                    continue
-            last_exc = exc
-            if "not found" in err_msg or "does not exist" in err_msg or "decommissioned" in err_msg:
-                continue
-            raise exc
-    if last_exc:
-        raise last_exc
-
-
 def ask_groq(
     user_content: str,
     system_prompt: str = SYSTEM_PROMPT,
     model: str | None = None,
     stream: bool = True,
     api_key: str | None = None,
-    history: list | None = None
+    history: list | None = None,
+    offline_fallback: str | None = None,
 ) -> str:
+    """Compatibility wrapper around the shared optional-provider client.
+
+    The historic name remains public for dashboard callers. Provider setup and
+    retry behavior live in :mod:`utils.llm_client`; this module only assembles
+    the bounded conversation and supplies deterministic fallback text.
+    """
     if hasattr(config, "reload_config_overrides_if_changed"):
         config.reload_config_overrides_if_changed()
-    effective_api_key = api_key or os.environ.get("GROQ_API_KEY") or getattr(config, "GROQ_API_KEY", "") or GROQ_API_KEY
-    if not effective_api_key or effective_api_key == "your_groq_api_key_here":
-        raise ValueError(
-            "GROQ_API_KEY is not set or contains the default placeholder. "
-            "Please set your GROQ_API_KEY in the .env file."
-        )
 
-    effective_model = _resolve_groq_model(model)
-    client = Groq(api_key=effective_api_key)
-
-    messages = []
-    if system_prompt:
-        messages.append({"role": "system", "content": system_prompt})
-    if history:
-        messages += list(history)[-MAX_CHAT_HISTORY:]
+    messages = list(history or ())[-MAX_CHAT_HISTORY:]
     if user_content:
         messages.append({"role": "user", "content": user_content})
+    prompt = "\n\n".join(
+        f"{str(message.get('role', 'user')).upper()}: {message.get('content', '')}"
+        for message in messages
+        if isinstance(message, dict) and message.get("content")
+    )
 
+    provider_config = LLMConfig.from_environment(config_module=config)
+    provider_config = _with_groq_overrides(provider_config, model=model, api_key=api_key)
+    response = generate_text(
+        prompt,
+        system_prompt=system_prompt,
+        config=provider_config,
+        temperature=0.3,
+        max_tokens=1500,
+        retries=1,
+        offline_fallback=offline_fallback,
+    )
+    response_text = response or offline_fallback or "Optional language polishing is unavailable."
     if stream:
-        completion = _groq_chat_completion(
-            client=client,
-            model=effective_model,
-            messages=messages,
-            stream=True,
-            max_tokens=3000,
-            temperature=0.3,
-        )
+        print(response_text, flush=True)
+    return response_text
 
-        full_response = []
-        for chunk in completion:
-            content = chunk.choices[0].delta.content or ""
-            print(content, end="", flush=True)
-            full_response.append(content)
-        print()  # Newline after streaming finishes
-        return "".join(full_response)
-    else:
-        completion = _groq_chat_completion(
-            client=client,
-            model=effective_model,
-            messages=messages,
-            stream=False,
-            max_tokens=1500,
-            temperature=0.3,
-        )
-        response_text = completion.choices[0].message.content or ""
-        return response_text
+
+def _with_groq_overrides(provider_config, *, model: str | None, api_key: str | None):
+    """Apply legacy explicit Groq arguments to the shared immutable config."""
+    if not model and not api_key:
+        return provider_config
+    return replace(
+        provider_config,
+        groq_api_key=api_key or provider_config.groq_api_key,
+        groq_model=_resolve_groq_model(model) if model else provider_config.groq_model,
+        provider_order=("groq",),
+    )
 
 
 _chat_history_lock = threading.Lock()

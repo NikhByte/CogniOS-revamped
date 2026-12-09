@@ -240,15 +240,11 @@ class TestOSDoctorLLMLayerAndDefaults(unittest.TestCase):
             self.assertEqual(nl_query._chat_history[-1]["role"], "assistant")
 
             # Verify non-streaming ask_groq uses temperature=0.3 and caps direct history inputs
-            mock_client = MagicMock()
-            mock_client.chat.completions.create.return_value = SimpleNamespace(
-                choices=[SimpleNamespace(message=SimpleNamespace(content="CPU steady at 15%."))]
-            )
             oversized_history = [
                 {"role": "user" if i % 2 == 0 else "assistant", "content": f"msg {i}"}
                 for i in range(16)
             ]
-            with patch.object(nl_query, "Groq", return_value=mock_client):
+            with patch.object(nl_query, "generate_text", return_value="CPU steady at 15%.") as generate:
                 out = nl_query.ask_groq(
                     user_content="",
                     system_prompt="SYS",
@@ -258,11 +254,11 @@ class TestOSDoctorLLMLayerAndDefaults(unittest.TestCase):
                     history=oversized_history,
                 )
             self.assertEqual(out, "CPU steady at 15%.")
-            call_kwargs = mock_client.chat.completions.create.call_args.kwargs
+            call_kwargs = generate.call_args.kwargs
             self.assertAlmostEqual(call_kwargs["temperature"], 0.3)
-            self.assertEqual(call_kwargs["model"], "llama-3.3-70b-versatile")
-            # 1 system prompt + 10 capped history messages = 11 total messages
-            self.assertEqual(len(call_kwargs["messages"]), 11)
+            self.assertEqual(call_kwargs["config"].groq_model, "llama-3.3-70b-versatile")
+            self.assertEqual(call_kwargs["config"].provider_order, ("groq",))
+            self.assertEqual(generate.call_args.args[0].count("msg "), 10)
         finally:
             nl_query._chat_history.clear()
 

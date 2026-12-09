@@ -7,18 +7,6 @@ import sqlite3
 import threading
 from typing import Any, Dict, Optional
 
-try:
-    from groq import Groq
-except ImportError:
-    Groq = None
-
-try:
-    from google import genai
-    from google.genai import types
-except ImportError:
-    genai = None
-    types = None
-
 from os_doctor.alerts_db import create_connection, ensure_wal_mode, init_alerts_db
 from os_doctor.featuring import ML_FEATURES
 from os_doctor.rule_diagnosis import (
@@ -28,6 +16,7 @@ from os_doctor.rule_diagnosis import (
 )
 import config
 from config import ALERTS_DB_PATH, ALERTS_TABLE_NAME
+from utils.llm_client import LLMConfig, generate_text
 
 from dotenv import load_dotenv
 load_dotenv()
@@ -43,33 +32,16 @@ except ImportError:
 # Config
 # ---------------------------------------------------------------------------
 
-GROQ_API_KEY = (
-    os.environ.get("GROQ_API_KEY")
-    or getattr(config, "GROQ_API_KEY", "")
-)
-GROQ_MODEL = (
-    os.environ.get("GROQ_MODEL")
-    or getattr(config, "GROQ_MODEL", "llama-3.3-70b-versatile")
-)
-
-GEMMA_API_KEY = (
-    os.environ.get("GEMMA_API_KEY")
-    or os.environ.get("GEMINI_API_KEY")
-    or os.environ.get("gem_api_key")
-)
-GEMMA_MODEL = os.environ.get("GEMMA_MODEL", "gemma-4-26b-a4b-it")
-
-REQUEST_TIMEOUT_MS = 15_000        # fail fast rather than block the daemon loop
 POLL_INTERVAL_S = 10
-TOP_N_METRICS = 4                  # extra deviant metrics given to Groq for context
+TOP_N_METRICS = 4                  # extra deviant metrics given to the optional polisher
 COOLDOWN_SECONDS = 300             # skip re-calling the API for a near-identical anomaly
 
 DIAGNOSES_TABLE_NAME = "diagnoses"
 
-SYSTEM_PROMPT = """You are OSDoctor, a systems reliability assistant. You \
-will be given the single worst-offending process (name, pid, the metric \
-that flagged it, and its exact value), plus a few other deviant system \
-metrics for context.
+SYSTEM_PROMPT = """You are OSDoctor's wording assistant. A deterministic \
+diagnosis has already selected the issue, cause, action, severity, and \
+confidence. Improve only the wording of the supplied cause and suggested \
+action without changing their meaning.
 
 Respond with ONLY a JSON object, no markdown fences, no commentary, in \
 exactly this shape:
@@ -78,9 +50,8 @@ exactly this shape:
   "suggested_action": "<one concrete, actionable step>"
 }
 
-Do NOT invent numbers not given to you. Do NOT include severity or \
-confidence — those are computed separately. If no single process stands \
-out, base "cause" on the system-level metrics instead and say so plainly.
+Do NOT invent numbers or diagnoses. Do NOT include or change issue, severity, \
+or confidence. If the supplied diagnosis is already clear, return it unchanged.
 """
 
 
@@ -447,130 +418,38 @@ Other deviant system metrics:
 Respond with the JSON object described in your instructions."""
 
 
-# ---------------------------------------------------------------------------
-# LLM Diagnosis: Groq API (Primary) with multi-model fallback & optional Gemini
-# ---------------------------------------------------------------------------
+def build_polish_prompt(diagnosis: dict, top_process: Optional[dict], top_metrics: list) -> str:
+    """Give the polisher deterministic text plus bounded evidence for number checks."""
+    evidence = build_prompt(top_process, top_metrics)
+    deterministic = json.dumps(
+        {
+            "cause": diagnosis.get("cause") or "",
+            "suggested_action": diagnosis.get("suggested_action") or "",
+        },
+        ensure_ascii=True,
+    )
+    return (
+        "Polish the wording in this deterministic diagnosis while preserving its facts:\n"
+        f"{deterministic}\n\nEvidence (do not add facts beyond this):\n{evidence}"
+    )
 
-import requests
 
-OLLAMA_URL = "http://localhost:11434/api/generate"
+# ---------------------------------------------------------------------------
+# Optional wording polish through the shared provider client
+# ---------------------------------------------------------------------------
 
 def call_llm(user_prompt: str, retries: int = 2) -> Optional[str]:
-    """
-    Calls Groq API as primary engine, with fallback models and optional Gemini/Ollama.
-    """
-    if hasattr(config, "reload_config_overrides_if_changed"):
-        config.reload_config_overrides_if_changed()
-    # 1. Primary: Groq API
-    effective_groq_key = (
-        os.environ.get("GROQ_API_KEY")
-        or getattr(config, "GROQ_API_KEY", "")
+    """Return optional wording polish without owning provider/network setup."""
+    return generate_text(
+        user_prompt,
+        system_prompt=SYSTEM_PROMPT,
+        config=LLMConfig.from_environment(config_module=config),
+        response_json=True,
+        temperature=0.2,
+        max_tokens=300,
+        retries=retries,
+        offline_fallback=None,
     )
-    if effective_groq_key and effective_groq_key != "your_groq_api_key_here" and Groq is not None:
-        raw_model = (
-            os.environ.get("GROQ_MODEL")
-            or getattr(config, "GROQ_MODEL", "llama-3.3-70b-versatile")
-        )
-        configured_model = (
-            config._normalize_groq_model(raw_model)
-            if hasattr(config, "_normalize_groq_model")
-            else (raw_model or "llama-3.3-70b-versatile")
-        )
-        models_to_try = [configured_model]
-        for fallback in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant"):
-            if fallback not in models_to_try:
-                models_to_try.append(fallback)
-
-        try:
-            client = Groq(api_key=effective_groq_key, timeout=15.0)
-            for m in models_to_try:
-                try:
-                    completion = client.chat.completions.create(
-                        model=m,
-                        messages=[
-                            {"role": "system", "content": SYSTEM_PROMPT},
-                            {"role": "user", "content": user_prompt},
-                        ],
-                        temperature=0.2,
-                        max_tokens=300,
-                        response_format={"type": "json_object"},
-                    )
-                    text = completion.choices[0].message.content
-                    if text and text.strip():
-                        return text.strip()
-                except Exception as exc:
-                    err_s = str(exc).lower()
-                    if "response_format" in err_s or "json_object" in err_s:
-                        try:
-                            completion = client.chat.completions.create(
-                                model=m,
-                                messages=[
-                                    {"role": "system", "content": SYSTEM_PROMPT},
-                                    {"role": "user", "content": user_prompt},
-                                ],
-                                temperature=0.2,
-                                max_tokens=300,
-                            )
-                            text = completion.choices[0].message.content
-                            if text and text.strip():
-                                return text.strip()
-                        except Exception:
-                            pass
-                    print(f"[llm_layer] Groq attempt with '{m}' failed: {exc}")
-                    continue
-        except Exception as exc:
-            print(f"[llm_layer] Groq initialization error: {exc}")
-
-    # 2. Secondary fallback: Gemini API if GEMMA_API_KEY / GEMINI_API_KEY is configured
-    effective_gemma_key = (
-        os.environ.get("GEMMA_API_KEY")
-        or os.environ.get("GEMINI_API_KEY")
-        or os.environ.get("gem_api_key")
-        or GEMMA_API_KEY
-    )
-    effective_gemma_model = os.environ.get("GEMMA_MODEL") or os.environ.get("GEMINI_MODEL") or GEMMA_MODEL
-    if effective_gemma_key and genai is not None:
-        last_error = None
-        for attempt in range(retries + 1):
-            try:
-                client = genai.Client(
-                    api_key=effective_gemma_key,
-                    http_options=types.HttpOptions(timeout=REQUEST_TIMEOUT_MS),
-                )
-                response = client.models.generate_content(
-                    model=effective_gemma_model,
-                    contents=user_prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=SYSTEM_PROMPT,
-                        response_mime_type="application/json",
-                        temperature=0.2,
-                        max_output_tokens=200,
-                    ),
-                )
-                return getattr(response, "text", None)
-            except Exception as e:
-                last_error = e
-                time.sleep(1.5 * (attempt + 1))
-        print(f"[llm_layer] Gemini fallback failed: {last_error}")
-
-    # 3. Tertiary fallback: local Ollama server if running
-    try:
-        payload = {
-            "model": "gemma2:2b",
-            "system": SYSTEM_PROMPT,
-            "prompt": user_prompt,
-            "stream": False,
-            "options": {"temperature": 0.2},
-        }
-        resp = requests.post(OLLAMA_URL, json=payload, timeout=5)
-        if resp.status_code == 200:
-            text = resp.json().get("response", "")
-            if text:
-                return text
-    except Exception:
-        pass
-
-    return None
 
 # Alias for backward compatibility (delegates dynamically so patching either works)
 def call_gemma(user_prompt: str, retries: int = 2) -> Optional[str]:
@@ -674,29 +553,20 @@ def _build_rule_fallback_diagnosis(
 
 def parse_llm_response(raw_text: Optional[str]) -> dict:
     if not raw_text or not raw_text.strip():
-        return {
-            "cause": "Anomaly detected, but the explanation model returned no output.",
-            "suggested_action": "Check your GROQ_API_KEY and network connection.",
-        }
+        return {"cause": "", "suggested_action": ""}
 
     cleaned = raw_text.strip()
-    if cleaned.startswith("```"):
-        cleaned = cleaned.strip("`")
-        cleaned = cleaned.replace("json\n", "", 1).replace("json", "", 1)
-
     try:
         parsed = json.loads(cleaned)
         if not isinstance(parsed, dict):
-            return {"cause": cleaned[:500], "suggested_action": ""}
+            return {"cause": "", "suggested_action": ""}
         cause_val = parsed.get("cause")
         action_val = parsed.get("suggested_action")
-        return {
-            **parsed,
-            "cause": str(cause_val) if cause_val is not None else "unknown",
-            "suggested_action": str(action_val) if action_val is not None else "",
-        }
+        cause = str(cause_val).strip() if cause_val is not None else ""
+        action = str(action_val).strip() if action_val is not None else ""
+        return {"cause": cause[:1000], "suggested_action": action[:1000]}
     except json.JSONDecodeError:
-        return {"cause": cleaned[:500], "suggested_action": ""}
+        return {"cause": "", "suggested_action": ""}
 
 
 # ---------------------------------------------------------------------------
@@ -820,39 +690,51 @@ def process_alert(conn, alert_id, metadata_json, data_json):
     severity, confidence = compute_severity_and_confidence(anomaly_score, top_process)
     issue = determine_issue_label(top_process, top_metrics)
 
+    # Diagnosis is always complete offline. The optional model is only allowed
+    # to improve the wording of these deterministic cause/action fields.
+    deterministic = _build_rule_fallback_diagnosis(
+        raw_row,
+        metadata_row,
+        data_payload,
+        fallback_issue=issue,
+        fallback_confidence=confidence,
+    )
+    issue = deterministic["issue"]
+    confidence = deterministic["confidence"]
+    explanation_fields = {
+        "cause": deterministic["cause"],
+        "suggested_action": deterministic["suggested_action"],
+    }
+
     fingerprint = _fingerprint(top_process, anomaly_score)
     cached_fields = _get_cached_explanation(fingerprint)
 
     if cached_fields is not None:
         print(f"[llm_layer] alert {alert_id}: reusing recent explanation (cooldown active)")
-        llm_fields = cached_fields
+        explanation_fields.update({
+            key: value
+            for key, value in cached_fields.items()
+            if key in explanation_fields and isinstance(value, str) and value.strip()
+        })
     else:
-        prompt = build_prompt(top_process, top_metrics)
+        prompt = build_polish_prompt(explanation_fields, top_process, top_metrics)
         raw_response = call_gemma(prompt)
         if raw_response is not None and raw_response.strip():
-            llm_fields = parse_llm_response(raw_response)
-            # Only cache genuine LLM successes so transient outages retry on next alert.
-            _store_explanation(fingerprint, llm_fields)
-        else:
-            fallback_fields = _build_rule_fallback_diagnosis(
-                raw_row,
-                metadata_row,
-                data_payload,
-                fallback_issue=issue,
-                fallback_confidence=confidence,
-            )
-            issue = fallback_fields["issue"]
-            confidence = fallback_fields["confidence"]
-            llm_fields = {
-                "cause": fallback_fields["cause"],
-                "suggested_action": fallback_fields["suggested_action"],
+            polished = parse_llm_response(raw_response)
+            valid_polish = {
+                key: value
+                for key, value in polished.items()
+                if key in explanation_fields and isinstance(value, str) and value.strip()
             }
+            if valid_polish:
+                explanation_fields.update(valid_polish)
+                _store_explanation(fingerprint, dict(explanation_fields))
 
     diagnosis = {
         "issue": issue,
-        "cause": llm_fields.get("cause"),
+        "cause": explanation_fields["cause"],
         "severity": severity,
-        "suggested_action": llm_fields.get("suggested_action"),
+        "suggested_action": explanation_fields["suggested_action"],
         "confidence": confidence,
     }
 
