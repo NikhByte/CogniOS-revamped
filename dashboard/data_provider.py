@@ -8,6 +8,7 @@ Organized by functional subsystem:
   - Section 5: BlackBox Flight Recorder & AI Forensics (BlackBox)
 """
 
+import contextlib
 import json
 import logging
 import math
@@ -270,9 +271,8 @@ def get_daemon_status():
     # 3. Fallback: check if BlackBox heartbeat was updated within the last 8 seconds
     if not is_running and os.path.exists(bb_db_path):
         try:
-            hb_conn = sqlite3.connect(bb_db_path, timeout=0.5)
-            hb_row = hb_conn.execute("SELECT last_beat FROM blackbox_heartbeat WHERE id = 1").fetchone()
-            hb_conn.close()
+            with contextlib.closing(sqlite3.connect(bb_db_path, timeout=0.5)) as hb_conn:
+                hb_row = hb_conn.execute("SELECT last_beat FROM blackbox_heartbeat WHERE id = 1").fetchone()
             if hb_row and hb_row[0] and (time.time() - float(hb_row[0])) < 8.0:
                 is_running = True
                 if not start_time:
@@ -286,14 +286,13 @@ def get_daemon_status():
     if db_to_check and os.path.exists(db_to_check):
         try:
             start_t = time.perf_counter()
-            conn = sqlite3.connect(db_to_check, timeout=1.0)
-            res = conn.execute("PRAGMA journal_mode;").fetchone()
+            with contextlib.closing(sqlite3.connect(db_to_check, timeout=1.0)) as conn:
+                res = conn.execute("PRAGMA journal_mode;").fetchone()
             end_t = time.perf_counter()
 
             latency_ms = max(1, int(round((end_t - start_t) * 1000)))
             if res and str(res[0]).lower() == "wal":
                 wal_mode = True
-            conn.close()
         except Exception:
             latency_ms = 0
 
@@ -837,14 +836,13 @@ def _cached_telemetry_history(limit: int, db_path: str, _sim_key: str) -> pd.Dat
 
     try:
         if os.path.exists(db_path):
-            conn = sqlite3.connect(db_path, timeout=2.0)
-            df = pd.read_sql(f"""
-                SELECT id, timestamp, cpu_usage_percent as cpu, memory_percent as ram, 
-                       disk_read_mb_s as disk_read, disk_write_mb_s as disk_write
-                FROM layer1_sys 
-                ORDER BY id DESC LIMIT {int(limit)}
-            """, conn)
-            conn.close()
+            with contextlib.closing(sqlite3.connect(db_path, timeout=2.0)) as conn:
+                df = pd.read_sql(f"""
+                    SELECT id, timestamp, cpu_usage_percent as cpu, memory_percent as ram, 
+                           disk_read_mb_s as disk_read, disk_write_mb_s as disk_write
+                    FROM layer1_sys 
+                    ORDER BY id DESC LIMIT {int(limit)}
+                """, conn)
             if not df.empty:
                 latest_ts = df.iloc[0]['timestamp']
                 ts_val = to_utc_epoch(latest_ts)
@@ -1072,17 +1070,16 @@ def _cached_os_doctor_anomaly_score(alerts_db_path: str, _sim_key: str) -> dict:
 
     try:
         if os.path.exists(alerts_db_path):
-            conn = sqlite3.connect(alerts_db_path, timeout=2.0)
-            cursor = conn.cursor()
-            check_tbl = cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='alerts'").fetchone()
-            if check_tbl:
-                row = cursor.execute("SELECT data FROM alerts ORDER BY id DESC LIMIT 1").fetchone()
-                if row and row[0]:
-                    data_obj = json.loads(row[0])
-                    anom_score = data_obj.get("anomaly_score")
-                    if anom_score is not None:
-                        score = min(99, max(15, int(abs(anom_score) * 450)))
-            conn.close()
+            with contextlib.closing(sqlite3.connect(alerts_db_path, timeout=2.0)) as conn:
+                cursor = conn.cursor()
+                check_tbl = cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='alerts'").fetchone()
+                if check_tbl:
+                    row = cursor.execute("SELECT data FROM alerts ORDER BY id DESC LIMIT 1").fetchone()
+                    if row and row[0]:
+                        data_obj = json.loads(row[0])
+                        anom_score = data_obj.get("anomaly_score")
+                        if anom_score is not None:
+                            score = min(99, max(15, int(abs(anom_score) * 450)))
 
         if score == 12:
             metrics = get_live_system_metrics()
@@ -1214,69 +1211,68 @@ def _cached_os_doctor_diagnoses(alerts_db_path: str, limit: int, severity_filter
     diagnoses = []
     try:
         if os.path.exists(alerts_db_path):
-            conn = sqlite3.connect(alerts_db_path, timeout=2.0)
-            conn.row_factory = sqlite3.Row
-            cursor = conn.cursor()
+            with contextlib.closing(sqlite3.connect(alerts_db_path, timeout=2.0)) as conn:
+                conn.row_factory = sqlite3.Row
+                cursor = conn.cursor()
 
-            check_tbl = cursor.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='diagnoses'"
-            ).fetchone()
+                check_tbl = cursor.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='diagnoses'"
+                ).fetchone()
 
-            if check_tbl:
-                query = """
-                    SELECT d.id, d.alert_id, d.issue, d.cause, d.severity,
-                           d.suggested_action, d.confidence, d.created_at,
-                           a.metadata, a.data
-                    FROM diagnoses d
-                    JOIN alerts a ON d.alert_id = a.id
-                    ORDER BY d.id DESC
-                    LIMIT ?
-                """
-                rows = cursor.execute(query, (limit * 2,)).fetchall()
+                if check_tbl:
+                    query = """
+                        SELECT d.id, d.alert_id, d.issue, d.cause, d.severity,
+                               d.suggested_action, d.confidence, d.created_at,
+                               a.metadata, a.data
+                        FROM diagnoses d
+                        JOIN alerts a ON d.alert_id = a.id
+                        ORDER BY d.id DESC
+                        LIMIT ?
+                    """
+                    rows = cursor.execute(query, (limit * 2,)).fetchall()
 
-                for r in rows:
-                    row_dict = dict(r)
+                    for r in rows:
+                        row_dict = dict(r)
 
-                    sev = row_dict.get("severity") or "Low"
-                    if severity_filter and severity_filter != "All" and sev.lower() != severity_filter.lower():
-                        continue
-
-                    cause = row_dict.get("cause") or ""
-                    issue = row_dict.get("issue") or ""
-                    action = row_dict.get("suggested_action") or ""
-
-                    if search_query:
-                        sq = search_query.lower()
-                        if sq not in cause.lower() and sq not in issue.lower() and sq not in action.lower():
+                        sev = row_dict.get("severity") or "Low"
+                        if severity_filter and severity_filter != "All" and sev.lower() != severity_filter.lower():
                             continue
 
-                    try:
-                        meta_obj = json.loads(row_dict.get("metadata") or "{}")
-                    except Exception:
-                        meta_obj = {}
+                        cause = row_dict.get("cause") or ""
+                        issue = row_dict.get("issue") or ""
+                        action = row_dict.get("suggested_action") or ""
 
-                    try:
-                        data_obj = json.loads(row_dict.get("data") or "{}")
-                    except Exception:
-                        data_obj = {}
+                        if search_query:
+                            sq = search_query.lower()
+                            if sq not in cause.lower() and sq not in issue.lower() and sq not in action.lower():
+                                continue
 
-                    diagnoses.append({
-                        "id": row_dict.get("id"),
-                        "alert_id": row_dict.get("alert_id"),
-                        "issue": issue,
-                        "cause": cause,
-                        "severity": sev,
-                        "suggested_action": action,
-                        "confidence": float(row_dict.get("confidence") or 60.0),
-                        "created_at": _parse_timestamp(row_dict.get("created_at")),
-                        "metadata": meta_obj,
-                        "raw_metrics": data_obj.get("raw", {}),
-                        "scaled_metrics": data_obj.get("scaled", {}),
-                    })
+                        try:
+                            meta_obj = json.loads(row_dict.get("metadata") or "{}")
+                        except Exception:
+                            meta_obj = {}
 
-                    if len(diagnoses) >= limit:
-                        break
-            conn.close()
+                        try:
+                            data_obj = json.loads(row_dict.get("data") or "{}")
+                        except Exception:
+                            data_obj = {}
+
+                        diagnoses.append({
+                            "id": row_dict.get("id"),
+                            "alert_id": row_dict.get("alert_id"),
+                            "issue": issue,
+                            "cause": cause,
+                            "severity": sev,
+                            "suggested_action": action,
+                            "confidence": float(row_dict.get("confidence") or 60.0),
+                            "created_at": _parse_timestamp(row_dict.get("created_at")),
+                            "metadata": meta_obj,
+                            "raw_metrics": data_obj.get("raw", {}),
+                            "scaled_metrics": data_obj.get("scaled", {}),
+                        })
+
+                        if len(diagnoses) >= limit:
+                            break
     except Exception as e:
         print(f"[dashboard] Error fetching OS Doctor diagnoses: {e}")
 
@@ -1367,31 +1363,29 @@ def _cached_os_doctor_summary_stats(alerts_db_path: str) -> dict:
     }
     try:
         if os.path.exists(alerts_db_path):
-            conn = sqlite3.connect(alerts_db_path, timeout=2.0)
-            cursor = conn.cursor()
+            with contextlib.closing(sqlite3.connect(alerts_db_path, timeout=2.0)) as conn:
+                cursor = conn.cursor()
 
-            check_tbl = cursor.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='diagnoses'"
-            ).fetchone()
+                check_tbl = cursor.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='diagnoses'"
+                ).fetchone()
 
-            if check_tbl:
-                row = cursor.execute("""
-                    SELECT COUNT(*), 
-                           SUM(CASE WHEN LOWER(severity) IN ('high', 'critical') THEN 1 ELSE 0 END),
-                           AVG(confidence)
-                    FROM diagnoses
-                """).fetchone()
+                if check_tbl:
+                    row = cursor.execute("""
+                        SELECT COUNT(*), 
+                               SUM(CASE WHEN LOWER(severity) IN ('high', 'critical') THEN 1 ELSE 0 END),
+                               AVG(confidence)
+                        FROM diagnoses
+                    """).fetchone()
 
-                if row and row[0]:
-                    stats["total_diagnoses"] = row[0]
-                    stats["critical_high_count"] = row[1] or 0
-                    stats["avg_confidence"] = round(row[2] or 60.0, 1)
+                    if row and row[0]:
+                        stats["total_diagnoses"] = row[0]
+                        stats["critical_high_count"] = row[1] or 0
+                        stats["avg_confidence"] = round(row[2] or 60.0, 1)
 
-                latest_row = cursor.execute("SELECT issue FROM diagnoses ORDER BY id DESC LIMIT 1").fetchone()
-                if latest_row and latest_row[0]:
-                    stats["latest_issue"] = latest_row[0]
-
-            conn.close()
+                    latest_row = cursor.execute("SELECT issue FROM diagnoses ORDER BY id DESC LIMIT 1").fetchone()
+                    if latest_row and latest_row[0]:
+                        stats["latest_issue"] = latest_row[0]
     except Exception:
         pass
 
@@ -1523,13 +1517,12 @@ def get_latest_focusos_state():
     telem_db_path = _resolve_db_path()
     try:
         if os.path.exists(telem_db_path):
-            conn = sqlite3.connect(telem_db_path, timeout=2.0)
-            conn.row_factory = sqlite3.Row
-            cur = conn.cursor()
-            row = cur.execute(
-                "SELECT * FROM workload_events ORDER BY rowid DESC LIMIT 1"
-            ).fetchone()
-            conn.close()
+            with contextlib.closing(sqlite3.connect(telem_db_path, timeout=2.0)) as conn:
+                conn.row_factory = sqlite3.Row
+                cur = conn.cursor()
+                row = cur.execute(
+                    "SELECT * FROM workload_events ORDER BY rowid DESC LIMIT 1"
+                ).fetchone()
 
             if row:
                 row_dict = dict(row)
@@ -1697,13 +1690,12 @@ def get_processor_affinity_matrix():
 def _cached_focusos_events(db_path: str) -> list[dict]:
     try:
         if os.path.exists(db_path):
-            conn = sqlite3.connect(db_path, timeout=2.0)
-            df = pd.read_sql(
-                "SELECT timestamp, pid, process_name, workload, action, old_value, new_value, reason, success "
-                "FROM optimization_events ORDER BY rowid DESC LIMIT 20",
-                conn
-            )
-            conn.close()
+            with contextlib.closing(sqlite3.connect(db_path, timeout=2.0)) as conn:
+                df = pd.read_sql(
+                    "SELECT timestamp, pid, process_name, workload, action, old_value, new_value, reason, success "
+                    "FROM optimization_events ORDER BY rowid DESC LIMIT 20",
+                    conn
+                )
 
             if not df.empty:
                 events = []
@@ -1754,10 +1746,9 @@ def get_focusos_events():
 def _cached_blackbox_buffer_status(bb_db_path: str, retention_min: int) -> dict:
     try:
         if os.path.exists(bb_db_path):
-            conn = sqlite3.connect(bb_db_path, timeout=1.0)
-            row_count = conn.execute("SELECT count(*) FROM blackbox_telemetry").fetchone()[0]
-            oldest_row = conn.execute("SELECT min(timestamp), max(timestamp) FROM blackbox_telemetry").fetchone()
-            conn.close()
+            with contextlib.closing(sqlite3.connect(bb_db_path, timeout=1.0)) as conn:
+                row_count = conn.execute("SELECT count(*) FROM blackbox_telemetry").fetchone()[0]
+                oldest_row = conn.execute("SELECT min(timestamp), max(timestamp) FROM blackbox_telemetry").fetchone()
 
             size_kb = round(os.path.getsize(bb_db_path) / 1024, 1)
             oldest_ts, newest_ts = oldest_row if oldest_row else (None, None)
@@ -1802,9 +1793,8 @@ def _cached_blackbox_heartbeat_status(bb_db_path: str, telem_db_path: str, crash
     try:
         db_path = bb_db_path if os.path.exists(bb_db_path) else telem_db_path
         if os.path.exists(db_path):
-            conn = sqlite3.connect(db_path, timeout=1.0)
-            row = conn.execute("SELECT last_beat, graceful_shutdown FROM blackbox_heartbeat WHERE id = 1").fetchone()
-            conn.close()
+            with contextlib.closing(sqlite3.connect(db_path, timeout=1.0)) as conn:
+                row = conn.execute("SELECT last_beat, graceful_shutdown FROM blackbox_heartbeat WHERE id = 1").fetchone()
             if row:
                 last_beat, graceful = row
                 gap = max(0.0, round(time.time() - last_beat, 1))
@@ -1962,14 +1952,13 @@ def _cached_blackbox_snapshot(
     zscore_series = _empty_zscore_series(end_time)
     if not os.path.exists(bb_db_path) and os.path.exists(telem_db_path) and analyze_window_numpy is not None:
         try:
-            conn = sqlite3.connect(telem_db_path, timeout=2.0)
-            cur = conn.execute(
-                "SELECT timestamp, cpu_usage_percent, memory_percent, swap_percent "
-                "FROM layer1_sys ORDER BY id DESC LIMIT 1800"
-            )
-            cols = [d[0] for d in cur.description]
-            raw_rows = [dict(zip(cols, r)) for r in cur.fetchall()][::-1]
-            conn.close()
+            with contextlib.closing(sqlite3.connect(telem_db_path, timeout=2.0)) as conn:
+                cur = conn.execute(
+                    "SELECT timestamp, cpu_usage_percent, memory_percent, swap_percent "
+                    "FROM layer1_sys ORDER BY id DESC LIMIT 1800"
+                )
+                cols = [d[0] for d in cur.description]
+                raw_rows = [dict(zip(cols, r)) for r in cur.fetchall()][::-1]
             filtered = []
             for r in raw_rows:
                 ep = to_utc_epoch(r.get("timestamp"))
