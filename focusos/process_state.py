@@ -1,7 +1,9 @@
 """Process State Registry for tracking original process scheduling parameters and performing rollbacks."""
 
 import json
+import os
 import sqlite3
+import sys
 import time
 import psutil
 
@@ -9,12 +11,16 @@ try:
     import config
     from config import DB_PATH
 except ImportError:
-    import os
-    import sys
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     import config
     from config import DB_PATH
-import os
+
+from focusos.kernel import get_rust_kernel
+
+try:
+    _CLK_TCK = float(os.sysconf("SC_CLK_TCK"))
+except (AttributeError, ValueError, OSError):
+    _CLK_TCK = 100.0
 
 # Global in-memory cache: pid -> original state dict
 _registry = {}
@@ -342,8 +348,58 @@ def _restore_process_impl(pid: int, db_path: str | None = None, *, persist: bool
         return False, True
 
 
+def _can_use_rust_rollback() -> bool:
+    """Return True when the Linux Rust batch rollback fast path should be used."""
+    if sys.platform != "linux":
+        return False
+    kernel = get_rust_kernel()
+    if kernel is None or not hasattr(kernel, "restore_batch_rs"):
+        return False
+    pcls = getattr(psutil, "Process", None)
+    if (
+        getattr(pcls, "__module__", None) != "psutil"
+        or getattr(pcls, "__name__", None) != "Process"
+    ):
+        return False
+    return True
+
+
+def _build_rust_restore_entry(pid: int, data: dict):
+    io = _deserialize_ionice(data.get("original_ionice"))
+    io_tuple = None
+    if isinstance(io, list) and len(io) >= 1:
+        io_tuple = (int(io[0]), int(io[1]) if len(io) > 1 and io[1] is not None else 0)
+    raw_st = data.get("starttime_ticks")
+    st_ticks = int(raw_st) if raw_st is not None else None
+    aff = [int(c) for c in (data.get("original_affinity") or [])]
+    return (
+        int(pid),
+        float(data.get("create_time", 0.0)),
+        st_ticks,
+        int(data.get("original_nice", 0)),
+        aff,
+        io_tuple,
+    )
+
+
 def restore_process(pid: int, db_path: str | None = None) -> bool:
     """Restores saved scheduling parameters to a specific process."""
+    if _can_use_rust_rollback():
+        target_db = _ensure_loaded(db_path)
+        if pid not in _registry:
+            return False
+        kernel = get_rust_kernel()
+        results = kernel.restore_batch_rs(
+            [_build_rust_restore_entry(pid, _registry[pid])],
+            _CLK_TCK,
+        )
+        if not results:
+            return False
+        _, ok, remove_db = results[0]
+        if remove_db:
+            _registry.pop(pid, None)
+            _db_delete_batch([pid], db_path=target_db)
+        return bool(ok)
     restored, _ = _restore_process_impl(pid, db_path=db_path, persist=True)
     return restored
 
@@ -351,9 +407,28 @@ def restore_process(pid: int, db_path: str | None = None) -> bool:
 def restore_all(db_path: str | None = None) -> int:
     """Restores all tracked processes to their original scheduling parameters in a single DB batch."""
     target_db = _ensure_loaded(db_path)
-    restored_count = 0
     pids = list(_registry.keys())
-    to_delete: list[int] = []
+    if not pids:
+        return 0
+
+    if _can_use_rust_rollback():
+        kernel = get_rust_kernel()
+        entries = [_build_rust_restore_entry(pid, _registry[pid]) for pid in pids]
+        results = kernel.restore_batch_rs(entries, _CLK_TCK)
+        restored_count = 0
+        to_delete: list[int] = []
+        for pid, ok, remove_db in results:
+            if ok:
+                restored_count += 1
+            if remove_db:
+                _registry.pop(pid, None)
+                to_delete.append(pid)
+        if to_delete:
+            _db_delete_batch(to_delete, db_path=target_db)
+        return restored_count
+
+    restored_count = 0
+    to_delete = []
 
     for pid in pids:
         ok, remove_db = _restore_process_impl(pid, db_path=target_db, persist=False)
