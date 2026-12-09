@@ -2,12 +2,12 @@
 
 > **Handoff Rule:** Read this file **first** at the start of every run on `CogniOS-revamped`, verify live state (`git status --short`, `gh pr list`, `jules tasks list`), and update every section below before finishing the run. Only record directly observed commits, file paths, PR/task states, and post-edit test/benchmark results.
 >
-> **Last Updated:** `2026-12-09 21:24 IST` (completed **Phase `R3` (`R3.1`–`R3.5`)**; `R4.1` live daemon/browser check ready next)
+> **Last Updated:** `2026-12-09 21:54 IST` (completed **Phase `R0`–`R4` (`R4.1` Exit Gate Verified)**)
 
 ## 1. Project Overview
 * **Goal:** Stabilize, simplify, and maintain **CogniOS** (`NikhByte/CogniOS-revamped`) following [RECOVERY_PLAN.md](RECOVERY_PLAN.md) cleanly across **Codex** and **Antigravity** sessions, keeping PR #1–#15 Rust migrations (`rust/focusos_kernel`) green while fixing host safety, calibration, and UI truthfulness before picking up parked ambitious items.
 * **Tech Stack:** Python `>=3.11` (runtime venv `.venv` on Python 3.14), Rust + PyO3 (`maturin`, `abi3-py310` crate `rust/focusos_kernel`), SQLite (WAL mode), NumPy, Pandas, `scikit-learn==1.9.1`, `xgboost==3.4.1`, Streamlit, Plotly, optional `PySide6` (`desktop` extra), Groq (`groq`) & Gemini (`google-genai`), `/proc` + `/sys` + PSI Linux telemetry.
-* **Current Phase:** Executing [RECOVERY_PLAN.md](RECOVERY_PLAN.md) (`Phase R0`–`Phase R3` **100% done**; next **`R4.1`** — final live daemon + browser + DB + CI verification).
+* **Current Phase:** [RECOVERY_PLAN.md](RECOVERY_PLAN.md) **`Phase R0`–`Phase R4` 100% DONE**; parked ambitious roadmap items (`A1`–`A5`) live in `RECOVERY_PLAN.md` Section 5.
 
 ## 2. Completed Work (Done)
 * **PRs #1, #3–#11 & Direct Rust Migrations (`d8500c3`..`8c08d4d`, `aabe057`):**
@@ -74,14 +74,16 @@
   * Prior to merging any Stitch PR, review full diff + test locally; comment in natural language as `@NikhByte` if ambiguous, fix minor issues directly, and always explain changes to the user before merging.
 
 ## 3. Current State & Blockers
-* **Working (`main` @ `06f45c0` + `R3.5`, `.venv` rebuilt):**
+* **Working (`main` @ `b977887` + `R4.1`, `.venv` rebuilt):**
   * `RUSTFLAGS="-D warnings" cargo test --manifest-path rust/focusos_kernel/Cargo.toml`: **`15 passed; 0 failed`** (`0` warnings).
   * `maturin develop --release`: **`0` compiler warnings** (`focusos-kernel-0.1.0`).
   * `.venv/bin/pytest -q`: **`128 passed, 1 warning in 19.09s`** (external `google/genai/types.py:42` `DeprecationWarning` only).
   * `.venv/bin/python -W error::ResourceWarning -m unittest discover -s tests -q`: **`Ran 128 tests in 17.174s`, `OK`** (`0` ResourceWarnings).
-  * `.venv/bin/python main.py --profile-overhead`: exited cleanly with `0` sklearn warnings (`models_loaded: 4`, `0.84 ms` combined tick).
+  * `.venv/bin/python overhead.py --ticks 40 --hotspots`: `os_doctor=0.473 ms`, `focusos=0.821 ms` (`47.9x` speedup, `0.178 ms` 50k-SQLite), `blackbox=0.030 ms`.
+  * GitHub Actions CI: `4834239` (`perf(r3.5)...`) **`SUCCESS`**.
+  * Live daemon (`cognios_as_daemon.py`) + Streamlit (`http://127.0.0.1:8501`): verified across all 4 views + Config/Help dialogs (`0` UI exceptions, `0` log errors, clean `SIGTERM` shutdown `exit 0`, `graceful_shutdown=1`, `process_state_registry=0`, `os_doctor.db` `6` calibration ticks).
 * **Active / In-Progress:**
-  * `0` open GitHub PRs; `Phase R0`–`Phase R3` complete; next **`R4.1`** live daemon + browser verification (deferred to save tokens).
+  * `0` open GitHub PRs; **`R0`–`R4` stabilization plan complete**. Ready for parked `A1`–`A5` work in `RECOVERY_PLAN.md` Section 5 when desired.
 * **Constraints / Gotchas:**
   * `tests/test_code_health.py` forbids SQLite connections, network calls, and `sklearn.fit()` at module import time in non-test `.py` files, and requires all non-test `.py` modules to remain reachable from the 6 `ENTRYPOINTS` (`main.py`, `cognios_as_daemon.py`, `dashboard/app.py`, `os_doctor/os_doctor_db.py`, `os_doctor/i_forest_train.py`, `focusos/models/classifier.py`).
   * Pruned heavy packages (`sqlalchemy`, `matplotlib`, `seaborn`, `umap`) must remain absent (enforced in `.github/workflows/code-health.yml`).
