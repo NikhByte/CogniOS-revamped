@@ -5,10 +5,10 @@
 ---
 
 ## 1. Active Checkpoint (Read & Update Every Run)
-* **Current Branch / Baseline:** `main` @ `9014561` + `R2.3` complete & verified
-* **Next Checklist Item (`[ ]`):** **`R2.4`** — Replace static/synthetic UI placeholders with genuine live status states (`dashboard/app.py`, `dashboard/views/os_doctor_view.py`, `dashboard/data_provider.py`)
-* **In-Progress Notes / Partial Work:** `R2.3 complete & verified; proceeding directly to R2.4`
-* **Last Verified By:** `Antigravity` on `2026-12-09 17:45 IST` (`124` pytest passed after `R2.3` extended process table alignment)
+* **Current Branch / Baseline:** `main` @ `56fa24e` + `R2.4` complete (full **Phase `R2` done**)
+* **Next Checklist Item (`[ ]`):** **`R3.1`** — Prune legacy `5.57 MB` `.joblib` pickles or decouple runtime tests/config from `.joblib`
+* **In-Progress Notes / Partial Work:** `Phase R2 (R2.1–R2.4) 100% complete & verified; starting Phase R3 simplification`
+* **Last Verified By:** `Antigravity` on `2026-12-09 17:48 IST` (`125` pytest passed after `R2.4` genuine dashboard status & CPU split)
 * **Rule for Switching Between Codex & Antigravity:** Never rely on chat memory across tools. Before stopping or switching, update this block, mark completed checkboxes `[x]` (or `[~]` if paused mid-step with notes), append a row to **Section 6**, update `HANDOFF.md` once PR #15 is merged, commit, and push `main`.
 
 ---
@@ -72,13 +72,8 @@
   * Added warmup smoothing (`n < 120`: full-window dispersion + warmup std floors `5.0`/`2.5`/`2.0`/`2.0` while preserving exact steady-state floors for `n >= 120`) symmetrically across `blackbox/replay.py` and `rust/focusos_kernel/src/lib.rs` (`bb_compute_baseline`), added Cargo test `test_blackbox_warmup_baseline_smoothing`, and added Rust-vs-Python parity test `test_04_cold_start_warmup_zscore_smoothing_parity` in `tests/test_blackbox_parity.py`. Verified: `cargo test` `15 passed`, `maturin develop --release` `0` warnings, `.venv/bin/pytest -q` `123 passed`.
 - [x] **`R2.3` Make `System Overview` Process Table match its label (`Top 20` vs `Top 10`)**
   * Added `dp.get_extended_processes_list(20)` (TTL-cached live `sample_top_processes(top_n=20)` with `_read_fresh_sqlite_processes()` fallback) and `system_overview.format_extended_process_label()` so the expander header count and table row count always agree (showing real 20 live rows instead of truncating to 6); added `test_08` in `tests/test_unified_process_publisher.py`. Verified: `.venv/bin/pytest -q` `124 passed`.
-- [ ] **`R2.4` Replace static/synthetic UI placeholders with genuine live status states**
-  * Files: `dashboard/app.py`, `dashboard/views/os_doctor_view.py`, `dashboard/data_provider.py`.
-  * Action:
-    1. Bind sidebar `DAEMON ONLINE` / `DAEMON IDLE` badge to real `daemon_status['is_running']` (`app.py:1335`).
-    2. Show `WARMING UP` / active host-adapted vs shipped baseline badge accurately instead of hardcoded `"MODEL: i-Forest (L4)"` + synthetic `int(cpu*0.55 + mem*0.45)` score (`os_doctor_view.py:97`, `data_provider.py:1084`).
-    3. Make OS Doctor CPU Time `User / Sys` progress bar proportional to actual `user_s` and `sys_s` instead of hardcoded `width:70%` / `width:30%` (`os_doctor_view.py:322-325`).
-  * Verify: Headless/unit render checks verifying idle, warmup, and active states reflect real DB/daemon state.
+- [x] **`R2.4` Replace static/synthetic UI placeholders with genuine live status states**
+  * Bound sidebar daemon status pill cleanly to `daemon_status["is_running"]` (`DAEMON ONLINE` vs `DAEMON IDLE` via `render_sidebar_daemon_badge()` in `dashboard/app.py`), replaced synthetic `int(cpu*0.55 + mem*0.45)` + hardcoded `"MODEL: i-Forest (L4)"` with genuine `WARMING UP` / `NOMINAL` / `Host-Adapted X/4` / alert index in `dashboard/data_provider.py` + `dashboard/views/os_doctor_view.py`, wired real proportional `User / Sys` bar via `compute_cpu_time_split()`, and added `test_13` in `tests/test_os_doctor_baselines.py`. Verified: `.venv/bin/pytest -q` `125 passed`.
 
 ### Phase R3 — Simplify Architecture, Remove Dead Baggage & Speed Up Loops
 - [ ] **`R3.1` Prune legacy `5.57 MB` `.joblib` pickles or decouple runtime tests/config from `.joblib`**
@@ -147,4 +142,5 @@
 | `2026-12-09 17:32` | Antigravity | `R1.7` (NL Query & LLM Guards) | `main` (`3c60425`) | Fixed `blackbox/nl_query.py` off-topic regexes & locked concise `_chat_history`, added expiry-pruned cache & strict payload/float validation in `os_doctor/llm_layer.py`, and added `test_10` in `tests/test_os_doctor_llm_layer.py`. Phase `R1` complete! Verified: `.venv/bin/pytest -q` `121 passed`. |
 | `2026-12-09 17:35` | Antigravity | `R2.1` (`ai_postmortem` Sync) | `main` (`R2.1`) | Added `sync_ai_postmortem_state()` in `dashboard/views/blackbox_view.py` + override reload in `get_ai_post_mortem()`, keeping executive incident counts synchronized with `Replay & Baselines` and clearing custom Q&A on scrub change; added `test_10` in `tests/test_blackbox_numpy_ttl_unification.py`. Verified: `.venv/bin/pytest -q` `122 passed`. |
 | `2026-12-09 17:40` | Antigravity | `R2.2` (Cold-Start Z-Score Smoothing) | `main` (`9014561`) | Added synchronized `n < 120` warmup std floor + full-window dispersion smoothing across `blackbox/replay.py` and `rust/focusos_kernel/src/lib.rs` (`bb_compute_baseline`), preserving `n >= 120` parity while preventing `46.5σ` cold-start cliffs; added Cargo & `test_blackbox_parity.py:test_04`. Verified: `cargo test` `15 passed`, `maturin` `0` warnings, `.venv/bin/pytest -q` `123 passed`. |
-| `2026-12-09 17:45` | Antigravity | `R2.3` (Extended Process Table) | `main` (`R2.3`) | Added `dp.get_extended_processes_list(20)` & `system_overview.format_extended_process_label()` matching table count cleanly with `test_08` in `tests/test_unified_process_publisher.py`. Verified: `.venv/bin/pytest -q` `124 passed`. |
+| `2026-12-09 17:45` | Antigravity | `R2.3` (Extended Process Table) | `main` (`56fa24e`) | Added `dp.get_extended_processes_list(20)` & `system_overview.format_extended_process_label()` matching table count cleanly with `test_08` in `tests/test_unified_process_publisher.py`. Verified: `.venv/bin/pytest -q` `124 passed`. |
+| `2026-12-09 17:48` | Antigravity | `R2.4` (Honest UI Status States) | `main` (`R2.4`) | Bound sidebar daemon pill (`render_sidebar_daemon_badge()`), replaced synthetic OS Doctor index & `"L4"` label with real `WARMING UP` / `NOMINAL` / `Host-Adapted` status, wired proportional `compute_cpu_time_split()`, and added `test_13` in `tests/test_os_doctor_baselines.py`. Phase `R2` complete! Verified: `.venv/bin/pytest -q` `125 passed`. |

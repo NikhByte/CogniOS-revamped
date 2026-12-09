@@ -1,9 +1,27 @@
 """OS Doctor AI Anomaly Diagnostics View matching modern cyber-command design."""
 
+import math
 import streamlit as st
 import plotly.graph_objects as go
 import dashboard.data_provider as dp
 import config
+
+
+def compute_cpu_time_split(user_time, sys_time) -> tuple[float, float]:
+    """Return proportional (user_pct, sys_pct) in [0, 100] from CPU user/sys seconds."""
+    try:
+        u = max(0.0, float(user_time))
+        s = max(0.0, float(sys_time))
+    except (TypeError, ValueError):
+        return 0.0, 0.0
+    if not (math.isfinite(u) and math.isfinite(s)):
+        return 0.0, 0.0
+    total = u + s
+    if total <= 0.0:
+        return 0.0, 0.0
+    user_pct = round((u / total) * 100.0, 1)
+    sys_pct = round(100.0 - user_pct, 1)
+    return user_pct, sys_pct
 
 
 def _render_fragment():
@@ -11,10 +29,11 @@ def _render_fragment():
     hogs = dp.get_resource_hogs_heatmap()
     stats = dp.get_os_doctor_summary_stats()
 
-    score_val = diag_score.get('score', 12)
-    score_status = diag_score.get('status', 'LOW RISK')
+    score_val = diag_score.get("score", 0)
+    score_status = diag_score.get("status", "NOMINAL")
+    model_label = diag_score.get("model_label", "MODEL: i-Forest (Shipped Baseline)")
 
-    # Color scheme based on anomaly severity
+    # Color scheme based on anomaly severity or warmup state
     if score_val > 75 or "HIGH" in score_status:
         score_color = "#ef4444"
         score_bg = "rgba(239, 68, 68, 0.15)"
@@ -23,6 +42,10 @@ def _render_fragment():
         score_color = "#f59e0b"
         score_bg = "rgba(245, 158, 11, 0.15)"
         bar_color = "#f59e0b"
+    elif "WARMING" in score_status:
+        score_color = "#38bdf8"
+        score_bg = "rgba(56, 189, 248, 0.15)"
+        bar_color = "#38bdf8"
     else:
         score_color = "#00f5c4"
         score_bg = "rgba(0, 245, 196, 0.12)"
@@ -93,7 +116,7 @@ def _render_fragment():
                     </div>
                 </div>
                 <div style="border-top:1px solid rgba(255,255,255,0.06); padding-top:12px; margin-top:6px; display:flex; justify-content:space-between; align-items:center;">
-                    <span style="font-size:11px; color:#64748b; font-family:'JetBrains Mono';">MODEL: i-Forest (L4)</span>
+                    <span style="font-size:11px; color:#64748b; font-family:'JetBrains Mono';">{model_label}</span>
                     <span style="background:{score_bg}; color:{score_color}; font-size:11px; font-weight:800; font-family:'JetBrains Mono'; padding:3px 10px; border-radius:6px; border:1px solid {score_color};">{score_status}</span>
                 </div>
             </div>
@@ -311,6 +334,7 @@ def _render_fragment():
             """)
 
         with d2:
+            user_pct, sys_pct = compute_cpu_time_split(drill.get('user_time'), drill.get('sys_time'))
             st.html(f"""
                 <div style="background:linear-gradient(180deg, #101726 0%, #0a0f19 100%); border:1px solid rgba(255,255,255,0.06); border-radius:10px; padding:16px;">
                     <div style="font-size:10.5px; color:#64748b; font-family:'JetBrains Mono'; font-weight:700; text-transform:uppercase;">CPU Time ({drill.get('thread_count', 1)} Threads)</div>
@@ -319,8 +343,8 @@ def _render_fragment():
                         <span>Sys: <strong style="color:#f59e0b;">{drill.get('sys_time', 'N/A')}s</strong></span>
                     </div>
                     <div style="background:#131c2a; height:5px; border-radius:3px; margin-top:10px; display:flex; overflow:hidden;">
-                        <div style="background:#38bdf8; width:70%; height:100%;"></div>
-                        <div style="background:#f59e0b; width:30%; height:100%;"></div>
+                        <div style="background:#38bdf8; width:{user_pct:.1f}%; height:100%;"></div>
+                        <div style="background:#f59e0b; width:{sys_pct:.1f}%; height:100%;"></div>
                     </div>
                 </div>
             """)
