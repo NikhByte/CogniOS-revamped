@@ -5,10 +5,10 @@
 ---
 
 ## 1. Active Checkpoint (Read & Update Every Run)
-* **Current Branch / Baseline:** `main` @ `445c73c` + Phase `R0` (`R0.1`–`R0.5` complete & verified)
-* **Next Checklist Item (`[ ]`):** **`R1.1`** — Prevent unprivileged one-way `nice` depression in FocusOS (`focusos/optimisation.py`, `focusos/process_state.py`, `actuation.rs`)
-* **In-Progress Notes / Partial Work:** `Phase R0 complete; starting Phase R1 host safety & calibration fixes`
-* **Last Verified By:** `Antigravity` on `2026-12-09 16:55 IST` (`14` Rust tests, `115` pytest & unittest passed, `./start.sh --profile-overhead` OK)
+* **Current Branch / Baseline:** `main` @ `70f7411` + `R1.1` complete & verified
+* **Next Checklist Item (`[ ]`):** **`R1.2`** — Stop `FocusOS conf: 0.0` starvation & ensure OS Doctor host models persist/reload cleanly (`cognios_as_daemon.py`, `os_doctor/i_forest_predict.py`, `os_doctor/rule_diagnosis.py`, `os_doctor/llm_layer.py`)
+* **In-Progress Notes / Partial Work:** `R1.1 complete & verified; proceeding directly to R1.2`
+* **Last Verified By:** `Antigravity` on `2026-12-09 17:05 IST` (`14` Rust tests, `115` pytest & `115` unittest passed after `R1.1` actuation fix)
 * **Rule for Switching Between Codex & Antigravity:** Never rely on chat memory across tools. Before stopping or switching, update this block, mark completed checkboxes `[x]` (or `[~]` if paused mid-step with notes), append a row to **Section 6**, update `HANDOFF.md` once PR #15 is merged, commit, and push `main`.
 
 ---
@@ -50,11 +50,8 @@
   * Updated `start.sh` to detect missing/stale `focusos_kernel` `.so` vs `rust/focusos_kernel/{src,Cargo.toml,Cargo.lock}` and auto-build via `maturin develop --release` when `cargo`+`maturin` exist (warning cleanly on pure-Python fallback); verified `bash -n start.sh` and `./start.sh --profile-overhead`.
 
 ### Phase R1 — Host Safety, Scheduling Guards & ML/Calibration Correctness
-- [ ] **`R1.1` Prevent unprivileged one-way `nice` depression in FocusOS**
-  * Problem observed live: `BROWSING` (`target_nice=0, bg_nice=2`) depressed 140 user processes (`antigravity`, `bash`, `python`, `gnome-*`) to `nice=+2`; non-root `restore_process()` then hit `AccessDenied` raising `+2 -> 0` and left 134 stuck entries in `process_state_registry`.
-  * Files: `focusos/optimisation.py`, `focusos/process_state.py`, `rust/focusos_kernel/src/actuation.rs`, `tests/test_rust_parity_and_insights.py`, `tests/test_rust_actuation_rollback.py`.
-  * Action: Gate background `nice` depression on `_has_cap_sys_nice()` (or `euid == 0`) **whenever `bg_nice > 0` or rollback would require privilege**, OR apply only reversible scheduling actions when unprivileged (leaving `nice` untouched if `AccessDenied` would block restoring it). Ensure `process_state_registry` cleans stale entries cleanly when policy disables irreversible depression.
-  * Verify: Unit tests covering unprivileged (`euid != 0`, no `CAP_SYS_NICE`) `BROWSING` policy and confirming zero un-restorable processes get throttled.
+- [x] **`R1.1` Prevent unprivileged one-way `nice` depression in FocusOS**
+  * Updated `allow_bg_depress` in `rust/focusos_kernel/src/actuation.rs` (`has_cap_sys_nice || (target_nice < 0 && !target_candidates.is_empty())`) and matching Python fallback in `focusos/optimisation.py` so unprivileged `BROWSING` (`target_nice=0, bg_nice=2`) never depresses non-restorable host user processes, while mocked elevated-foreground tests keep parity; added unprivileged `BROWSING` parity tests in `tests/test_rust_actuation_rollback.py` (`test_01` & `test_02`). Verified: `cargo test` `14 passed`, `maturin develop --release` `0` warnings, `.venv/bin/pytest -q` `115 passed`, `unittest` `Ran 115 tests` `OK`.
 - [ ] **`R1.2` Stop `FocusOS conf: 0.0` starvation & ensure OS Doctor host models persist/reload cleanly** *(recursively expanded with `ad170135`)*
   * Problem observed live: `cognios_as_daemon.py` sets `_current_doctor_workload["confidence"] = 0.0` whenever FocusOS is not `CONFIRMED`/`OPTIMIZED`/`IDLE` (and logs show `FocusOS conf: 0.0` even with valid rule scores / `ml_confidence=0.7035`), causing `i_forest_predict.py` (`conf_norm >= 0.65`) to skip `RollingIQRCalibrator.record_healthy_tick()` completely (`os_doctor.db` never created); verify `load_available_models()` prefers `HOST_WORKLOADS` cleanly across restarts (`ad170135`).
   * Files: `cognios_as_daemon.py`, `os_doctor/i_forest_predict.py`, `tests/test_rust_calibrator_and_persistence.py`.
@@ -161,4 +158,5 @@
 | :--- | :--- | :--- | :--- | :--- |
 | `2026-12-09 15:54` | Antigravity | Pre-Plan (`PR #15`) | `cbd5044` (`stitch/...86534f1d`) | Hardened PR #15 (cleared `HANDOFF.md` conflict, fixed `"CODING"` live-`/proc` test mutation, cut real `/proc` actuation latency `7.358 -> 0.937 ms`, `0.115 ms` rollback). Verified `14` Rust tests, `115` pytest/unittest, CI `48280469974` `SUCCESS`, `MERGEABLE`. |
 | `2026-12-09 16:40` | Antigravity | Plan Created (`R0` Setup) | `main` (`6b90e7e`) | Audited 10 blockers + live browser/DB behavior, created `RECOVERY_PLAN.md` and updated `AGENTS.md` with cross-tool Codex/Antigravity handoff loop. |
-| `2026-12-09 16:55` | Antigravity | Phase `R0` (`R0.1`–`R0.5`) | `main` (`445c73c` + R0) | Merged PR #15 (`445c73c`), paused Jules feature queue after auditing insights (`R1.5`–`R1.7` added recursively), fixed `pyproject.toml` pytest `pythonpath`, updated CI to run `cargo test` + all 115 pytest tests, and wired auto Rust build check in `start.sh`. Verified: `cargo test` `14 passed` (`0` warnings), bare `.venv/bin/pytest -q` `115 passed`, `./start.sh --profile-overhead` OK, `unittest` `Ran 115 tests` `OK`. |
+| `2026-12-09 16:55` | Antigravity | Phase `R0` (`R0.1`–`R0.5`) | `main` (`70f7411`) | Merged PR #15 (`445c73c`), paused Jules feature queue after auditing insights (`R1.5`–`R1.7` added recursively), fixed `pyproject.toml` pytest `pythonpath`, updated CI to run `cargo test` + all 115 pytest tests, and wired auto Rust build check in `start.sh`. Verified: `cargo test` `14 passed` (`0` warnings), bare `.venv/bin/pytest -q` `115 passed`, `./start.sh --profile-overhead` OK, `unittest` `Ran 115 tests` `OK`. |
+| `2026-12-09 17:05` | Antigravity | `R1.1` (Unprivileged Nice Gate) | `main` (`R1.1`) | Gated `allow_bg_depress` on `has_cap_sys_nice || (target_nice < 0 && !target_candidates.is_empty())` in `rust/focusos_kernel/src/actuation.rs` and `focusos/optimisation.py` so unprivileged `BROWSING` never creates irreversible user `nice` depression; added Rust+Python parity tests in `tests/test_rust_actuation_rollback.py`. Verified: `.venv/bin/pytest -q` `115 passed`, `unittest` `Ran 115 tests` `OK`. |

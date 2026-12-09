@@ -306,11 +306,12 @@ def apply_policy(policy_dict: dict, state: dict, conn=None) -> list[dict]:
         except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied):
             continue
 
-    # Avoid one-sided background depression if foreground priority boost was denied under RLIMIT_NICE
+    # Avoid one-sided or irreversible background depression when foreground boost was denied
+    # or when target_nice >= 0 without CAP_SYS_NICE (non-root Linux cannot restore +nice -> 0).
     allow_bg_depress = (
         bg_nice != 0
         and not fg_nice_denied
-        and not (target_nice < 0 and not target_candidates and not _has_cap_sys_nice())
+        and (_has_cap_sys_nice() or (target_nice < 0 and bool(target_candidates)))
     )
     if allow_bg_depress:
         for proc, pid, p_name in bg_candidates:
