@@ -5,6 +5,14 @@ import plotly.graph_objects as go
 import dashboard.data_provider as dp
 import psutil
 
+def format_extended_process_label(procs: list[dict] | None) -> str:
+    """Return expander label matching the actual returned process row count."""
+    count = len(procs or [])
+    if count > 0:
+        return f"🔍 View Extended Process Table (Top {count})"
+    return "🔍 View Extended Process Table (Top Active Processes)"
+
+
 def _render_fragment():
     metrics = dp.get_live_system_metrics()
     
@@ -282,9 +290,12 @@ def _render_fragment():
             </div>
         """)
 
-        with st.expander("🔍 View Extended Process Table (Top 20)", expanded=False):
-            all_procs = dp.get_top_processes_list(20)
+        all_procs = dp.get_extended_processes_list(20)
+        ext_count = len(all_procs)
+        ext_label = format_extended_process_label(all_procs)
+        with st.expander(ext_label, expanded=False):
             if all_procs:
+                st.caption(f"Showing {ext_count} live active processes sorted by CPU & RAM")
                 st.dataframe(
                     all_procs,
                     column_order=["pid", "name", "cpu", "ram", "status"],
