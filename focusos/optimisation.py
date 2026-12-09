@@ -5,6 +5,7 @@ import sqlite3
 import time
 import sys
 import json
+import shutil
 import psutil
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -32,6 +33,10 @@ except (AttributeError, ValueError, OSError):
 _ORIG_MATCH_PROCESS_TO_BUCKET = match_process_to_bucket
 _ORIG_SAVE_ORIGINAL = save_original
 
+ACTUATION_CAP_SYS_NICE = "CAP_SYS_NICE"
+ACTUATION_CGROUP_V2_SYSTEMD_USER = "CGROUP_V2_SYSTEMD_USER"
+ACTUATION_ADVISORY_ONLY = "ADVISORY_ONLY"
+
 
 def _has_cap_sys_nice() -> bool:
     if _SELF_UID == 0:
@@ -53,6 +58,76 @@ def _has_cap_sys_nice() -> bool:
     except Exception:
         pass
     return False
+
+
+def _has_systemd_user_cgroup_v2() -> bool:
+    """Return whether the current user session can host transient cgroup-v2 units.
+
+    This is deliberately a capability probe, not proof that a process has been
+    attached to a scope. Callers must still verify cgroup membership/readback
+    before reporting an optimization as applied.
+    """
+    if sys.platform != "linux" or not os.path.isfile("/sys/fs/cgroup/cgroup.controllers"):
+        return False
+    if shutil.which("systemctl") is None:
+        return False
+    uid = os.geteuid() if hasattr(os, "geteuid") else None
+    if uid is None:
+        return False
+    return os.path.exists(f"/run/user/{uid}/bus")
+
+
+def get_actuation_mode() -> str:
+    """Describe the strongest scheduling mechanism available to this session."""
+    if _has_cap_sys_nice():
+        return ACTUATION_CAP_SYS_NICE
+    if _has_systemd_user_cgroup_v2():
+        return ACTUATION_CGROUP_V2_SYSTEMD_USER
+    return ACTUATION_ADVISORY_ONLY
+
+
+def _is_live_psutil_process_iter() -> bool:
+    piter = getattr(psutil, "process_iter", None)
+    return (
+        getattr(piter, "__module__", None) == "psutil"
+        and getattr(piter, "__name__", None) == "process_iter"
+    )
+
+
+def _advisory_record(workload: str, reason: str) -> dict:
+    return {
+        "pid": 0,
+        "process_name": "SYSTEM",
+        "workload": workload,
+        "action": "advisory_only",
+        "old_value": "UNCHANGED",
+        "new_value": "UNCHANGED",
+        "reason": reason,
+        "success": False,
+        "applied": False,
+        "verified": False,
+        "status": "advisory",
+        "actuation_mode": ACTUATION_ADVISORY_ONLY,
+    }
+
+
+def _verified_nice_change(proc, expected, old_value) -> bool:
+    """Verify a non-no-op nice change through a fresh process readback."""
+    if int(old_value) == int(expected):
+        return False
+    try:
+        return int(proc.nice()) == int(expected)
+    except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess, OSError):
+        return False
+
+
+def _ionice_value(value):
+    """Normalize psutil's platform-specific ionice result for comparisons/logging."""
+    if hasattr(value, "ioclass"):
+        return (int(value.ioclass), int(value.value))
+    if isinstance(value, (tuple, list)) and len(value) >= 2:
+        return (int(value[0]), int(value[1]))
+    return value
 
 
 def _save_original_deferred(proc, workload: str):
@@ -94,11 +169,7 @@ def _can_use_rust_actuation() -> bool:
     kernel = get_rust_kernel()
     if kernel is None or not hasattr(kernel, "apply_policy_batch_rs"):
         return False
-    piter = getattr(psutil, "process_iter", None)
-    if (
-        getattr(piter, "__module__", None) != "psutil"
-        or getattr(piter, "__name__", None) != "process_iter"
-    ):
+    if not _is_live_psutil_process_iter():
         return False
     if is_protected is not _ORIG_IS_PROTECTED:
         return False
@@ -156,6 +227,8 @@ def apply_policy(policy_dict: dict, state: dict, conn=None) -> list[dict]:
         if workload == "IDLE":
             restore_workload_state(conn)
         return []
+
+    actuation_mode = get_actuation_mode()
 
     target_nice = policy_dict.get("target_bucket_nice", 0)
     bg_nice = policy_dict.get("background_nice", 0)
@@ -216,15 +289,62 @@ def apply_policy(policy_dict: dict, state: dict, conn=None) -> list[dict]:
         if entries_to_persist:
             save_originals_batch(entries_to_persist, db_path=target_db)
 
+        verified_actions = []
+        for rec in actions_log:
+            rec["actuation_mode"] = actuation_mode
+            kernel_truth = (
+                rec.get("success") is True
+                and rec.get("applied") is True
+                and rec.get("verified") is True
+            )
+            if kernel_truth:
+                rec["status"] = "verified"
+                verified_actions.append(rec)
+                continue
+
+            failed = dict(rec)
+            failed["success"] = False
+            if rec.get("applied"):
+                failed.update({
+                    "action": "actuation_unverified",
+                    "status": rec.get("status") or "partial",
+                    "reason": rec.get("reason") or "Kernel mutation did not pass complete readback",
+                })
+            else:
+                failed.update({
+                    "action": "advisory_only",
+                    "status": "advisory",
+                    "actuation_mode": ACTUATION_ADVISORY_ONLY,
+                    "reason": rec.get("reason") or "No kernel scheduling change was applied",
+                })
+            verified_actions.append(failed)
+        actions_log = verified_actions
+
         if conn is not None and actions_log:
             for rec in actions_log:
-                if rec.get("success"):
+                if rec.get("success") and rec.get("applied") and rec.get("verified"):
+                    try:
+                        nice_changed = int(rec["old_value"]) != int(rec["new_value"])
+                    except (KeyError, TypeError, ValueError):
+                        nice_changed = False
+                    if nice_changed:
+                        event_action = "nice"
+                    elif affinity_pin and io_priority_high:
+                        event_action = "cpu_affinity+ionice"
+                    elif affinity_pin:
+                        event_action = "cpu_affinity"
+                    elif io_priority_high:
+                        event_action = "ionice"
+                    else:
+                        # A verified/applied Rust record without a changed
+                        # primitive is internally inconsistent; do not persist it.
+                        continue
                     db_events.append((
                         now,
                         int(rec["pid"]),
                         rec["process_name"],
                         workload,
-                        "nice",
+                        event_action,
                         rec["old_value"],
                         rec["new_value"],
                         rec["reason"],
@@ -234,6 +354,20 @@ def apply_policy(policy_dict: dict, state: dict, conn=None) -> list[dict]:
                 db.write_optimization_events_batch(conn, db_events)
 
         return actions_log
+
+    # The Python fallback has no cgroup attachment implementation. On a live
+    # system, never degrade into irreversible unprivileged nice changes merely
+    # because the Rust actuator is unavailable. Test doubles retain the same
+    # injectable fallback used by the unit suite.
+    if _is_live_psutil_process_iter() and actuation_mode != ACTUATION_CAP_SYS_NICE:
+        if target_nice == 0 and not target_pids:
+            # There is no foreground actuation request, and depressing every
+            # background task would be irreversible without CAP_SYS_NICE.
+            return []
+        return [_advisory_record(
+            workload,
+            "No verified CAP_SYS_NICE actuator is available; recommendations were not applied",
+        )]
 
     target_candidates = []
     bg_candidates = []
@@ -268,12 +402,12 @@ def apply_policy(policy_dict: dict, state: dict, conn=None) -> list[dict]:
             _save_original_deferred(proc, workload)
             if not already_tracked and pid in _registry:
                 newly_saved_pids.add(pid)
+            nice_verified = False
             try:
                 proc.nice(target_nice)
-                if affinity_pin and fg_cores:
-                    proc.cpu_affinity(fg_cores)
-                if policy_dict.get("io_priority") == "high" and hasattr(proc, "ionice"):
-                    proc.ionice(psutil.IOPRIO_CLASS_BE, 0)
+                if not _verified_nice_change(proc, target_nice, old_nice):
+                    raise RuntimeError("nice write did not pass kernel readback")
+                nice_verified = True
 
                 action_record = {
                     "pid": pid,
@@ -284,6 +418,10 @@ def apply_policy(policy_dict: dict, state: dict, conn=None) -> list[dict]:
                     "new_value": str(target_nice),
                     "reason": f"Target process for {workload}",
                     "success": True,
+                    "applied": True,
+                    "verified": True,
+                    "status": "verified",
+                    "actuation_mode": actuation_mode,
                 }
                 actions_log.append(action_record)
                 if conn is not None:
@@ -292,8 +430,48 @@ def apply_policy(policy_dict: dict, state: dict, conn=None) -> list[dict]:
                         "nice", str(old_nice), str(target_nice),
                         action_record["reason"], 1,
                     ))
+
+                if affinity_pin and fg_cores:
+                    old_affinity = list(proc.cpu_affinity())
+                    proc.cpu_affinity(fg_cores)
+                    new_affinity = list(proc.cpu_affinity())
+                    if set(new_affinity) == set(fg_cores) and set(old_affinity) != set(new_affinity):
+                        affinity_record = {
+                            "pid": pid, "process_name": p_name, "workload": workload,
+                            "action": "cpu_affinity", "old_value": json.dumps(old_affinity),
+                            "new_value": json.dumps(new_affinity),
+                            "reason": f"Target core assignment for {workload}",
+                            "success": True, "verified": True,
+                            "applied": True, "status": "verified",
+                            "actuation_mode": actuation_mode,
+                        }
+                        actions_log.append(affinity_record)
+                        if conn is not None:
+                            db_events.append((now, pid, p_name, workload, "cpu_affinity",
+                                              affinity_record["old_value"], affinity_record["new_value"],
+                                              affinity_record["reason"], 1))
+                if policy_dict.get("io_priority") == "high" and hasattr(proc, "ionice"):
+                    old_io = _ionice_value(proc.ionice())
+                    proc.ionice(psutil.IOPRIO_CLASS_BE, 0)
+                    new_io = _ionice_value(proc.ionice())
+                    expected_io = (int(psutil.IOPRIO_CLASS_BE), 0)
+                    if new_io == expected_io and old_io != new_io:
+                        io_record = {
+                            "pid": pid, "process_name": p_name, "workload": workload,
+                            "action": "ionice", "old_value": json.dumps(old_io),
+                            "new_value": json.dumps(new_io),
+                            "reason": f"Target I/O priority for {workload}",
+                            "success": True, "verified": True,
+                            "applied": True, "status": "verified",
+                            "actuation_mode": actuation_mode,
+                        }
+                        actions_log.append(io_record)
+                        if conn is not None:
+                            db_events.append((now, pid, p_name, workload, "ionice",
+                                              io_record["old_value"], io_record["new_value"],
+                                              io_record["reason"], 1))
             except (psutil.AccessDenied, psutil.NoSuchProcess) as e:
-                if not already_tracked and pid in newly_saved_pids:
+                if not nice_verified and not already_tracked and pid in newly_saved_pids:
                     newly_saved_pids.discard(pid)
                     _registry.pop(pid, None)
                 if target_nice < 0 and isinstance(e, psutil.AccessDenied):
@@ -302,6 +480,21 @@ def apply_policy(policy_dict: dict, state: dict, conn=None) -> list[dict]:
                     "pid": pid, "process_name": p_name, "workload": workload,
                     "action": "nice_failed", "old_value": str(old_nice), "new_value": str(target_nice),
                     "reason": str(e), "success": False,
+                    "applied": nice_verified, "verified": False,
+                    "status": "partial" if nice_verified else "advisory",
+                    "actuation_mode": actuation_mode if nice_verified else ACTUATION_ADVISORY_ONLY,
+                })
+            except (RuntimeError, OSError) as e:
+                if not nice_verified and not already_tracked and pid in newly_saved_pids:
+                    newly_saved_pids.discard(pid)
+                    _registry.pop(pid, None)
+                actions_log.append({
+                    "pid": pid, "process_name": p_name, "workload": workload,
+                    "action": "actuation_unverified", "old_value": str(old_nice),
+                    "new_value": str(target_nice), "reason": str(e), "success": False,
+                    "applied": nice_verified, "verified": False,
+                    "status": "partial" if nice_verified else "advisory",
+                    "actuation_mode": actuation_mode if nice_verified else ACTUATION_ADVISORY_ONLY,
                 })
         except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied):
             continue
@@ -323,12 +516,12 @@ def apply_policy(policy_dict: dict, state: dict, conn=None) -> list[dict]:
                 _save_original_deferred(proc, workload)
                 if not already_tracked and pid in _registry:
                     newly_saved_pids.add(pid)
+                nice_verified = False
                 try:
                     proc.nice(bg_nice)
-                    if affinity_pin and bg_cores:
-                        proc.cpu_affinity(bg_cores)
-                    if policy_dict.get("io_priority") == "high" and hasattr(proc, "ionice"):
-                        proc.ionice(psutil.IOPRIO_CLASS_IDLE)
+                    if not _verified_nice_change(proc, bg_nice, old_nice):
+                        raise RuntimeError("nice write did not pass kernel readback")
+                    nice_verified = True
 
                     action_record = {
                         "pid": pid,
@@ -339,6 +532,10 @@ def apply_policy(policy_dict: dict, state: dict, conn=None) -> list[dict]:
                         "new_value": str(bg_nice),
                         "reason": f"Background process during {workload}",
                         "success": True,
+                        "applied": True,
+                        "verified": True,
+                        "status": "verified",
+                        "actuation_mode": actuation_mode,
                     }
                     actions_log.append(action_record)
                     if conn is not None:
@@ -347,8 +544,49 @@ def apply_policy(policy_dict: dict, state: dict, conn=None) -> list[dict]:
                             "nice", str(old_nice), str(bg_nice),
                             action_record["reason"], 1,
                         ))
-                except (psutil.AccessDenied, psutil.NoSuchProcess):
-                    if not already_tracked and pid in newly_saved_pids:
+                    if affinity_pin and bg_cores:
+                        old_affinity = list(proc.cpu_affinity())
+                        proc.cpu_affinity(bg_cores)
+                        new_affinity = list(proc.cpu_affinity())
+                        if set(new_affinity) == set(bg_cores) and set(old_affinity) != set(new_affinity):
+                            affinity_record = {
+                                "pid": pid, "process_name": p_name, "workload": workload,
+                                "action": "cpu_affinity", "old_value": json.dumps(old_affinity),
+                                "new_value": json.dumps(new_affinity),
+                                "reason": f"Background core assignment during {workload}",
+                                "success": True, "verified": True,
+                                "applied": True, "status": "verified",
+                                "actuation_mode": actuation_mode,
+                            }
+                            actions_log.append(affinity_record)
+                            if conn is not None:
+                                db_events.append((now, pid, p_name, workload, "cpu_affinity",
+                                                  affinity_record["old_value"], affinity_record["new_value"],
+                                                  affinity_record["reason"], 1))
+                    if policy_dict.get("io_priority") == "high" and hasattr(proc, "ionice"):
+                        old_io = _ionice_value(proc.ionice())
+                        proc.ionice(psutil.IOPRIO_CLASS_IDLE)
+                        new_io = _ionice_value(proc.ionice())
+                        expected_class = int(psutil.IOPRIO_CLASS_IDLE)
+                        new_class = new_io[0] if isinstance(new_io, tuple) else new_io
+                        old_class = old_io[0] if isinstance(old_io, tuple) else old_io
+                        if new_class == expected_class and old_class != new_class:
+                            io_record = {
+                                "pid": pid, "process_name": p_name, "workload": workload,
+                                "action": "ionice", "old_value": json.dumps(old_io),
+                                "new_value": json.dumps(new_io),
+                                "reason": f"Background I/O priority during {workload}",
+                                "success": True, "verified": True,
+                                "applied": True, "status": "verified",
+                                "actuation_mode": actuation_mode,
+                            }
+                            actions_log.append(io_record)
+                            if conn is not None:
+                                db_events.append((now, pid, p_name, workload, "ionice",
+                                                  io_record["old_value"], io_record["new_value"],
+                                                  io_record["reason"], 1))
+                except (psutil.AccessDenied, psutil.NoSuchProcess, RuntimeError, OSError):
+                    if not nice_verified and not already_tracked and pid in newly_saved_pids:
                         newly_saved_pids.discard(pid)
                         _registry.pop(pid, None)
             except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied):

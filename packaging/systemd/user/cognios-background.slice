@@ -1,0 +1,10 @@
+[Unit]
+Description=CogniOS background transient scopes
+
+[Slice]
+# Runtime policy is applied and read back on transient .scope units. These
+# neutral defaults make installation safe even when actuation is unavailable.
+IOAccounting=yes
+MemoryAccounting=yes
+CPUWeight=100
+IOWeight=100

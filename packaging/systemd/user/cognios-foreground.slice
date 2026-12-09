@@ -1,0 +1,10 @@
+[Unit]
+Description=CogniOS foreground transient scopes
+
+[Slice]
+# Exact PIDs belong in transient .scope units under this slice. A slice is not
+# a leaf cgroup and CogniOS must never attach processes directly to it.
+IOAccounting=yes
+MemoryAccounting=yes
+CPUWeight=100
+IOWeight=100

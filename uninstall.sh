@@ -53,6 +53,9 @@ main() {
 
     systemctl --global disable cognios.service 2>/dev/null || warn "Could not disable the globally enabled CogniOS service."
     rm -f /etc/systemd/user/cognios.service
+    rm -f /etc/systemd/user/cognios.slice
+    rm -f /etc/systemd/user/cognios-foreground.slice
+    rm -f /etc/systemd/user/cognios-background.slice
     rm -f /usr/local/bin/cognios
     rm -f /usr/share/applications/cognios.desktop
     rm -f /usr/share/icons/hicolor/256x256/apps/cognios.png

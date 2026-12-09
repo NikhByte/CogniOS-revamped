@@ -3,9 +3,9 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 #[cfg(target_os = "linux")]
 use std::sync::{Arc, Condvar, Mutex};
-use std::sync::RwLock;
 
 use once_cell::sync::Lazy;
 use pyo3::prelude::*;
@@ -99,6 +99,36 @@ struct ActionRecord {
     new_value: String,
     reason: String,
     success: bool,
+    applied: bool,
+    verified: bool,
+    status: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActuationMode {
+    KernelVerified,
+    AdvisoryOnly,
+    DryRun,
+}
+
+impl ActuationMode {
+    fn from_request(has_cap_sys_nice: bool, dry_run: bool) -> Self {
+        if dry_run {
+            Self::DryRun
+        } else if has_cap_sys_nice {
+            Self::KernelVerified
+        } else {
+            Self::AdvisoryOnly
+        }
+    }
+}
+
+#[derive(Debug)]
+struct MutationOutcome {
+    applied: bool,
+    verified: bool,
+    status: &'static str,
+    reason: String,
 }
 
 #[derive(Clone, Debug)]
@@ -142,7 +172,8 @@ fn errno_to_syscall_err(err: i32) -> SyscallErr {
 
 #[cfg(target_os = "linux")]
 fn set_nice_os(pid: i32, nice: i32) -> Result<(), SyscallErr> {
-    let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, nice as libc::c_int) };
+    let rc =
+        unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, nice as libc::c_int) };
     if rc == 0 {
         Ok(())
     } else {
@@ -275,6 +306,124 @@ fn set_ioprio_os(pid: i32, ioclass: i32, ioval: i32) -> Result<(), SyscallErr> {
 #[cfg(not(target_os = "linux"))]
 fn set_ioprio_os(_pid: i32, _ioclass: i32, _ioval: i32) -> Result<(), SyscallErr> {
     Err(SyscallErr::Unsupported)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mutate_and_verify(
+    proc_root: &Path,
+    pid: i32,
+    old_nice: i32,
+    target_nice: i32,
+    affinity_cores: Option<&[usize]>,
+    ioprio: Option<(i32, i32)>,
+    mode: ActuationMode,
+) -> MutationOutcome {
+    match mode {
+        ActuationMode::AdvisoryOnly => {
+            return MutationOutcome {
+                applied: false,
+                verified: false,
+                status: "advisory_only",
+                reason: "CAP_SYS_NICE unavailable; kernel actuation disabled".to_string(),
+            };
+        }
+        ActuationMode::DryRun => {
+            return MutationOutcome {
+                applied: false,
+                verified: false,
+                status: "dry_run",
+                reason: "Dry run; no kernel state changed".to_string(),
+            };
+        }
+        ActuationMode::KernelVerified => {}
+    }
+
+    let nice_needed = old_nice != target_nice;
+    let affinity_needed = affinity_cores
+        .map(|cores| get_cpu_affinity_os(pid) != cores)
+        .unwrap_or(false);
+    let ioprio_needed = ioprio
+        .map(|desired| get_ioprio_os(pid) != Some(desired))
+        .unwrap_or(false);
+    if !nice_needed && !affinity_needed && !ioprio_needed {
+        return MutationOutcome {
+            applied: false,
+            verified: true,
+            status: "no_op",
+            reason: "Kernel state already matches requested policy".to_string(),
+        };
+    }
+
+    let mut applied = false;
+    let mut failures = Vec::new();
+
+    if nice_needed {
+        match set_nice_os(pid, target_nice) {
+            Ok(()) => applied = true,
+            Err(err) => failures.push(format!("nice:{}", err.as_reason())),
+        }
+    }
+    if affinity_needed {
+        if let Some(cores) = affinity_cores {
+            match set_cpu_affinity_os(pid, cores) {
+                Ok(()) => applied = true,
+                Err(err) => failures.push(format!("affinity:{}", err.as_reason())),
+            }
+        }
+    }
+    if ioprio_needed {
+        if let Some((ioclass, ioval)) = ioprio {
+            match set_ioprio_os(pid, ioclass, ioval) {
+                Ok(()) => applied = true,
+                Err(err) => failures.push(format!("ionice:{}", err.as_reason())),
+            }
+        }
+    }
+
+    let nice_verified = if nice_needed {
+        let mut scratch = Vec::with_capacity(512);
+        let mut path_buf = proc_root.to_path_buf();
+        read_pid_stat_reused(&mut path_buf, pid, &mut scratch)
+            .map(|stat| stat.nice == target_nice as i64)
+            .unwrap_or(false)
+    } else {
+        true
+    };
+    let affinity_verified = affinity_cores
+        .map(|cores| get_cpu_affinity_os(pid) == cores)
+        .unwrap_or(true);
+    let ioprio_verified = ioprio
+        .map(|desired| get_ioprio_os(pid) == Some(desired))
+        .unwrap_or(true);
+    let verified = nice_verified && affinity_verified && ioprio_verified;
+
+    if !nice_verified {
+        failures.push("nice:readback_mismatch".to_string());
+    }
+    if !affinity_verified {
+        failures.push("affinity:readback_mismatch".to_string());
+    }
+    if !ioprio_verified {
+        failures.push("ionice:readback_mismatch".to_string());
+    }
+
+    let status = if verified {
+        "verified"
+    } else if applied {
+        "partial"
+    } else {
+        "failed"
+    };
+    MutationOutcome {
+        applied,
+        verified,
+        status,
+        reason: if failures.is_empty() {
+            "Kernel changes verified by readback".to_string()
+        } else {
+            failures.join(", ")
+        },
+    }
 }
 
 /// Parses real UID from `/proc/<pid>/status` bytes (`Uid:\t<real>\t<eff>\t<saved>\t<fs>`).
@@ -420,7 +569,12 @@ fn parse_pid_stat_borrowed(s: &str) -> Option<BorrowedStat<'_>> {
 
 #[cfg(target_os = "linux")]
 #[inline]
-fn resolve_proc_name_at(proc_fd: libc::c_int, pid: i32, comm: &str, buf: &mut [u8; 2048]) -> String {
+fn resolve_proc_name_at(
+    proc_fd: libc::c_int,
+    pid: i32,
+    comm: &str,
+    buf: &mut [u8; 2048],
+) -> String {
     if comm.len() < 15 {
         return comm.to_string();
     }
@@ -457,7 +611,11 @@ fn discover_real_proc_chunk(
     target_pids: &HashSet<i32>,
     need_bg: bool,
     cache_snapshot: &HashMap<(i32, u64), CachedProcMeta>,
-) -> (Vec<DiscoveredCandidate>, Vec<DiscoveredCandidate>, Vec<((i32, u64), CachedProcMeta)>) {
+) -> (
+    Vec<DiscoveredCandidate>,
+    Vec<DiscoveredCandidate>,
+    Vec<((i32, u64), CachedProcMeta)>,
+) {
     let mut target_candidates = Vec::new();
     let mut bg_candidates = if need_bg {
         Vec::with_capacity(pids.len())
@@ -496,13 +654,19 @@ fn discover_real_proc_chunk(
         let (cached_ref, fresh_tuple) = match cache_snapshot.get(&cache_key) {
             Some(cached) if cached.raw_comm == stat.comm => (Some(cached), None),
             _ => {
-                let resolved = if stat.comm.len() < 15 || ((pid == 2 || stat.ppid == 2) && stat.rss_pages == 0) {
+                let resolved = if stat.comm.len() < 15
+                    || ((pid == 2 || stat.ppid == 2) && stat.rss_pages == 0)
+                {
                     stat.comm.to_string()
                 } else {
                     resolve_proc_name_at(proc_fd, pid, stat.comm, &mut cmd_buf)
                 };
                 let prot = is_protected_internal(&resolved);
-                let bucket = if prot { None } else { match_bucket_internal(&resolved) };
+                let bucket = if prot {
+                    None
+                } else {
+                    match_bucket_internal(&resolved)
+                };
                 new_cache_entries.push((
                     cache_key,
                     CachedProcMeta {
@@ -590,7 +754,8 @@ fn discover_candidates_chunk(
             continue;
         }
 
-        let name = if stat.comm.len() < 15 || ((*pid == 2 || stat.ppid == 2) && stat.rss_pages == 0) {
+        let name = if stat.comm.len() < 15 || ((*pid == 2 || stat.ppid == 2) && stat.rss_pages == 0)
+        {
             stat.comm.clone()
         } else {
             path_buf.push("cmdline");
@@ -715,8 +880,9 @@ static REAL_PROC_POOL: Lazy<RealProcPool> = Lazy::new(|| {
                     let res = if let Some(j) = job {
                         let (start, end) = j.ranges.get(worker_idx).copied().unwrap_or((0, 0));
                         if start < end {
-                            let cache_guard =
-                                LIVE_PROC_META_CACHE.read().unwrap_or_else(|e| e.into_inner());
+                            let cache_guard = LIVE_PROC_META_CACHE
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner());
                             discover_real_proc_chunk(
                                 j.proc_fd,
                                 &j.pids[start..end],
@@ -785,7 +951,9 @@ pub(crate) fn discover_candidates_core(
         }
 
         let (target_candidates, bg_candidates, cache_updates) = if pids.len() < 128 {
-            let cache_guard = LIVE_PROC_META_CACHE.read().unwrap_or_else(|e| e.into_inner());
+            let cache_guard = LIVE_PROC_META_CACHE
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             discover_real_proc_chunk(
                 proc_fd,
                 &pids,
@@ -830,7 +998,9 @@ pub(crate) fn discover_candidates_core(
             }
 
             let (mut target_acc, mut bg_acc, mut cache_acc) = {
-                let cache_guard = LIVE_PROC_META_CACHE.read().unwrap_or_else(|e| e.into_inner());
+                let cache_guard = LIVE_PROC_META_CACHE
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
                 discover_real_proc_chunk(
                     proc_fd,
                     &job.pids[..caller_end],
@@ -864,8 +1034,14 @@ pub(crate) fn discover_candidates_core(
                 .map(|n| n.get())
                 .unwrap_or(4)
                 .clamp(2, 6);
-            let workers = if pids.len() >= 256 { max_threads } else { max_threads.min(4) };
-            let cache_guard = LIVE_PROC_META_CACHE.read().unwrap_or_else(|e| e.into_inner());
+            let workers = if pids.len() >= 256 {
+                max_threads
+            } else {
+                max_threads.min(4)
+            };
+            let cache_guard = LIVE_PROC_META_CACHE
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             let chunk_size = pids.len().div_ceil(workers);
             let chunks: Vec<&[i32]> = pids.chunks(chunk_size).collect();
             let cache_ref: &HashMap<(i32, u64), CachedProcMeta> = &cache_guard;
@@ -913,7 +1089,9 @@ pub(crate) fn discover_candidates_core(
         unsafe { libc::closedir(dir_ptr) };
 
         if !cache_updates.is_empty() {
-            let mut write_guard = LIVE_PROC_META_CACHE.write().unwrap_or_else(|e| e.into_inner());
+            let mut write_guard = LIVE_PROC_META_CACHE
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             if write_guard.len() > 2048 {
                 write_guard.clear();
             }
@@ -1030,11 +1208,13 @@ fn apply_policy_batch_core(
     let (target_candidates, bg_candidates) =
         discover_candidates_core(proc_root, workload, target_pids, bg_nice != 0);
 
-    let mut actions_log: Vec<ActionRecord> = Vec::with_capacity(target_candidates.len() + bg_candidates.len());
+    let mut actions_log: Vec<ActionRecord> =
+        Vec::with_capacity(target_candidates.len() + bg_candidates.len());
     let mut newly_saved: Vec<SavedOriginalEntry> = Vec::new();
     let mut tracked_local: HashSet<i32> = tracked_pids.clone();
     let mut scratch: Vec<u8> = Vec::with_capacity(4096);
     let mut path_buf: PathBuf = proc_root.to_path_buf();
+    let actuation_mode = ActuationMode::from_request(has_cap_sys_nice, dry_run);
 
     let mut fg_nice_denied = false;
 
@@ -1078,63 +1258,51 @@ fn apply_policy_batch_core(
             None
         };
 
-        let mut mutate_res = if dry_run {
-            Ok(())
-        } else {
-            set_nice_os(cand.pid, target_nice)
-        };
+        #[cfg(target_os = "linux")]
+        let requested_ioprio = io_priority_high.then_some((IOPRIO_CLASS_BE, 0));
+        #[cfg(not(target_os = "linux"))]
+        let requested_ioprio = None;
+        let requested_affinity = (affinity_pin && !fg_cores.is_empty()).then_some(fg_cores);
+        let outcome = mutate_and_verify(
+            proc_root,
+            cand.pid,
+            old_nice,
+            target_nice,
+            requested_affinity,
+            requested_ioprio,
+            actuation_mode,
+        );
 
-        if mutate_res.is_ok() && !dry_run {
-            if affinity_pin && !fg_cores.is_empty() {
-                if let Err(e) = set_cpu_affinity_os(cand.pid, fg_cores) {
-                    if matches!(e, SyscallErr::AccessDenied | SyscallErr::NoSuchProcess) {
-                        mutate_res = Err(e);
-                    }
-                }
-            }
-            if mutate_res.is_ok() && io_priority_high {
-                #[cfg(target_os = "linux")]
-                if let Err(e) = set_ioprio_os(cand.pid, IOPRIO_CLASS_BE, 0) {
-                    if matches!(e, SyscallErr::AccessDenied | SyscallErr::NoSuchProcess) {
-                        mutate_res = Err(e);
-                    }
-                }
+        if target_nice < 0
+            && !outcome.verified
+            && (outcome.reason.contains("AccessDenied")
+                || actuation_mode == ActuationMode::AdvisoryOnly)
+        {
+            fg_nice_denied = true;
+        }
+        if outcome.applied || actuation_mode == ActuationMode::DryRun {
+            if let Some(entry) = captured {
+                tracked_local.insert(cand.pid);
+                newly_saved.push(entry);
             }
         }
-
-        match mutate_res {
-            Ok(()) => {
-                if let Some(entry) = captured {
-                    tracked_local.insert(cand.pid);
-                    newly_saved.push(entry);
-                }
-                actions_log.push(ActionRecord {
-                    pid: cand.pid,
-                    process_name: cand.name.clone(),
-                    workload: workload.to_string(),
-                    action: format!("nice -> {}", target_nice),
-                    old_value: old_nice.to_string(),
-                    new_value: target_nice.to_string(),
-                    reason: format!("Target process for {}", workload),
-                    success: true,
-                });
-            }
-            Err(e) => {
-                if target_nice < 0 && e == SyscallErr::AccessDenied {
-                    fg_nice_denied = true;
-                }
-                actions_log.push(ActionRecord {
-                    pid: cand.pid,
-                    process_name: cand.name.clone(),
-                    workload: workload.to_string(),
-                    action: "nice_failed".to_string(),
-                    old_value: old_nice.to_string(),
-                    new_value: target_nice.to_string(),
-                    reason: e.as_reason().to_string(),
-                    success: false,
-                });
-            }
-        }
+        actions_log.push(ActionRecord {
+            pid: cand.pid,
+            process_name: cand.name.clone(),
+            workload: workload.to_string(),
+            action: format!("nice -> {}", target_nice),
+            old_value: old_nice.to_string(),
+            new_value: target_nice.to_string(),
+            reason: if outcome.verified && outcome.applied {
+                format!("Target process for {}; kernel readback verified", workload)
+            } else {
+                outcome.reason
+            },
+            success: outcome.applied && outcome.verified,
+            applied: outcome.applied,
+            verified: outcome.verified,
+            status: outcome.status,
+        });
     }
 
     // Avoid one-sided or irreversible background depression when foreground boost was denied
@@ -1149,7 +1317,8 @@ fn apply_policy_batch_core(
                 continue;
             }
             // Verify /proc/<pid>/stat starttime_ticks right before mutating (anti-PID reuse)
-            let Some(live_stat) = read_pid_stat_reused(&mut path_buf, cand.pid, &mut scratch) else {
+            let Some(live_stat) = read_pid_stat_reused(&mut path_buf, cand.pid, &mut scratch)
+            else {
                 continue;
             };
             if live_stat.state_char == 'Z' || live_stat.starttime_ticks != cand.starttime_ticks {
@@ -1187,46 +1356,47 @@ fn apply_policy_batch_core(
                 None
             };
 
-            let mut mutate_res = if dry_run {
-                Ok(())
-            } else {
-                set_nice_os(cand.pid, bg_nice)
-            };
+            #[cfg(target_os = "linux")]
+            let requested_ioprio = io_priority_high.then_some((IOPRIO_CLASS_IDLE, 0));
+            #[cfg(not(target_os = "linux"))]
+            let requested_ioprio = None;
+            let requested_affinity = (affinity_pin && !bg_cores.is_empty()).then_some(bg_cores);
+            let outcome = mutate_and_verify(
+                proc_root,
+                cand.pid,
+                old_nice,
+                bg_nice,
+                requested_affinity,
+                requested_ioprio,
+                actuation_mode,
+            );
 
-            if mutate_res.is_ok() && !dry_run {
-                if affinity_pin && !bg_cores.is_empty() {
-                    if let Err(e) = set_cpu_affinity_os(cand.pid, bg_cores) {
-                        if matches!(e, SyscallErr::AccessDenied | SyscallErr::NoSuchProcess) {
-                            mutate_res = Err(e);
-                        }
-                    }
-                }
-                if mutate_res.is_ok() && io_priority_high {
-                    #[cfg(target_os = "linux")]
-                    if let Err(e) = set_ioprio_os(cand.pid, IOPRIO_CLASS_IDLE, 0) {
-                        if matches!(e, SyscallErr::AccessDenied | SyscallErr::NoSuchProcess) {
-                            mutate_res = Err(e);
-                        }
-                    }
-                }
-            }
-
-            if mutate_res.is_ok() {
+            if outcome.applied || actuation_mode == ActuationMode::DryRun {
                 if let Some(entry) = captured {
                     tracked_local.insert(cand.pid);
                     newly_saved.push(entry);
                 }
-                actions_log.push(ActionRecord {
-                    pid: cand.pid,
-                    process_name: cand.name.clone(),
-                    workload: workload.to_string(),
-                    action: format!("depress_nice -> {}", bg_nice),
-                    old_value: old_nice.to_string(),
-                    new_value: bg_nice.to_string(),
-                    reason: format!("Background process during {}", workload),
-                    success: true,
-                });
             }
+            actions_log.push(ActionRecord {
+                pid: cand.pid,
+                process_name: cand.name.clone(),
+                workload: workload.to_string(),
+                action: format!("depress_nice -> {}", bg_nice),
+                old_value: old_nice.to_string(),
+                new_value: bg_nice.to_string(),
+                reason: if outcome.verified && outcome.applied {
+                    format!(
+                        "Background process during {}; kernel readback verified",
+                        workload
+                    )
+                } else {
+                    outcome.reason
+                },
+                success: outcome.applied && outcome.verified,
+                applied: outcome.applied,
+                verified: outcome.verified,
+                status: outcome.status,
+            });
         }
     }
 
@@ -1273,7 +1443,7 @@ fn restore_batch_core(
             continue;
         }
 
-        let mut nice_restored = true;
+        let mut setters_ok = true;
         if !dry_run && live_stat.nice != req.original_nice as i64 {
             match set_nice_os(req.pid, req.original_nice) {
                 Ok(()) => {}
@@ -1282,25 +1452,40 @@ fn restore_batch_core(
                     continue;
                 }
                 Err(SyscallErr::AccessDenied) => {
-                    nice_restored = false;
+                    setters_ok = false;
                 }
                 Err(_) => {
-                    nice_restored = false;
+                    setters_ok = false;
                 }
             }
         }
 
         if !dry_run && !req.original_affinity.is_empty() {
-            let _ = set_cpu_affinity_os(req.pid, &req.original_affinity);
+            setters_ok &= set_cpu_affinity_os(req.pid, &req.original_affinity).is_ok();
         }
 
         if !dry_run {
             if let Some((ioclass, ioval)) = req.original_ionice {
-                let _ = set_ioprio_os(req.pid, ioclass, ioval);
+                setters_ok &= set_ioprio_os(req.pid, ioclass, ioval).is_ok();
             }
         }
 
-        if nice_restored {
+        let verified = if dry_run {
+            true
+        } else {
+            let nice_ok = read_pid_stat_reused(&mut path_buf, req.pid, &mut scratch)
+                .map(|stat| stat.nice == req.original_nice as i64)
+                .unwrap_or(false);
+            let affinity_ok = req.original_affinity.is_empty()
+                || get_cpu_affinity_os(req.pid) == req.original_affinity;
+            let ionice_ok = req
+                .original_ionice
+                .map(|expected| get_ioprio_os(req.pid) == Some(expected))
+                .unwrap_or(true);
+            nice_ok && affinity_ok && ionice_ok
+        };
+
+        if setters_ok && verified {
             results.push((req.pid, true, true));
         } else {
             results.push((req.pid, false, false));
@@ -1322,9 +1507,8 @@ pub fn discover_policy_candidates_rs(
     let root_path = PathBuf::from(proc_root);
     let target_set: HashSet<i32> = target_pids.into_iter().collect();
 
-    let (targets, bgs) = py.allow_threads(|| {
-        discover_candidates_core(&root_path, &workload_owned, &target_set, true)
-    });
+    let (targets, bgs) = py
+        .allow_threads(|| discover_candidates_core(&root_path, &workload_owned, &target_set, true));
 
     let py_targets = PyList::empty(py);
     for c in targets {
@@ -1413,6 +1597,9 @@ pub fn apply_policy_batch_rs(
     let k_new_value = PyString::intern(py, "new_value");
     let k_reason = PyString::intern(py, "reason");
     let k_success = PyString::intern(py, "success");
+    let k_applied = PyString::intern(py, "applied");
+    let k_verified = PyString::intern(py, "verified");
+    let k_status = PyString::intern(py, "status");
 
     let py_actions = PyList::empty(py);
     for a in actions {
@@ -1425,6 +1612,9 @@ pub fn apply_policy_batch_rs(
         d.set_item(&k_new_value, a.new_value)?;
         d.set_item(&k_reason, a.reason)?;
         d.set_item(&k_success, a.success)?;
+        d.set_item(&k_applied, a.applied)?;
+        d.set_item(&k_verified, a.verified)?;
+        d.set_item(&k_status, a.status)?;
         py_actions.append(d)?;
     }
 
@@ -1454,14 +1644,7 @@ pub fn apply_policy_batch_rs(
     Ok((py_actions.unbind(), py_saved.unbind()))
 }
 
-type PyRestoreEntry = (
-    i32,
-    f64,
-    Option<u64>,
-    i32,
-    Vec<usize>,
-    Option<(i32, i32)>,
-);
+type PyRestoreEntry = (i32, f64, Option<u64>, i32, Vec<usize>, Option<(i32, i32)>);
 
 #[pyfunction]
 #[pyo3(signature = (entries, clk_tck=100.0, proc_root="/proc", dry_run=false))]
@@ -1623,7 +1806,8 @@ mod tests {
         set_nice_os(pid, 5).expect("raise nice on child");
         set_cpu_affinity_os(pid, &[orig_aff[0]]).expect("pin child affinity");
 
-        let stat_after = read_pid_stat(Path::new("/proc"), pid, &mut scratch).expect("child stat after");
+        let stat_after =
+            read_pid_stat(Path::new("/proc"), pid, &mut scratch).expect("child stat after");
         assert_eq!(stat_after.nice, 5);
         assert_eq!(get_cpu_affinity_os(pid), vec![orig_aff[0]]);
 
@@ -1652,6 +1836,101 @@ mod tests {
         let ok_res = restore_batch_core(Path::new("/proc"), &ok_req, 100.0, false);
         assert_eq!(ok_res, vec![(pid, true, true)]);
         assert_eq!(get_cpu_affinity_os(pid), orig_aff);
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn test_actuation_mode_is_a_hard_capability_gate() {
+        assert_eq!(
+            ActuationMode::from_request(false, false),
+            ActuationMode::AdvisoryOnly
+        );
+        assert_eq!(
+            ActuationMode::from_request(true, false),
+            ActuationMode::KernelVerified
+        );
+        assert_eq!(
+            ActuationMode::from_request(true, true),
+            ActuationMode::DryRun
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_advisory_and_dry_run_never_report_applied() {
+        let pid = std::process::id() as i32;
+        let mut scratch = Vec::with_capacity(512);
+        let stat = read_pid_stat(Path::new("/proc"), pid, &mut scratch).expect("self stat");
+
+        let advisory = mutate_and_verify(
+            Path::new("/proc"),
+            pid,
+            stat.nice as i32,
+            stat.nice as i32 + 1,
+            None,
+            None,
+            ActuationMode::AdvisoryOnly,
+        );
+        assert!(!advisory.applied);
+        assert!(!advisory.verified);
+        assert_eq!(advisory.status, "advisory_only");
+
+        let dry_run = mutate_and_verify(
+            Path::new("/proc"),
+            pid,
+            stat.nice as i32,
+            stat.nice as i32 + 1,
+            None,
+            None,
+            ActuationMode::DryRun,
+        );
+        assert!(!dry_run.applied);
+        assert!(!dry_run.verified);
+        assert_eq!(dry_run.status, "dry_run");
+
+        let after = read_pid_stat(Path::new("/proc"), pid, &mut scratch).expect("self stat after");
+        assert_eq!(after.nice, stat.nice);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_live_nice_change_requires_readback_to_succeed() {
+        let mut child = Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .expect("spawn sleep child");
+        let pid = child.id() as i32;
+        let mut scratch = Vec::with_capacity(512);
+        let before = read_pid_stat(Path::new("/proc"), pid, &mut scratch).expect("child stat");
+        let target_nice = (before.nice as i32 + 1).min(19);
+
+        let changed = mutate_and_verify(
+            Path::new("/proc"),
+            pid,
+            before.nice as i32,
+            target_nice,
+            None,
+            None,
+            ActuationMode::KernelVerified,
+        );
+        assert!(changed.applied);
+        assert!(changed.verified);
+        assert_eq!(changed.status, "verified");
+
+        let no_op = mutate_and_verify(
+            Path::new("/proc"),
+            pid,
+            target_nice,
+            target_nice,
+            None,
+            None,
+            ActuationMode::KernelVerified,
+        );
+        assert!(!no_op.applied);
+        assert!(no_op.verified);
+        assert_eq!(no_op.status, "no_op");
 
         let _ = child.kill();
         let _ = child.wait();
