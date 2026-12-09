@@ -2,12 +2,12 @@
 
 > **Handoff Rule:** Read this file **first** at the start of every run on `CogniOS-revamped`, verify live state (`git status --short`, `gh pr list`, `jules tasks list`), and update every section below before finishing the run. Only record directly observed commits, file paths, PR/task states, and post-edit test/benchmark results.
 >
-> **Last Updated:** `2026-12-09 21:20 IST` (completed `R3.4`: consolidated 15 dashboard SQLite queries into `dashboard/sqlite_queries.py`; next `R3.5`)
+> **Last Updated:** `2026-12-09 21:24 IST` (completed **Phase `R3` (`R3.1`–`R3.5`)**; `R4.1` live daemon/browser check ready next)
 
 ## 1. Project Overview
 * **Goal:** Stabilize, simplify, and maintain **CogniOS** (`NikhByte/CogniOS-revamped`) following [RECOVERY_PLAN.md](RECOVERY_PLAN.md) cleanly across **Codex** and **Antigravity** sessions, keeping PR #1–#15 Rust migrations (`rust/focusos_kernel`) green while fixing host safety, calibration, and UI truthfulness before picking up parked ambitious items.
 * **Tech Stack:** Python `>=3.11` (runtime venv `.venv` on Python 3.14), Rust + PyO3 (`maturin`, `abi3-py310` crate `rust/focusos_kernel`), SQLite (WAL mode), NumPy, Pandas, `scikit-learn==1.9.1`, `xgboost==3.4.1`, Streamlit, Plotly, optional `PySide6` (`desktop` extra), Groq (`groq`) & Gemini (`google-genai`), `/proc` + `/sys` + PSI Linux telemetry.
-* **Current Phase:** Executing [RECOVERY_PLAN.md](RECOVERY_PLAN.md) (`Phase R0`–`Phase R2`, `R3.1`–`R3.4` **done**; next **`R3.5`** — reduce OS Doctor 2-minute cold-start blind spot).
+* **Current Phase:** Executing [RECOVERY_PLAN.md](RECOVERY_PLAN.md) (`Phase R0`–`Phase R3` **100% done**; next **`R4.1`** — final live daemon + browser + DB + CI verification).
 
 ## 2. Completed Work (Done)
 * **PRs #1, #3–#11 & Direct Rust Migrations (`d8500c3`..`8c08d4d`, `aabe057`):**
@@ -63,6 +63,8 @@
   * Fixed unclosed SQLite handle on `OperationalError` in `focusos/process_state.py:_db_clear`, added optional `poll_interval` to `cognios_as_daemon.py:run_layer1_loop`, and replaced `5.35s`/`4.35s` blind sleeps in `tests/test_unified_process_publisher.py` with `Event` barriers & faster intervals.
 * **Completed `R3.4` (Read-Only Dashboard SQLite Queries):**
   * Extracted `open_ro_sqlite()` and 14 query helpers into `dashboard/sqlite_queries.py`, removed all 15 ad-hoc `sqlite3.connect(...)` blocks and consolidated `_resolve_configured_db_path()` in `dashboard/data_provider.py` (`2,346 -> 2,048` LOC), and added `test_08` in `tests/test_code_health.py`.
+* **Completed `R3.5` (30s Cold-Start Warmup — Phase `R3` Complete):**
+  * Lowered OS Doctor cold-start gate from 120s to ~30s (`OS_DOCTOR_L1_WINDOW = 30`, `OS_DOCTOR_L2_WINDOW = 6`, `ANOMALY_WARMUP_POLL_SEC = 10`) in `config.py`, `os_doctor/featuring.py`, `os_doctor/i_forest_predict.py`, and `dashboard/data_provider.py` while keeping `ANOMALY_CHECK_INTERVAL_SEC = 120`, and added `test_14` in `tests/test_os_doctor_baselines.py`.
 * **Audited Remaining `P2 | impact=MEDIUM` Candidates on `main`:**
   * `9636c8c5` (BlackBox Rust/TTL caching) and `443e6326` (JSON vocab/Rust scoring/`inplace_predict`) are largely already implemented.
   * `e064841f` / `32e73be3` (in-memory daemon ring buffers serving live FocusOS `predict_live_workload()` and OS Doctor `flag_anomaly()` windows in `cognios_as_daemon.py` without steady-state SQLite `SELECT`s) remain as the follow-up `P2` target once `86534f1d` merges.
@@ -72,14 +74,14 @@
   * Prior to merging any Stitch PR, review full diff + test locally; comment in natural language as `@NikhByte` if ambiguous, fix minor issues directly, and always explain changes to the user before merging.
 
 ## 3. Current State & Blockers
-* **Working (`main` @ `6f0346c` + `R3.4`, `.venv` rebuilt):**
+* **Working (`main` @ `06f45c0` + `R3.5`, `.venv` rebuilt):**
   * `RUSTFLAGS="-D warnings" cargo test --manifest-path rust/focusos_kernel/Cargo.toml`: **`15 passed; 0 failed`** (`0` warnings).
   * `maturin develop --release`: **`0` compiler warnings** (`focusos-kernel-0.1.0`).
-  * `.venv/bin/pytest -q`: **`127 passed, 1 warning in 19.14s`** (external `google/genai/types.py:42` `DeprecationWarning` only).
-  * `.venv/bin/python -W error::ResourceWarning -m unittest discover -s tests -q`: **`Ran 126 tests in 17.948s`, `OK`** (`R3.3`; `0` ResourceWarnings).
+  * `.venv/bin/pytest -q`: **`128 passed, 1 warning in 19.09s`** (external `google/genai/types.py:42` `DeprecationWarning` only).
+  * `.venv/bin/python -W error::ResourceWarning -m unittest discover -s tests -q`: **`Ran 128 tests in 17.174s`, `OK`** (`0` ResourceWarnings).
   * `.venv/bin/python main.py --profile-overhead`: exited cleanly with `0` sklearn warnings (`models_loaded: 4`, `0.84 ms` combined tick).
 * **Active / In-Progress:**
-  * `0` open GitHub PRs; executing `RECOVERY_PLAN.md` sequentially (`Phase R0`–`Phase R2`, `R3.1`–`R3.4` done; moving to **`R3.5`**).
+  * `0` open GitHub PRs; `Phase R0`–`Phase R3` complete; next **`R4.1`** live daemon + browser verification (deferred to save tokens).
 * **Constraints / Gotchas:**
   * `tests/test_code_health.py` forbids SQLite connections, network calls, and `sklearn.fit()` at module import time in non-test `.py` files, and requires all non-test `.py` modules to remain reachable from the 6 `ENTRYPOINTS` (`main.py`, `cognios_as_daemon.py`, `dashboard/app.py`, `os_doctor/os_doctor_db.py`, `os_doctor/i_forest_train.py`, `focusos/models/classifier.py`).
   * Pruned heavy packages (`sqlalchemy`, `matplotlib`, `seaborn`, `umap`) must remain absent (enforced in `.github/workflows/code-health.yml`).

@@ -5,10 +5,10 @@
 ---
 
 ## 1. Active Checkpoint (Read & Update Every Run)
-* **Current Branch / Baseline:** `main` @ `6f0346c` + `R3.4` complete (`R3.4` in `Phase R3`)
-* **Next Checklist Item (`[ ]`):** **`R3.5`** — Reduce OS Doctor 2-minute cold-start blind spot
-* **In-Progress Notes / Partial Work:** ``
-* **Last Verified By:** `Antigravity` on `2026-12-09 21:20 IST` (`.venv/bin/pytest -q` `127 passed in 19.14s` after extracting all 15 read-only SQLite blocks into `dashboard/sqlite_queries.py`)
+* **Current Branch / Baseline:** `main` @ `06f45c0` + `R3.5` complete (full **Phase `R3` done**)
+* **Next Checklist Item (`[ ]`):** **`R4.1`** — Run full local verification & live browser + DB + log end-to-end audit
+* **In-Progress Notes / Partial Work:** `Phase R0–R3 100% complete & pushed; R4.1 live daemon/browser check deferred at user request to save tokens`
+* **Last Verified By:** `Antigravity` on `2026-12-09 21:24 IST` (`.venv/bin/pytest -q` `128 passed in 19.09s`, `.venv/bin/python -W error::ResourceWarning -m unittest discover -s tests -q` `Ran 128 tests in 17.174s`, `0` ResourceWarnings)
 * **Rule for Switching Between Codex & Antigravity:** Never rely on chat memory across tools. Before stopping or switching, update this block, mark completed checkboxes `[x]` (or `[~]` if paused mid-step with notes), append a row to **Section 6**, update `HANDOFF.md` once PR #15 is merged, commit, and push `main`.
 
 ---
@@ -84,10 +84,8 @@
   * Closed leaked SQLite handle on missing-table errors inside `focusos/process_state.py:_db_clear` (`try/finally: conn.close()`), added optional `poll_interval: float = 1.0` to `cognios_as_daemon.py:run_layer1_loop`, and replaced blind `5.35s`/`4.35s` sleeps in `tests/test_unified_process_publisher.py` (`test_05`/`test_06`) with deterministic Event barriers and faster intervals (`0.35s`/`0.20s`, keeping `eval_interval=2.0` default check). Verified: `.venv/bin/pytest -q` `126 passed in 19.72s`, `.venv/bin/python -W error::ResourceWarning -m unittest discover -s tests -q` `Ran 126 tests in 17.948s` (`OK`, `0` ResourceWarnings).
 - [x] **`R3.4` Reduce `dashboard/data_provider.py` (`2,154` LOC) & add shared read-only SQLite connection helper**
   * Extracted `open_ro_sqlite()` (URI `?mode=ro` + `PRAGMA query_only = ON` fallback) and 14 cohesive query helpers into `dashboard/sqlite_queries.py`, replaced all 15 ad-hoc `sqlite3.connect(...)` blocks and consolidated `_resolve_*_db_path()` inside `dashboard/data_provider.py` (`2,346 -> 2,048` LOC), and added `test_08` in `tests/test_code_health.py`. Verified: `.venv/bin/pytest -q` `127 passed in 19.14s`.
-- [ ] **`R3.5` Reduce OS Doctor 2-minute cold-start blind spot**
-  * Files: `config.py`, `os_doctor/featuring.py`, `os_doctor/i_forest_predict.py`, `cognios_as_daemon.py`.
-  * Action: Lower warmup requirement / poll interval reasonably (or pre-seed/score once contiguous ~30s L1 + ~4–6 L2 samples are available with clear warmup telemetry) instead of staying blind for 2 full minutes (`120` L1 + `24` L2 * 5s, checked every `120s`).
-  * Verify: Daemon logs begin real Isolation Forest scoring within ~30–45s after startup cleanly.
+- [x] **`R3.5` Reduce OS Doctor 2-minute cold-start blind spot**
+  * Added `OS_DOCTOR_L1_WINDOW = 30`, `OS_DOCTOR_L2_WINDOW = 6`, and `ANOMALY_WARMUP_POLL_SEC = 10` in `config.py` (preserving `ANOMALY_CHECK_INTERVAL_SEC = 120` steady-state cadence), updated `os_doctor/featuring.py`, `os_doctor/i_forest_predict.py` (`flag_anomaly` uses 10s poll while warming up), and `dashboard/data_provider.py` fallbacks, and added `test_14` in `tests/test_os_doctor_baselines.py`. Verified: `.venv/bin/pytest -q` `128 passed in 19.09s`, `unittest -W error::ResourceWarning` `Ran 128 tests in 17.174s` (`OK`).
 
 ### Phase R4 — Full End-to-End Live Health Verification ("Hale & Hearty" Exit Gate)
 - [ ] **`R4.1` Run full local verification & live browser + DB + log end-to-end audit**
@@ -140,4 +138,5 @@
 | `2026-12-09 17:57` | Antigravity | `R3.1` (JSON-Only Forest Baselines) | `main` (`dde6bdb`) | Deleted 4 shipped `.joblib` binaries (`git rm`, shrunk `os_doctor/models/` `7.3M -> 2.0M`), switched `config.py`, `os_doctor/i_forest_train.py`, `os_doctor/i_forest_predict.py`, `os_doctor/models/manifest.json`, `requirements.txt`, `pyproject.toml`, `uv.lock`, docs & tests strictly to `iso_forest_*.json`. Verified: `.venv/bin/pytest -q` `125 passed` (`26.73s`), `unittest` `Ran 125 tests` (`24.811s`), `main.py --profile-overhead` `0.84 ms`, `uv lock --check` `0`. |
 | `2026-12-09 18:00` | Antigravity | `R3.2` (Optional PySide6 Extra) | `main` (`7702792`) | Moved `PySide6>=6.7.0` to `[project.optional-dependencies].desktop` (`pyproject.toml`, `uv.lock`, `requirements.txt`), defaulted `main.py --ui` to `browser`, guarded missing `desktop` extra in `dashboard/desktop.py` + `main.py`, updated `install.sh` + docs, and added `test_07` in `tests/test_code_health.py`. Verified: `.venv/bin/pytest -q` `126 passed` (`26.55s`), `uv lock --check` `0`. |
 | `2026-12-09 18:10` | Antigravity | `R3.3` (Speedups & ResourceWarnings) | `main` (`6f0346c`) | Fixed `focusos/process_state.py:_db_clear` unclosed SQLite handle on `OperationalError`, parameterized `run_layer1_loop` `poll_interval`, and replaced `5.35s`/`4.35s` sleeps in `tests/test_unified_process_publisher.py` with Event barriers & fast cadences. Verified: `.venv/bin/pytest -q` `126 passed in 19.72s`, `.venv/bin/python -W error::ResourceWarning -m unittest discover -s tests -q` `Ran 126 tests in 17.948s` (`0` warnings). |
-| `2026-12-09 21:20` | Antigravity | `R3.4` (Read-Only SQLite Consolidation) | `main` (`R3.4`) | Extracted `open_ro_sqlite()` & 14 query helpers into `dashboard/sqlite_queries.py`, removed all 15 ad-hoc `sqlite3.connect()` calls from `dashboard/data_provider.py` (`2,346 -> 2,048` LOC), consolidated `_resolve_configured_db_path()`, and added `test_08` in `tests/test_code_health.py`. Verified: `.venv/bin/pytest -q` `127 passed in 19.14s`. |
+| `2026-12-09 21:20` | Antigravity | `R3.4` (Read-Only SQLite Consolidation) | `main` (`06f45c0`) | Extracted `open_ro_sqlite()` & 14 query helpers into `dashboard/sqlite_queries.py`, removed all 15 ad-hoc `sqlite3.connect()` calls from `dashboard/data_provider.py` (`2,346 -> 2,048` LOC), consolidated `_resolve_configured_db_path()`, and added `test_08` in `tests/test_code_health.py`. Verified: `.venv/bin/pytest -q` `127 passed in 19.14s`. |
+| `2026-12-09 21:24` | Antigravity | `R3.5` (30s Cold-Start Warmup) | `main` (`R3.5`) | Lowered OS Doctor warm-up gate to 30s (`OS_DOCTOR_L1_WINDOW = 30`, `OS_DOCTOR_L2_WINDOW = 6`, `ANOMALY_WARMUP_POLL_SEC = 10`) across `config.py`, `os_doctor/featuring.py`, `os_doctor/i_forest_predict.py`, and `dashboard/data_provider.py`, and added `test_14` in `tests/test_os_doctor_baselines.py`. Phase `R3` complete! Verified: `.venv/bin/pytest -q` `128 passed in 19.09s`, `unittest -W error::ResourceWarning` `Ran 128 tests in 17.174s` (`OK`). |

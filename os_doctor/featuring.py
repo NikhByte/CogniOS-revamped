@@ -11,6 +11,7 @@ import pandas as pd
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # single source of truth for where the fitted scaler lives (absolute path)
+import config
 from config import DB_PATH
 from focusos.kernel import get_rust_kernel
 from utils.helpers import ReadOnlySqlitePool, contiguous_suffix_start_index, to_utc_epoch
@@ -1067,8 +1068,8 @@ def _has_bounded_offset_row(cursor: sqlite3.Cursor, table: str, min_rows: int) -
 def _count_active_session_rows(
     db_path,
     *,
-    min_sys_rows: int = 120,
-    min_proc_rows: int = 24,
+    min_sys_rows: int = 30,
+    min_proc_rows: int = 6,
     max_stale_sec: float = MAX_SESSION_STALE_SEC,
     max_sys_gap_sec: float = MAX_SYS_GAP_SEC,
     max_proc_gap_sec: float = MAX_PROC_GAP_SEC,
@@ -1195,6 +1196,9 @@ def _extract_active_payload(
     if not contiguous_lite_desc:
         return None, None, (0, 0)
 
+    min_sys_required = int(getattr(config, "OS_DOCTOR_L1_WINDOW", 30))
+    min_proc_required = int(getattr(config, "OS_DOCTOR_L2_WINDOW", 6))
+
     row_count_layer1 = min(len(contiguous_lite_desc), 120)
     session_start_epoch = contiguous_epochs_desc[-1]
 
@@ -1217,7 +1221,7 @@ def _extract_active_payload(
             if active_proc:
                 row_count_layer2 = len(active_proc)
 
-    if row_count_layer1 < 120 or row_count_layer2 < 24:
+    if row_count_layer1 < min_sys_required or row_count_layer2 < min_proc_required:
         return None, None, (row_count_layer1, row_count_layer2)
 
     # Fetch full 24-feature columns ONLY for the latest 2 rows (for latest values + 2-row gradients)
@@ -1283,21 +1287,23 @@ def _extract_active_payload(
 def _has_warmed_up_session(
     db_path,
     *,
-    min_sys_rows: int = 120,
-    min_proc_rows: int = 24,
+    min_sys_rows: int | None = None,
+    min_proc_rows: int | None = None,
     now=None,
 ) -> bool:
     """Return True when the active telemetry session satisfies Layer 1 and Layer 2 warm-up counts."""
+    req_sys = int(getattr(config, "OS_DOCTOR_L1_WINDOW", 30)) if min_sys_rows is None else int(min_sys_rows)
+    req_proc = int(getattr(config, "OS_DOCTOR_L2_WINDOW", 6)) if min_proc_rows is None else int(min_proc_rows)
     try:
         row_count_layer1, row_count_layer2 = _count_active_session_rows(
             db_path,
-            min_sys_rows=min_sys_rows,
-            min_proc_rows=min_proc_rows,
+            min_sys_rows=req_sys,
+            min_proc_rows=req_proc,
             now=now,
         )
-        if row_count_layer1 < min_sys_rows or row_count_layer2 < min_proc_rows:
-            print(f"Pipeline Warm-up Phase: {row_count_layer1}/{min_sys_rows} records collected. Skipping tick.")
-            print(f"Pipeline Warm-up Phase: {row_count_layer2}/{min_proc_rows} records collected. Skipping tick.")
+        if row_count_layer1 < req_sys or row_count_layer2 < req_proc:
+            print(f"Pipeline Warm-up Phase: {row_count_layer1}/{req_sys} records collected. Skipping tick.")
+            print(f"Pipeline Warm-up Phase: {row_count_layer2}/{req_proc} records collected. Skipping tick.")
             return False
         return True
     except sqlite3.Error as e:
@@ -1315,14 +1321,16 @@ def get_inference_payload_predict(db_path, scaler=None, now=None):
     (ml_features_raw_df, ml_features_scaled_df, metadata)
         ml_features_scaled_df is None if no scaler was provided.
     """
+    req_sys = int(getattr(config, "OS_DOCTOR_L1_WINDOW", 30))
+    req_proc = int(getattr(config, "OS_DOCTOR_L2_WINDOW", 6))
     try:
         ml_features_raw_df, metadata, warmup_counts = _extract_active_payload(
             db_path, coerce_nulls=True, now=now
         )
         if warmup_counts is not None:
             row_count_layer1, row_count_layer2 = warmup_counts
-            print(f"Pipeline Warm-up Phase: {row_count_layer1}/120 records collected. Skipping tick.")
-            print(f"Pipeline Warm-up Phase: {row_count_layer2}/24 records collected. Skipping tick.")
+            print(f"Pipeline Warm-up Phase: {row_count_layer1}/{req_sys} records collected. Skipping tick.")
+            print(f"Pipeline Warm-up Phase: {row_count_layer2}/{req_proc} records collected. Skipping tick.")
             return None, None, None
     except sqlite3.Error as e:
         print(f"Database error during warm-up check: {e}")
@@ -1344,14 +1352,16 @@ def get_inference_payload_predict(db_path, scaler=None, now=None):
 
 
 def get_inference_payload_train(db_path, scaler=None, coerce_nulls=False, now=None):
+    req_sys = int(getattr(config, "OS_DOCTOR_L1_WINDOW", 30))
+    req_proc = int(getattr(config, "OS_DOCTOR_L2_WINDOW", 6))
     try:
         ml_features_df, metadata, warmup_counts = _extract_active_payload(
             db_path, coerce_nulls=coerce_nulls, now=now
         )
         if warmup_counts is not None:
             row_count_layer1, row_count_layer2 = warmup_counts
-            print(f"Pipeline Warm-up Phase: {row_count_layer1}/120 records collected. Skipping tick.")
-            print(f"Pipeline Warm-up Phase: {row_count_layer2}/24 records collected. Skipping tick.")
+            print(f"Pipeline Warm-up Phase: {row_count_layer1}/{req_sys} records collected. Skipping tick.")
+            print(f"Pipeline Warm-up Phase: {row_count_layer2}/{req_proc} records collected. Skipping tick.")
             return None, None
     except sqlite3.Error as e:
         print(f"Database error during warm-up check: {e}")
