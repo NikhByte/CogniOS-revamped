@@ -346,7 +346,7 @@ cat > /usr/share/applications/cognios.desktop <<DESKTOP
 Type=Application
 Name=CogniOS
 Comment=System observability and diagnostics
-Exec=cognios --ui desktop
+Exec=cognios --ui browser
 Icon=$ICON
 Terminal=false
 Categories=System;Monitor;

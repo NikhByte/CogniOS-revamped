@@ -283,13 +283,17 @@ dependencies = [
     { name = "pandas" },
     { name = "plotly" },
     { name = "psutil" },
-    { name = "pyside6" },
     { name = "python-dotenv" },
     { name = "requests" },
     { name = "scikit-learn" },
     { name = "streamlit" },
     { name = "xgboost", version = "3.2.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "xgboost", version = "3.4.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+]
+
+[package.optional-dependencies]
+desktop = [
+    { name = "pyside6" },
 ]
 
 [package.metadata]
@@ -300,7 +304,7 @@ requires-dist = [
     { name = "pandas", specifier = ">=2.2.0" },
     { name = "plotly", specifier = ">=5.20.0" },
     { name = "psutil", specifier = ">=7.0.0" },
-    { name = "pyside6", specifier = ">=6.7.0" },
+    { name = "pyside6", marker = "extra == 'desktop'", specifier = ">=6.7.0" },
     { name = "python-dotenv", specifier = ">=1.0.0" },
     { name = "requests", specifier = ">=2.31.0" },
     { name = "scikit-learn", specifier = "==1.9.1" },
@@ -308,6 +312,7 @@ requires-dist = [
     { name = "xgboost", marker = "python_full_version < '3.12'", specifier = "==3.2.0" },
     { name = "xgboost", marker = "python_full_version >= '3.12'", specifier = "==3.4.1" },
 ]
+provides-extras = ["desktop"]
 
 [[package]]
 name = "colorama"

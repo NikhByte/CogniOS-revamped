@@ -96,8 +96,14 @@ def _daemon_running():
     return False
 
 
-def main(ui_mode="desktop"):
+def main(ui_mode="browser"):
     _ensure_environment()
+
+    if ui_mode == "desktop":
+        from dashboard.desktop import desktop_ui_missing_message, is_desktop_ui_available
+
+        if not is_desktop_ui_available():
+            raise SystemExit(f"[!] {desktop_ui_missing_message()}")
 
     print("\n=======================================================")
     print(" Starting CogniOS System...")
@@ -136,7 +142,12 @@ def main(ui_mode="desktop"):
                 time.sleep(1)
         else:
             from dashboard.desktop import run_dashboard
-            run_dashboard()
+
+            try:
+                run_dashboard()
+            except RuntimeError as exc:
+                print(f"[!] {exc}", file=sys.stderr)
+                raise SystemExit(1) from exc
     except KeyboardInterrupt:
         print("\nStopping CogniOS System...")
     finally:
@@ -166,15 +177,20 @@ def run_profile_overhead(num_ticks: int = 40) -> dict:
     return report["result"]
 
 
-if __name__ == "__main__":
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser for CogniOS launcher entry points."""
     parser = argparse.ArgumentParser()
-    parser.add_argument("--ui", choices=("browser", "desktop"), default="desktop")
+    parser.add_argument("--ui", choices=("browser", "desktop"), default="browser")
     parser.add_argument(
         "--profile-overhead",
         action="store_true",
         help="Run OS Doctor latency and memory overhead profiler and exit.",
     )
-    args = parser.parse_args()
+    return parser
+
+
+if __name__ == "__main__":
+    args = build_arg_parser().parse_args()
     if args.profile_overhead:
         run_profile_overhead()
     else:

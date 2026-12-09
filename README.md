@@ -224,7 +224,7 @@ CogniOS/
 | **Workload Classification** | XGBoost, scikit-learn, Deterministic Rule Attribution |
 | **Anomaly Detection** | Workload-Specific Isolation Forests & `RobustScaler` (Rust PyO3 + portable JSON baselines) |
 | **AI Explainability & Synthesis** | Groq Cloud API (`llama-3.3-70b-versatile`, `llama-3.1-8b-instant`) with Gemini / Ollama fallback |
-| **Frontend & Desktop UI** | Streamlit, Plotly, PySide6 (`QtWebEngineWidgets`) |
+| **Frontend & Desktop UI** | Streamlit, Plotly (plus optional `PySide6` `[desktop]` extra) |
 | **System Integration** | `systemd` user service, `os.setpriority`, `libnotify` (`notify-send`) |
 
 ---
@@ -253,8 +253,9 @@ sudo bash install.sh
 #### CLI Commands
 
 ```bash
-cognios                    # Launch the native desktop UI (default)
-cognios --ui browser       # Launch the dashboard in your browser
+cognios                    # Launch the dashboard in your default browser
+cognios --ui browser       # Explicitly open the dashboard in your browser
+cognios --ui desktop       # Launch optional PySide6 desktop shell (`pip install ".[desktop]"`)
 cognios profile            # Benchmark OS Doctor startup & per-tick latency overhead
 cognios start              # Start the background daemon service
 cognios stop               # Stop the background daemon service
@@ -298,10 +299,10 @@ pip install -r requirements.txt
 # Terminal 1: Start the background telemetry, FocusOS, BlackBox & OS Doctor daemon
 python cognios_as_daemon.py
 
-# Terminal 2: Launch the UI (native Qt desktop window by default, or browser)
-python main.py --ui desktop
-# Or open in your default web browser:
+# Terminal 2: Launch the UI (opens in default web browser)
 python main.py --ui browser
+# Or launch the optional native Qt desktop shell (requires: pip install ".[desktop]"):
+python main.py --ui desktop
 # Or benchmark OS Doctor latency and memory overhead from the CLI:
 python main.py --profile-overhead
 ```
