@@ -1,0 +1,10 @@
+[Unit]
+Description=CogniOS transient workload scopes
+
+[Slice]
+# Neutral defaults: runtime transient scopes may request a verified weight, but
+# merely installing CogniOS must not change scheduling policy.
+IOAccounting=yes
+MemoryAccounting=yes
+CPUWeight=100
+IOWeight=100

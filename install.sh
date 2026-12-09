@@ -353,6 +353,9 @@ Categories=System;Monitor;
 DESKTOP
 
 mkdir -p /etc/systemd/user
+for slice_unit in cognios.slice cognios-foreground.slice cognios-background.slice; do
+    install -m 644 "/opt/cognios/packaging/systemd/user/$slice_unit" "/etc/systemd/user/$slice_unit"
+done
 cat > /etc/systemd/user/cognios.service <<'SERVICE'
 [Unit]
 Description=CogniOS telemetry daemon
@@ -364,11 +367,21 @@ ExecStartPre=/bin/sleep 5
 ExecStart=/opt/cognios/.venv/bin/python /opt/cognios/cognios_as_daemon.py
 Restart=on-failure
 RestartSec=3
+# CogniOS deliberately receives no ambient capabilities. Privileged scheduling
+# is opt-in outside this installer; otherwise FocusOS reports Advisory Only.
+NoNewPrivileges=true
 
 [Install]
 WantedBy=default.target
 SERVICE
 systemctl --global enable cognios.service
+
+if [[ "$(stat -fc %T /sys/fs/cgroup 2>/dev/null || true)" == cgroup2fs ]] && \
+        as_user systemctl --user show-environment >/dev/null 2>&1; then
+    say "cgroup v2 user scopes are available; FocusOS will verify every transient-scope change."
+else
+    warn "cgroup v2 user scopes are unavailable; FocusOS will remain in Advisory Only mode."
+fi
 
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/share/applications || true
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t /usr/share/icons/hicolor || true

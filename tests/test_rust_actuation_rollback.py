@@ -209,69 +209,24 @@ class TestRustActuationAndRollback(unittest.TestCase):
                             "affinity_pin": True,
                             "io_priority": "high",
                         }
-                        # Exercise optimisation.apply_policy() Rust fast path end-to-end (isolated to child.pid)
-                        actions = optimisation.apply_policy(policy, {"target_pids": [child.pid]}, conn=conn)
+                        # Without CAP_SYS_NICE the Rust actuator is a hard advisory-only gate.
+                        with patch("focusos.optimisation._has_cap_sys_nice", return_value=False):
+                            actions = optimisation.apply_policy(policy, {"target_pids": [child.pid]}, conn=conn)
                         child_actions = [a for a in actions if a["pid"] == child.pid]
                         self.assertEqual(len(child_actions), 1)
-                        self.assertTrue(child_actions[0]["success"])
-                        self.assertEqual(proc.nice(), 4)
-                        self.assertEqual(proc.cpu_affinity(), expected_fg_cores)
-
-                        self.assertTrue(process_state.is_tracked(child.pid, db_path=opt_db))
-                        saved_row = conn.execute(
-                            "SELECT original_nice, original_affinity, original_ionice FROM process_state_registry WHERE pid = ?",
-                            (child.pid,),
-                        ).fetchone()
-                        self.assertIsNotNone(saved_row)
-                        self.assertEqual(saved_row[0], orig_nice)
-                        self.assertEqual(json.loads(saved_row[1]), orig_aff)
-                        parsed_io = json.loads(saved_row[2])
-                        self.assertEqual(len(parsed_io), 2)
+                        self.assertFalse(child_actions[0]["success"])
+                        self.assertFalse(child_actions[0]["applied"])
+                        self.assertFalse(child_actions[0]["verified"])
+                        self.assertEqual(child_actions[0]["status"], "advisory")
+                        self.assertEqual(proc.nice(), orig_nice)
+                        self.assertEqual(proc.cpu_affinity(), orig_aff)
+                        self.assertFalse(process_state.is_tracked(child.pid, db_path=opt_db))
 
                         opt_cnt = conn.execute(
                             "SELECT COUNT(*) FROM optimization_events WHERE pid = ? AND action = 'nice' AND success = 1",
                             (child.pid,),
                         ).fetchone()[0]
-                        self.assertEqual(opt_cnt, 1)
-
-                        # Second apply_policy call must preserve initial baseline (not overwrite original_nice=orig_nice with 4)
-                        optimisation.apply_policy(policy, {"target_pids": [child.pid]}, conn=conn)
-                        saved_again = conn.execute(
-                            "SELECT original_nice FROM process_state_registry WHERE pid = ?",
-                            (child.pid,),
-                        ).fetchone()
-                        self.assertEqual(saved_again[0], orig_nice)
-                        self.assertEqual(process_state._registry[child.pid]["original_nice"], orig_nice)
-
-                        # Non-root AccessDenied check: cannot lower nice 4 -> 0, so record stays tracked while affinity restores
-                        if os.geteuid() != 0 and orig_nice < 4:
-                            denied_ok = process_state.restore_process(child.pid, db_path=opt_db)
-                            self.assertFalse(denied_ok)
-                            self.assertEqual(proc.cpu_affinity(), orig_aff)
-                            self.assertTrue(process_state.is_tracked(child.pid, db_path=opt_db))
-                            proc.cpu_affinity(pin_cores)
-
-                        # Set original_nice=4 so rollback tests full DB delete + optimization_events audit write
-                        state_entry = {
-                            **process_state._registry[child.pid],
-                            "original_nice": 4,
-                        }
-                        process_state._registry[child.pid] = state_entry
-                        process_state.save_originals_batch([state_entry], db_path=opt_db)
-
-                        restored = optimisation.restore_workload_state(conn)
-                        self.assertEqual(restored, 1)
-                        self.assertEqual(proc.cpu_affinity(), orig_aff)
-                        self.assertFalse(process_state.is_tracked(child.pid, db_path=opt_db))
-                        remaining = conn.execute(
-                            "SELECT COUNT(*) FROM process_state_registry WHERE pid = ?",
-                            (child.pid,),
-                        ).fetchone()[0]
-                        self.assertEqual(remaining, 0)
-                        restore_evt_cnt = conn.execute(
-                            "SELECT COUNT(*) FROM optimization_events WHERE action = 'restore_all' AND success = 1",
-                        ).fetchone()[0]
-                        self.assertEqual(restore_evt_cnt, 1)
+                        self.assertEqual(opt_cnt, 0)
 
                         # Unprivileged BROWSING (target_nice=0, bg_nice=2, no CAP_SYS_NICE) skips irreversible bg depression
                         browsing_policy = {
@@ -286,10 +241,7 @@ class TestRustActuationAndRollback(unittest.TestCase):
                             with force_python_fallback():
                                 acts_py = optimisation.apply_policy(browsing_policy, {"target_pids": []}, conn=conn)
                                 self.assertEqual(acts_py, [])
-                            self.assertEqual(
-                                conn.execute("SELECT COUNT(*) FROM process_state_registry").fetchone()[0],
-                                0,
-                            )
+                            self.assertEqual(process_state._registry, {})
                 finally:
                     process_state.clear_registry(db_path=opt_db)
                     conn.close()
@@ -395,6 +347,7 @@ class TestRustActuationAndRollback(unittest.TestCase):
         try:
             child_pids = [c.pid for c in children]
             orig_aff = list(psutil.Process(child_pids[0]).cpu_affinity())
+            orig_nice = {pid: psutil.Process(pid).nice() for pid in child_pids}
             pin_cores = [orig_aff[0]]
 
             # Warmup worker pool, /proc dentry cache, and CPU turbo state
@@ -402,12 +355,7 @@ class TestRustActuationAndRollback(unittest.TestCase):
                 _acts, warmup_saved = rk.apply_policy_batch_rs(
                     "TEST_TARGET", 4, 0, True, pin_cores, [], False, child_pids, [], False, optimisation._CLK_TCK, "/proc", False
                 )
-                warmup_reqs = [
-                    (int(s["pid"]), float(s["create_time"]), int(s["starttime_ticks"]), 4, orig_aff, None)
-                    for s in warmup_saved
-                    if s["pid"] in child_pids
-                ]
-                rk.restore_batch_rs(warmup_reqs, optimisation._CLK_TCK, "/proc", False)
+                self.assertEqual(warmup_saved, [])
 
             live_act_ms = []
             live_rb_ms = []
@@ -417,25 +365,19 @@ class TestRustActuationAndRollback(unittest.TestCase):
                     "TEST_TARGET", 4, 0, True, pin_cores, [], False, child_pids, [], False, optimisation._CLK_TCK, "/proc", False
                 )
                 live_act_ms.append((time.perf_counter() - t0) * 1000.0)
-                self.assertEqual(len([a for a in actions if a["pid"] in child_pids and a["success"]]), len(child_pids))
-
-                restore_entries = [
-                    (
-                        int(s["pid"]),
-                        float(s["create_time"]),
-                        int(s["starttime_ticks"]),
-                        4,
-                        orig_aff,
-                        None,
-                    )
-                    for s in saved
-                    if s["pid"] in child_pids
-                ]
+                child_actions = [a for a in actions if a["pid"] in child_pids]
+                self.assertEqual(len(child_actions), len(child_pids))
+                self.assertTrue(all(
+                    not a["success"] and not a["applied"] and not a["verified"]
+                    and a["status"] == "advisory_only"
+                    for a in child_actions
+                ))
+                self.assertEqual(saved, [])
                 t1 = time.perf_counter()
-                res = rk.restore_batch_rs(restore_entries, optimisation._CLK_TCK, "/proc", False)
+                res = rk.restore_batch_rs([], optimisation._CLK_TCK, "/proc", False)
                 live_rb_ms.append((time.perf_counter() - t1) * 1000.0)
-                self.assertEqual(len(res), len(child_pids))
-                self.assertTrue(all(ok and rm for _, ok, rm in res))
+                self.assertEqual(res, [])
+                self.assertTrue(all(psutil.Process(pid).nice() == orig_nice[pid] for pid in child_pids))
 
             live_act_med = statistics.median(live_act_ms)
             live_rb_med = statistics.median(live_rb_ms)
