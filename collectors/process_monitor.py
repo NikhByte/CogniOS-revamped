@@ -15,6 +15,18 @@ import threading
 from datetime import datetime, timezone
 from typing import Callable, Deque, Dict, List, Optional, Tuple
 
+from focusos.kernel import get_rust_kernel, is_rust_kernel_active
+
+try:
+    _CLK_TCK = float(os.sysconf("SC_CLK_TCK"))
+except (AttributeError, ValueError, OSError):
+    _CLK_TCK = 100.0
+
+try:
+    _PAGE_SIZE = max(1, int(os.sysconf("SC_PAGE_SIZE")))
+except (AttributeError, ValueError, OSError):
+    _PAGE_SIZE = 4096
+
 
 _DEFAULT_EXCLUDE_EXACT_NAMES: frozenset = frozenset({
     "chrome_crashpad_handler",
@@ -39,6 +51,33 @@ def _resolve_exclude_fn() -> Callable[[str], bool]:
     if l1_mod is not None and hasattr(l1_mod, "_is_excluded_process"):
         return l1_mod._is_excluded_process
     return _default_is_excluded_process
+
+
+def _can_use_rust_proc_scanner(psutil_mod=None) -> bool:
+    """Return True when the Linux Rust /proc scanner should be used instead of psutil."""
+    if sys.platform != "linux":
+        return False
+    kernel = get_rust_kernel()
+    if kernel is None or not hasattr(kernel, "RustProcScanner"):
+        return False
+    if psutil_mod is None:
+        psutil_mod = sys.modules.get("psutil")
+    if psutil_mod is not None:
+        piter = getattr(psutil_mod, "process_iter", None)
+        if (
+            getattr(piter, "__module__", None) != "psutil"
+            or getattr(piter, "__name__", None) != "process_iter"
+        ):
+            return False
+    exclude_fn = _resolve_exclude_fn()
+    if (
+        getattr(exclude_fn, "__name__", None)
+        not in ("_default_is_excluded_process", "_is_excluded_process")
+        or getattr(exclude_fn, "__module__", None)
+        not in (__name__, "collectors.layer1_system")
+    ):
+        return False
+    return True
 
 
 def _format_bytes_human(num_bytes: int) -> str:
@@ -150,12 +189,28 @@ class ProcessMonitor:
         self._last_all_candidates: List[dict] = []
         self._last_results_complete: bool = False
         self._total_system_ram: int = 1
+        self._rust_scanner = None
+        self._rust_primed: bool = False
 
         try:
             import psutil
             self._total_system_ram = psutil.virtual_memory().total or 1
         except Exception:
             pass
+
+    def _get_rust_scanner(self):
+        if self._rust_scanner is None:
+            kernel = get_rust_kernel()
+            if kernel is not None and hasattr(kernel, "RustProcScanner"):
+                self._rust_scanner = kernel.RustProcScanner(
+                    proc_root="/proc",
+                    window_ticks=5,
+                    total_cores=self.total_cores,
+                    total_system_ram=max(0, int(self._total_system_ram)),
+                    clk_tck=_CLK_TCK,
+                    page_size=_PAGE_SIZE,
+                )
+        return self._rust_scanner
 
     def sample(self, top_n: int = 25, min_interval_sec: float = 0.1) -> List[dict]:
         """
@@ -168,6 +223,62 @@ class ProcessMonitor:
             mono_now = time.monotonic()
             iso_now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
             dt_since_last = mono_now - self._last_sample_time
+
+            if _can_use_rust_proc_scanner(psutil):
+                scanner = self._get_rust_scanner()
+                if scanner is not None:
+                    if not self._rust_primed or dt_since_last > 10.0:
+                        scanner.prime(now=mono_now)
+                        self._rust_primed = True
+                        if min_interval_sec > 0:
+                            time.sleep(min_interval_sec)
+                        mono_now = time.monotonic()
+                        iso_now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+                    elif 0.0 <= dt_since_last < min_interval_sec and self._last_results:
+                        if top_n is not None and len(self._last_results) >= top_n:
+                            return list(self._last_results[:top_n])
+                        if top_n is None:
+                            if self._last_results_complete:
+                                return list(self._last_results)
+                            if self._last_all_candidates:
+                                by_pid = {item["pid"]: item for item in self._last_results}
+                                merged = []
+                                default_aff = list(range(self.total_cores))
+                                for cand in self._last_all_candidates:
+                                    enriched = by_pid.get(cand["pid"])
+                                    if enriched is not None:
+                                        merged.append(enriched)
+                                    else:
+                                        item = dict(cand)
+                                        item.setdefault("nice", 0)
+                                        item.setdefault("affinity", list(default_aff))
+                                        item.setdefault("num_threads", 1)
+                                        merged.append(item)
+                                return merged
+
+                    self._last_sample_time = mono_now
+                    selected, all_candidates = scanner.sample_monitor(
+                        top_n=top_n,
+                        now=mono_now,
+                        iso_timestamp=iso_now,
+                    )
+                    default_affinity = list(range(self.total_cores))
+                    has_sched_getaffinity = hasattr(os, "sched_getaffinity")
+                    for entry in selected:
+                        if has_sched_getaffinity:
+                            try:
+                                entry["affinity"] = sorted(os.sched_getaffinity(int(entry["pid"])))
+                            except (OSError, PermissionError, ValueError):
+                                entry["affinity"] = list(default_affinity)
+                        else:
+                            entry["affinity"] = list(default_affinity)
+
+                    self._last_all_candidates = all_candidates
+                    self._last_results = selected
+                    self._last_results_complete = (
+                        top_n is None or len(all_candidates) <= len(selected)
+                    )
+                    return list(selected)
 
             if not self._tracked or dt_since_last > 10.0:
                 self._prime_trackers(psutil)
@@ -347,6 +458,8 @@ class ProcessSnapshotPublisher:
         self._thread: Optional[threading.Thread] = None
         self._stop_event: Optional[threading.Event] = None
         self._total_system_ram: int = 1
+        self._rust_scanner = None
+        self._using_rust_backend: bool = False
 
         try:
             import psutil
@@ -354,10 +467,27 @@ class ProcessSnapshotPublisher:
         except Exception:
             pass
 
+    def _get_rust_scanner(self):
+        if self._rust_scanner is None:
+            kernel = get_rust_kernel()
+            if kernel is not None and hasattr(kernel, "RustProcScanner"):
+                self._rust_scanner = kernel.RustProcScanner(
+                    proc_root="/proc",
+                    window_ticks=self.window_ticks,
+                    total_cores=self.total_cores,
+                    total_system_ram=max(0, int(self._total_system_ram)),
+                    clk_tck=_CLK_TCK,
+                    page_size=_PAGE_SIZE,
+                )
+        return self._rust_scanner
+
     def reset(self) -> None:
         """Clears cached baselines and rolling windows (primarily for isolated tests)."""
         with self._cond:
             self._tracked.clear()
+            if self._rust_scanner is not None:
+                self._rust_scanner.reset()
+            self._using_rust_backend = False
             self._latest_snapshot = None
             self._latest_mono = 0.0
             self._tick_seq = 0
@@ -410,6 +540,9 @@ class ProcessSnapshotPublisher:
             self._stop_event = stop_event if stop_event is not None else threading.Event()
             if self._latest_mono == 0.0 or (time.monotonic() - self._latest_mono) > 5.0:
                 self._tracked.clear()
+                if self._rust_scanner is not None:
+                    self._rust_scanner.reset()
+                self._using_rust_backend = False
                 self._latest_snapshot = None
                 self._tick_seq = 0
                 self._delta_tick_count = 0
@@ -482,6 +615,25 @@ class ProcessSnapshotPublisher:
                     self._total_system_ram = psutil.virtual_memory().total or 1
                 except Exception:
                     self._total_system_ram = 1
+
+            if _can_use_rust_proc_scanner(psutil):
+                scanner = self._get_rust_scanner()
+                if scanner is not None:
+                    call_mono = float(now) if now is not None else time.monotonic()
+                    snapshot = scanner.tick(
+                        now=call_mono,
+                        collect_layer1_status=collect_layer1_status,
+                    )
+                    self._using_rust_backend = True
+                    self._tick_seq = int(snapshot["tick_seq"])
+                    self._delta_tick_count = int(snapshot["delta_tick_count"])
+                    self._has_primed = True
+                    self._latest_snapshot = snapshot
+                    self._latest_mono = float(snapshot["monotonic"])
+                    self._cond.notify_all()
+                    return dict(snapshot)
+
+            self._using_rust_backend = False
 
             seen_keys = set()
             had_any_delta = False
@@ -644,6 +796,20 @@ class ProcessSnapshotPublisher:
         import psutil
 
         with self._lock:
+            use_rust = (
+                self._using_rust_backend
+                and self._rust_scanner is not None
+                and is_rust_kernel_active()
+            )
+            rust_scanner = self._rust_scanner if use_rust else None
+
+        if rust_scanner is not None:
+            return rust_scanner.get_layer2_snapshot(
+                top_n=top_n,
+                include_top_ram_fds=include_top_ram_fds,
+            )
+
+        with self._lock:
             entries: List[Tuple[dict, object, float]] = []
             current_states: dict = {}
 
@@ -711,6 +877,17 @@ class ProcessSnapshotPublisher:
         Returns deduplicated active processes with 2-second window cpu_percent and
         memory_rss_mb for FocusOS deterministic workload attribution (zero syscalls).
         """
+        with self._lock:
+            use_rust = (
+                self._using_rust_backend
+                and self._rust_scanner is not None
+                and is_rust_kernel_active()
+            )
+            rust_scanner = self._rust_scanner if use_rust else None
+
+        if rust_scanner is not None:
+            return rust_scanner.get_focusos_processes(top_n=top_n)
+
         with self._lock:
             all_procs: List[dict] = []
             for (pid, _ct), tracker in self._tracked.items():
