@@ -2,6 +2,7 @@ import subprocess
 import threading
 import time
 
+import config
 from logging_utils import get_layer_logger
 
 _latest = {}
@@ -46,14 +47,19 @@ def notify_critical(msg):
     notify("CogniOS Critical", msg, urgency="critical")
 
 
-def run_notifier(stop_event):
-    thresholds = (
-        ("cpu_usage_percent", "CPU", 90),
-        ("memory_percent", "RAM", 90),
-        ("disk_usage_percent", "Disk", 90),
-        ("swap_percent", "Swap", 80),
-        ("max_temp", "Temperature", 90),
+def _get_notifier_thresholds() -> tuple[tuple[str, str, float], ...]:
+    """Return dynamic alert thresholds sourced from config and live overrides."""
+    config.reload_config_overrides_if_changed()
+    return (
+        ("cpu_usage_percent", "CPU", float(getattr(config, "BLACKBOX_CPU_CRITICAL", 90.0))),
+        ("memory_percent", "RAM", float(getattr(config, "BLACKBOX_MEM_CRITICAL", 90.0))),
+        ("disk_usage_percent", "Disk", 90.0),
+        ("swap_percent", "Swap", float(getattr(config, "BLACKBOX_SWAP_CRITICAL", 80.0))),
+        ("max_temp", "Temperature", float(getattr(config, "BLACKBOX_TEMP_CRITICAL", 85.0))),
     )
+
+
+def run_notifier(stop_event):
     last_alerts = {}
     last_summary = time.monotonic()
 
@@ -65,6 +71,7 @@ def run_notifier(stop_event):
         with _lock:
             metrics = _latest.copy()
 
+        thresholds = _get_notifier_thresholds()
         now = time.monotonic()
         for key, label, limit in thresholds:
             value = metrics.get(key)

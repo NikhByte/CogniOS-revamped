@@ -36,8 +36,7 @@ def _pct_bar(value: float, color: str = "#00f5c4") -> str:
     )
 
 
-@st.fragment(run_every=1)
-def render():
+def _render_fragment():
     affinity_data = dp.get_processor_affinity_matrix()
     events = dp.get_focusos_events()
     state = dp.get_latest_focusos_state()
@@ -643,3 +642,8 @@ def render():
         {event_rows_html}
     </div>
     """)
+
+
+def render():
+    """Render FocusOS Engine panel using dynamic AUTO_REFRESH cadence."""
+    dp.render_live_fragment(_render_fragment)

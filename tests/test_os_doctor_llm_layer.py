@@ -321,6 +321,92 @@ class TestOSDoctorLLMLayerAndDefaults(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
 
+    def test_09_runtime_config_overrides_propagate_across_env_notifier_nl_query_and_views(self):
+        """Saved/reloaded config_overrides.json updates os.environ, notifier thresholds, nl_query model, and live fragment refresh."""
+        import notifier
+        import dashboard.data_provider as dp
+
+        tracked_attrs = (
+            "GROQ_MODEL",
+            "GROQ_API_KEY",
+            "BLACKBOX_CPU_CRITICAL",
+            "BLACKBOX_MEM_CRITICAL",
+            "BLACKBOX_SWAP_CRITICAL",
+            "BLACKBOX_TEMP_CRITICAL",
+            "AUTO_REFRESH",
+        )
+        prev_cfg = {k: getattr(config, k) for k in tracked_attrs}
+        prev_mtime = config._LAST_OVERRIDES_MTIME
+        prev_env = {k: os.environ.get(k) for k in ("GROQ_MODEL", "GROQ_API_KEY")}
+
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                ov_path = os.path.join(tmpdir, "config_overrides.json")
+                with open(ov_path, "w", encoding="utf-8") as fh:
+                    json.dump(
+                        {
+                            "GROQ_MODEL": "llama-3.1-8b-instant",
+                            "GROQ_API_KEY": "gsk_reloaded_override",
+                            "BLACKBOX_CPU_CRITICAL": 77.0,
+                            "BLACKBOX_MEM_CRITICAL": 81.0,
+                            "BLACKBOX_SWAP_CRITICAL": 65.0,
+                            "BLACKBOX_TEMP_CRITICAL": 72.0,
+                            "AUTO_REFRESH": 5,
+                        },
+                        fh,
+                    )
+
+                os.environ["GROQ_MODEL"] = "llama-3.3-70b-versatile"
+                os.environ["GROQ_API_KEY"] = "gsk_stale_env"
+                with patch.object(config, "CONFIG_OVERRIDES_PATH", ov_path):
+                    config._LAST_OVERRIDES_MTIME = None
+                    self.assertTrue(config.reload_config_overrides_if_changed())
+                    self.assertEqual(os.environ.get("GROQ_MODEL"), "llama-3.1-8b-instant")
+                    self.assertEqual(os.environ.get("GROQ_API_KEY"), "gsk_reloaded_override")
+                    self.assertEqual(nl_query._resolve_groq_model(None), "llama-3.1-8b-instant")
+                    self.assertEqual(
+                        dp.detect_active_llm_provider(),
+                        "Groq (llama-3.1-8b-instant)",
+                    )
+                    self.assertEqual(
+                        notifier._get_notifier_thresholds(),
+                        (
+                            ("cpu_usage_percent", "CPU", 77.0),
+                            ("memory_percent", "RAM", 81.0),
+                            ("disk_usage_percent", "Disk", 90.0),
+                            ("swap_percent", "Swap", 65.0),
+                            ("max_temp", "Temperature", 72.0),
+                        ),
+                    )
+
+                    recorded_run_every = []
+                    calls = []
+
+                    def _fake_fragment(*, run_every=None, **_kwargs):
+                        recorded_run_every.append(run_every)
+                        def _wrap(fn):
+                            return fn
+                        return _wrap
+
+                    def _dummy_body():
+                        calls.append(True)
+
+                    dp._LIVE_FRAGMENTS.clear()
+                    with patch.object(dp.st, "fragment", side_effect=_fake_fragment):
+                        dp.render_live_fragment(_dummy_body)
+                    self.assertEqual(recorded_run_every, [5])
+                    self.assertEqual(calls, [True])
+        finally:
+            dp._LIVE_FRAGMENTS.clear()
+            for k, val in prev_cfg.items():
+                setattr(config, k, val)
+            config._LAST_OVERRIDES_MTIME = prev_mtime
+            for k, val in prev_env.items():
+                if val is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = val
+
 
 if __name__ == "__main__":
     unittest.main()

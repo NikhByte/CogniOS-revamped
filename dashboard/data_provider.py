@@ -203,6 +203,24 @@ def clear_dashboard_caches() -> None:
 
 clear_blackbox_caches = clear_dashboard_caches
 
+_LIVE_FRAGMENTS: dict[tuple[int, int], object] = {}
+
+
+def render_live_fragment(body_fn, *, min_interval: int = 1) -> None:
+    """Invoke `body_fn` inside an @st.fragment using current `config.AUTO_REFRESH`."""
+    if hasattr(config, "reload_config_overrides_if_changed"):
+        config.reload_config_overrides_if_changed()
+    interval = max(int(min_interval), int(getattr(config, "AUTO_REFRESH", 2) or 2))
+    if not _HAS_STREAMLIT_CACHE or st is None:
+        body_fn()
+        return
+    key = (id(body_fn), interval)
+    frag = _LIVE_FRAGMENTS.get(key)
+    if frag is None:
+        frag = st.fragment(run_every=interval)(body_fn)
+        _LIVE_FRAGMENTS[key] = frag
+    frag()
+
 
 def _parse_timestamp(raw_ts):
     """Converts ISO, epoch float/int, or SQLite UTC timestamp string into local HH:MM:SS format."""
@@ -1316,6 +1334,8 @@ def _is_ollama_reachable(ollama_url: str | None = None, timeout: float = 0.15) -
 
 def detect_active_llm_provider() -> str:
     """Dynamically detects the active OS Doctor LLM provider (Groq, Gemini, or Ollama)."""
+    if hasattr(config, "reload_config_overrides_if_changed"):
+        config.reload_config_overrides_if_changed()
     groq_key = (
         os.environ.get("GROQ_API_KEY")
         or getattr(config, "GROQ_API_KEY", "")

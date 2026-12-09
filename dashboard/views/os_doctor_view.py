@@ -6,8 +6,7 @@ import dashboard.data_provider as dp
 import config
 
 
-@st.fragment(run_every=2)
-def render():
+def _render_fragment():
     diag_score = dp.get_os_doctor_anomaly_score()
     hogs = dp.get_resource_hogs_heatmap()
     stats = dp.get_os_doctor_summary_stats()
@@ -368,3 +367,8 @@ def render():
                 """)
 
         st.html("</div>")
+
+
+def render():
+    """Render OS Doctor AI panel using dynamic AUTO_REFRESH cadence."""
+    dp.render_live_fragment(_render_fragment)

@@ -194,7 +194,7 @@ def query_telemetry(
     user_query: str,
     conn: sqlite3.Connection | None = None,
     stream: bool = True,
-    model: str = GROQ_MODEL,
+    model: str | None = None,
     api_key: str | None = None,
     crash_time: float | None = None,
     crash_info: dict | None = None
@@ -256,6 +256,8 @@ def query_telemetry(
 
 
 def _resolve_groq_model(model: str | None) -> str:
+    if hasattr(config, "reload_config_overrides_if_changed"):
+        config.reload_config_overrides_if_changed()
     candidate = model or os.environ.get("GROQ_MODEL") or getattr(config, "GROQ_MODEL", "llama-3.3-70b-versatile")
     if hasattr(config, "_normalize_groq_model"):
         return config._normalize_groq_model(candidate)
@@ -304,11 +306,13 @@ def _groq_chat_completion(client, model, messages, stream, max_tokens, temperatu
 def ask_groq(
     user_content: str,
     system_prompt: str = SYSTEM_PROMPT,
-    model: str = GROQ_MODEL,
+    model: str | None = None,
     stream: bool = True,
     api_key: str | None = None,
     history: list | None = None
 ) -> str:
+    if hasattr(config, "reload_config_overrides_if_changed"):
+        config.reload_config_overrides_if_changed()
     effective_api_key = api_key or os.environ.get("GROQ_API_KEY") or getattr(config, "GROQ_API_KEY", "") or GROQ_API_KEY
     if not effective_api_key or effective_api_key == "your_groq_api_key_here":
         raise ValueError(

@@ -1303,6 +1303,8 @@ _DASHBOARD_CSS = """
 
 
 def main():
+    if hasattr(config, "reload_config_overrides_if_changed"):
+        config.reload_config_overrides_if_changed()
     st.set_page_config(
         page_title="CogniOS — System Observability & AI Diagnostics",
         page_icon="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/svgs/solid/terminal.svg",
