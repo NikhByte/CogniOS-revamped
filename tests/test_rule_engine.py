@@ -190,6 +190,60 @@ class TestRuleEngine(unittest.TestCase):
         st3 = sm.update(eval_browse, sys_metrics)
         self.assertEqual(st3["state"], WorkloadState.CONFIRMED)
 
+    def test_10_noisy_gaming_and_video_call_ml_overrides_blocked(self):
+        """Ungrounded XGBoost GAMING/VIDEO_CALL predictions cannot hijack coding, compiling, or idle-tab sessions."""
+        from focusos.rules.rule_engine import evaluate
+
+        sm = WorkloadStateManager(persistence_count=2)
+        coding_procs = [
+            {"pid": 101, "name": "antigravity", "cpu_percent": 9.0, "memory_rss_mb": 420.0},
+            {"pid": 102, "name": "chrome", "cpu_percent": 1.0, "memory_rss_mb": 200.0},
+        ]
+        coding_sys = {"cpu_usage_percent": 18.0, "memory_used": 8192.0, "core_count": 8, "net_rate_mb_s": 0.02, "udp_tcp_ratio": 0.10}
+        coding_scores = evaluate(coding_procs, coding_sys)
+        noisy_gaming_ml = {"is_valid": True, "workload": "GAMING", "confidence": 0.86, "probabilities": {"GAMING": 0.86}}
+        st_gaming = sm.update(coding_scores, coding_sys, ml_inference=noisy_gaming_ml)
+        self.assertNotEqual(st_gaming["workload"], "GAMING")
+
+        # Active compiler build with low rule score (< 0.30) and noisy VIDEO_CALL ML (missing PSI) stays COMPILATION
+        sm_comp = WorkloadStateManager(persistence_count=2)
+        comp_eval = {
+            "COMPILATION": {
+                "cpu_attribution": 0.42,
+                "ram_attribution": 0.08,
+                "evidence_score": 1.5,
+                "score": 0.25,
+                "process_count": 1,
+                "matched_processes": [{"pid": 301, "name": "rustc", "cpu_percent": 22.0, "memory_rss_mb": 300.0}],
+            },
+            "BROWSING": {
+                "cpu_attribution": 0.01,
+                "ram_attribution": 0.05,
+                "evidence_score": 1.6,
+                "score": 0.12,
+                "process_count": 1,
+                "matched_processes": [{"pid": 302, "name": "chrome", "cpu_percent": 0.5, "memory_rss_mb": 200.0}],
+            },
+        }
+        noisy_vc_ml = {"is_valid": True, "workload": "VIDEO_CALL", "confidence": 0.90, "probabilities": {"VIDEO_CALL": 0.90}}
+        st_comp = sm_comp.update(comp_eval, {"cpu_usage_percent": 28.0, "net_rate_mb_s": 0.03, "udp_tcp_ratio": 0.12}, ml_inference=noisy_vc_ml)
+        self.assertEqual(st_comp["workload"], "COMPILATION")
+
+        # Quiet idle browser tab (CPU attr 1%, negligible net/UDP) is not promoted from BROWSING to VIDEO_CALL
+        sm_browse = WorkloadStateManager(persistence_count=2)
+        quiet_browse_eval = {
+            "BROWSING": {
+                "cpu_attribution": 0.01,
+                "ram_attribution": 0.30,
+                "evidence_score": 1.6,
+                "score": 0.42,
+                "process_count": 2,
+                "matched_processes": [{"pid": 401, "name": "chrome", "cpu_percent": 0.5, "memory_rss_mb": 500.0}],
+            }
+        }
+        st_browse = sm_browse.update(quiet_browse_eval, {"cpu_usage_percent": 22.0, "net_rate_mb_s": 0.02, "udp_tcp_ratio": 0.10}, ml_inference=noisy_vc_ml)
+        self.assertEqual(st_browse["workload"], "BROWSING")
+
 
 if __name__ == "__main__":
     unittest.main()
