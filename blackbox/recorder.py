@@ -22,6 +22,8 @@ class _LockedConnection(sqlite3.Connection):
     def close(self) -> None:
         with _locks_guard:
             _conn_locks.pop(self, None)
+        with _prune_times_lock:
+            _last_prune_times.pop(id(self), None)
         super().close()
 
 
@@ -179,17 +181,30 @@ def prune_old_records(conn: sqlite3.Connection) -> None:
         _prune_old_records(conn)
         conn.commit()
         
+_prune_times_lock = threading.Lock()
+_last_prune_times: dict[int, float] = {}
 _last_prune_time = 0.0
+_last_prune_sentinel = 0.0
+
 
 def _prune_old_records(conn: sqlite3.Connection, now: float | None = None) -> None:
-    global _last_prune_time
+    global _last_prune_time, _last_prune_sentinel
     current_time = time.time() if now is None else now
+    prune_interval = _resolve_prune_interval_sec()
+    conn_key = id(conn)
 
-    # O(1) throttling check using the config constant
-    if current_time - _last_prune_time < _resolve_prune_interval_sec():
-        return
-
-    _last_prune_time = current_time
+    # Per-connection/database locked prune timer with legacy `_last_prune_time` override compatibility
+    with _prune_times_lock:
+        if _last_prune_time != _last_prune_sentinel:
+            if _last_prune_time == 0.0:
+                _last_prune_times.clear()
+            else:
+                _last_prune_times[conn_key] = _last_prune_time
+            _last_prune_sentinel = _last_prune_time
+        last_ts = _last_prune_times.get(conn_key, 0.0)
+        if current_time - last_ts < prune_interval:
+            return
+        _last_prune_times[conn_key] = current_time
 
     # Fetch the persistent last_beat from the heartbeat table to survive shutdowns
     try:

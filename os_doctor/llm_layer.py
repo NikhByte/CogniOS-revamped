@@ -800,25 +800,33 @@ def process_alert(conn, alert_id, metadata_json, data_json):
     print(f"[llm_layer] alert {alert_id} -> {issue} | {severity} ({confidence}%): {diagnosis['cause']}")
 
 
-def run_llm_daemon(poll_interval=POLL_INTERVAL_S):
-    ensure_wal_mode(ALERTS_DB_PATH)
-    conn = create_connection(ALERTS_DB_PATH)
-    init_alerts_db(conn)
-    init_diagnoses_table(conn)
-
+def run_llm_daemon(poll_interval=POLL_INTERVAL_S, stop_event=None):
+    conn = None
     print("[llm_layer] Listening for new alerts...")
     try:
-        while True:
+        ensure_wal_mode(ALERTS_DB_PATH)
+        conn = create_connection(ALERTS_DB_PATH)
+        init_alerts_db(conn)
+        init_diagnoses_table(conn)
+
+        while not (stop_event is not None and stop_event.is_set()):
             try:
                 for alert_id, metadata_json, data_json in fetch_undiagnosed_alerts(conn):
+                    if stop_event is not None and stop_event.is_set():
+                        break
                     process_alert(conn, alert_id, metadata_json, data_json)
             except sqlite3.Error as e:
                 print(f"[llm_layer] DB error: {e}")
-            time.sleep(poll_interval)
+            if stop_event is not None:
+                if stop_event.wait(timeout=poll_interval):
+                    break
+            else:
+                time.sleep(poll_interval)
     except KeyboardInterrupt:
         print("\n[llm_layer] Stopped.")
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 if __name__ == "__main__":

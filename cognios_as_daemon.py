@@ -113,39 +113,40 @@ def run_layer1_loop(stop_event, publisher=None):
     logger = get_layer_logger("layer1")
     logger.info(f"Starting Layer 1 collection. Saving metrics to '{DB_PATH}' every 1 second.")
 
-    conn = create_connection(DB_PATH)
-    bb_conn = get_blackbox_conn()
-    create_blackbox_table(bb_conn)
-    create_heartbeat_table(bb_conn)
-
-    crash_info = full_crash_check(bb_conn)
-    if crash_info["any_crash"]:
-        signals = []
-        if crash_info["heartbeat_crash"]:
-            signals.append("stale heartbeat")
-        if crash_info["systemd_crash"]:
-            signals.append("system journal")
-        logger.warning(
-            "Previous session may have crashed! "
-            f"Gap = {crash_info['heartbeat_gap']}s; "
-            f"signals = {', '.join(signals)}"
-        )
-        duration = _humanize_duration(crash_info["heartbeat_gap"])
-        notify_critical(
-            f"CogniOS detected that the previous session may have stopped unexpectedly. "
-            f"It was last heard from {duration} ago."
-        )
-        result = replay(bb_conn)
-        logger.warning("BlackBox pre-crash timeline:\n" + result['timeline_text'])
-    else:
-        logger.info(
-            "Previous session ended cleanly "
-            f"(heartbeat gap = {crash_info['heartbeat_gap']:.1f}s)"
-        )
-
+    conn = None
+    bb_conn = None
     tick = 0
 
     try:
+        conn = create_connection(DB_PATH)
+        bb_conn = get_blackbox_conn()
+        create_blackbox_table(bb_conn)
+        create_heartbeat_table(bb_conn)
+
+        crash_info = full_crash_check(bb_conn)
+        if crash_info["any_crash"]:
+            signals = []
+            if crash_info["heartbeat_crash"]:
+                signals.append("stale heartbeat")
+            if crash_info["systemd_crash"]:
+                signals.append("system journal")
+            logger.warning(
+                "Previous session may have crashed! "
+                f"Gap = {crash_info['heartbeat_gap']}s; "
+                f"signals = {', '.join(signals)}"
+            )
+            duration = _humanize_duration(crash_info["heartbeat_gap"])
+            notify_critical(
+                f"CogniOS detected that the previous session may have stopped unexpectedly. "
+                f"It was last heard from {duration} ago."
+            )
+            result = replay(bb_conn)
+            logger.warning("BlackBox pre-crash timeline:\n" + result['timeline_text'])
+        else:
+            logger.info(
+                "Previous session ended cleanly "
+                f"(heartbeat gap = {crash_info['heartbeat_gap']:.1f}s)"
+            )
         while not stop_event.is_set():
             cycle_start = time.monotonic()
             tick += 1
@@ -219,9 +220,13 @@ def run_layer1_loop(stop_event, publisher=None):
 
     finally:
         logger.info("Stopping Layer 1 collection. Shutting down gracefully...")
-        mark_graceful_shutdown(bb_conn)
-        conn.close()
-        bb_conn.close()
+        if bb_conn is not None:
+            try:
+                mark_graceful_shutdown(bb_conn)
+            finally:
+                bb_conn.close()
+        if conn is not None:
+            conn.close()
 
 def run_layer2_loop(stop_event, retry_delay: float = 5.0, publisher=None, poll_interval: float = 5.0):
     logger = get_layer_logger("layer2")
@@ -479,7 +484,11 @@ def run_daemon():
         },
         daemon=True,
     )
-    t5 = threading.Thread(target=run_llm_daemon, daemon=True)
+    t5 = threading.Thread(
+        target=run_llm_daemon,
+        kwargs={"stop_event": stop_event},
+        daemon=True,
+    )
     t6 = threading.Thread(target=run_notifier, args=(stop_event,), daemon=True)
     
     t1.start()
@@ -501,6 +510,8 @@ def run_daemon():
         t2.join(timeout=2)
         t3.join(timeout=2)
         t4.join(timeout=2)
+        t5.join(timeout=2)
+        t6.join(timeout=2)
         if os.path.exists(pid_file):
             try:
                 os.remove(pid_file)
