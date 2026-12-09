@@ -52,6 +52,7 @@ from os_doctor.os_doctor_db import (
     get_host_reservoir_count,
     load_calibrator_state,
     load_host_reservoir_dataframe,
+    resolve_os_doctor_db_path,
 )
 
 
@@ -649,6 +650,51 @@ class TestRustCalibratorAndPersistence(unittest.TestCase):
                 cognios_as_daemon._current_doctor_workload["confidence"] = prev_conf
             llm_layer._rule_baselines = prev_rule_bases
             llm_layer._rule_baselines_sig = prev_rule_sig
+
+    def test_08_canonical_os_doctor_db_path_and_calibration_health(self):
+        """Canonical OS_DOCTOR_DB_PATH resolves consistently across config, os_doctor_db, and dashboard health."""
+        from dashboard import data_provider as dp
+
+        expected_root = os.path.join(config.BASE_DIR, "os_doctor.db")
+        self.assertEqual(config.OS_DOCTOR_DB_PATH, expected_root)
+        self.assertEqual(resolve_os_doctor_db_path(), expected_root)
+        self.assertEqual(dp._resolve_os_doctor_db_path(), expected_root)
+
+        df_idle, ts_idle = generate_linux_workload_dataframe(0, n_rows=256, seed=17)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            osd_db = os.path.join(tmpdir, "nested", "os_doctor.db")
+            with patch.object(config, "OS_DOCTOR_DB_PATH", osd_db):
+                dp.clear_dashboard_caches()
+                self.assertEqual(resolve_os_doctor_db_path(), osd_db)
+                self.assertEqual(dp._resolve_os_doctor_db_path(), osd_db)
+
+                before_status = dp.get_os_doctor_calibration_status()
+                self.assertFalse(before_status["exists"])
+                self.assertEqual(before_status["calibrated_ticks"], 0)
+                self.assertEqual(before_status["reservoir_rows"], 0)
+
+                cal = RollingIQRCalibrator(window_size=24, min_ticks=5, db_path=osd_db)
+                for idx in range(6):
+                    cal.record_healthy_tick(0, df_idle.iloc[idx].to_numpy(dtype=np.float64), timestamp=ts_idle[idx])
+
+                dp.clear_dashboard_caches()
+                after_status = dp.get_os_doctor_calibration_status()
+                self.assertTrue(after_status["exists"])
+                self.assertEqual(after_status["os_doctor_db_path"], osd_db)
+                self.assertEqual(after_status["reservoir_rows"], 6)
+                self.assertEqual(after_status["calibrated_ticks"], 6)
+                self.assertEqual(after_status["workloads"][0]["total_confirmed_ticks"], 6)
+
+                daemon_status = dp.get_daemon_status()
+                self.assertEqual(daemon_status["os_doctor_db_path"], osd_db)
+                self.assertTrue(daemon_status["os_doctor_db_exists"])
+
+                summary = dp.get_os_doctor_summary_stats()
+                self.assertEqual(summary["os_doctor_db_path"], osd_db)
+                self.assertTrue(summary["os_doctor_db_exists"])
+                self.assertEqual(summary["reservoir_rows"], 6)
+                self.assertEqual(summary["calibrated_ticks"], 6)
+            dp.clear_dashboard_caches()
 
 
 if __name__ == "__main__":
