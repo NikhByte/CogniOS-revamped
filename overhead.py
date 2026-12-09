@@ -647,6 +647,7 @@ def run_focusos(num_ticks: int = 40) -> dict:
     )
     from focusos.rules.rule_engine import evaluate
     from focusos.sliding_window import close_cached_read_connections
+    from cognios_as_daemon import FocusWindowRingBuffer
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -666,6 +667,8 @@ def run_focusos(num_ticks: int = 40) -> dict:
     sys_metrics = {"cpu_usage_percent": 58.0, "memory_used": 6144.0, "core_count": 8}
 
     tick_latencies_ms: list[float] = []
+    ring_snapshot_latencies_ms: list[float] = []
+    ring = FocusWindowRingBuffer()
     base_ts = datetime.now(timezone.utc) - timedelta(seconds=120)
     proc_json = json.dumps([["rustc", 38.0, 5.1], ["code", 14.0, 8.0], ["firefox", 6.5, 6.4]])
 
@@ -675,6 +678,29 @@ def run_focusos(num_ticks: int = 40) -> dict:
         try:
             for i in range(60):
                 ts = (base_ts + timedelta(seconds=i * 2)).isoformat()
+                ring.append_layer1({
+                    "timestamp": ts,
+                    "cpu_usage_percent": 42.0 + (i % 10),
+                    "memory_percent": 48.0 + i * 0.05,
+                    "swap_percent": 2.0,
+                    "net_bytes_sent": 1_000_000 + i * 120_000,
+                    "net_bytes_received": 2_000_000 + i * 240_000,
+                    "net_rate_mb_s": 0.45,
+                    "udp_tcp_ratio": 0.12,
+                    "disk_read": 3.2,
+                    "disk_write": 4.8,
+                    "total_processes": 380,
+                    "num_threads": 1150,
+                    "load_avg1": 2.1,
+                    "cpu_ctx_switches": 50_000 + i * 1500,
+                    "cpu_user_time": 200.0 + i * 1.4,
+                    "cpu_system_time": 40.0 + i * 0.3,
+                    "cpu_psi_some_avg10": 4.5,
+                    "memory_psi_some_avg10": 0.6,
+                    "memory_psi_full_avg10": 0.1,
+                    "io_psi_some_avg10": 1.8,
+                    "process_data": proc_json,
+                })
                 conn.execute(
                     """
                     INSERT INTO layer1_sys (
@@ -715,10 +741,13 @@ def run_focusos(num_ticks: int = 40) -> dict:
             conn.close()
 
         ref_now = (base_ts + timedelta(seconds=59 * 2)).isoformat()
+        ring.layer1_frame(limit=30, min_rows=5)
         try:
             for _ in range(num_ticks):
                 t0 = time.perf_counter()
-                pred = predict_live_workload(db_path=foc_db, now=ref_now)
+                window = ring.layer1_frame(limit=30, min_rows=5)
+                ring_snapshot_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+                pred = predict_live_workload(window_df=window, now=ref_now)
                 evaluate(sample_procs, sys_metrics)
                 tick_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
                 if not pred.get("is_valid"):
@@ -730,6 +759,12 @@ def run_focusos(num_ticks: int = 40) -> dict:
     max_ms = max(tick_latencies_ms) if tick_latencies_ms else 0.0
     sorted_ms = sorted(tick_latencies_ms)
     p95_ms = sorted_ms[int(0.95 * (len(sorted_ms) - 1))] if sorted_ms else 0.0
+    ring_batches_ms = []
+    for _ in range(5):
+        ring_start = time.perf_counter()
+        for _ in range(200):
+            ring.layer1_frame(limit=30, min_rows=5)
+        ring_batches_ms.append((time.perf_counter() - ring_start) * 1000.0 / 200.0)
 
     summary = {
         "subsystem": "focusos",
@@ -741,13 +776,15 @@ def run_focusos(num_ticks: int = 40) -> dict:
         "mean_tick_ms": round(mean_ms, 3),
         "p95_tick_ms": round(p95_ms, 3),
         "max_tick_ms": round(max_ms, 3),
+        "ring_snapshot_ms": round(min(ring_batches_ms), 4),
     }
     print(
         f"[overhead:focusos] Classes: {summary['classes_loaded']} | "
         f"Startup: {summary['startup_ms']:.2f} ms | "
         f"warnings: {summary['warning_count']} | "
         f"Tick latency mean={summary['mean_tick_ms']:.2f} ms, "
-        f"p95={summary['p95_tick_ms']:.2f} ms, max={summary['max_tick_ms']:.2f} ms"
+        f"p95={summary['p95_tick_ms']:.2f} ms, max={summary['max_tick_ms']:.2f} ms | "
+        f"ring snapshot={summary['ring_snapshot_ms']:.4f} ms"
     )
     return summary
 

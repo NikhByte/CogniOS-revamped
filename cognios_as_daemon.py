@@ -7,6 +7,9 @@ import time
 import json
 import signal
 import threading
+from collections import deque
+
+import pandas as pd
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
@@ -44,6 +47,134 @@ from focusos.state_manager import WorkloadStateManager, WorkloadState
 from focusos.policy import get_policy
 from focusos.optimisation import apply_policy, restore_workload_state
 from focusos.models.classifier import predict_live_workload
+
+
+class FocusWindowRingBuffer:
+    """Thread-safe daemon-owned telemetry windows for live inference.
+
+    Rows use the persisted SQLite schema so FocusOS and OS Doctor can consume
+    the same frames without coupling inference to disk reads. SQLite remains
+    the durable history and the fallback for offline tools and cold starts.
+    """
+
+    def __init__(self, max_layer1: int = 168, max_layer2: int = 24):
+        self.max_layer1 = max(2, int(max_layer1))
+        self.max_layer2 = max(1, int(max_layer2))
+        self._layer1 = deque(maxlen=self.max_layer1)
+        self._layer2 = deque(maxlen=self.max_layer2)
+        self._layer1_id = 0
+        self._layer2_id = 0
+        self._lock = threading.RLock()
+        self._layer1_frame = pd.DataFrame()
+        self._layer2_frame = pd.DataFrame()
+
+    @staticmethod
+    def _layer1_row(metrics: dict, row_id: int) -> dict:
+        threads = metrics.get("num_threads")
+        thread_count = sum(threads) if isinstance(threads, list) else int(threads or 0)
+        process_data = metrics.get("process_data", "[]")
+        if not isinstance(process_data, str):
+            process_data = json.dumps(_sanitize_json_payload(process_data), allow_nan=False)
+        row = {
+            "id": row_id,
+            "timestamp": metrics.get("timestamp"),
+            "cpu_usage_percent": metrics.get("cpu_usage_percent"),
+            "cpu_freq": metrics.get("cpu_current_freq", metrics.get("cpu_freq")),
+            "cpu_user_time": metrics.get("cpu_user_time"),
+            "cpu_system_time": metrics.get("cpu_system_time"),
+            "cpu_idle_time": metrics.get("cpu_idle_time"),
+            "cpu_iowait_time": metrics.get("cpu_iowait_time"),
+            "cpu_busy_time": metrics.get("cpu_busy_time"),
+            "cpu_ctx_switches": metrics.get("cpu_ctx_switches"),
+            "memory_percent": metrics.get("memory_percent"),
+            "memory_used": metrics.get("memory_used"),
+            "memory_available": metrics.get("memory_available"),
+            "memory_cached": metrics.get("memory_cached"),
+            "memory_buffers": metrics.get("memory_buffers"),
+            "swap_percent": metrics.get("swap_percent"),
+            "swap_sin": metrics.get("swap_sin"),
+            "swap_sout": metrics.get("swap_sout"),
+            "disk_usage_percent": metrics.get("disk_usage_percent"),
+            "disk_read_mb_s": metrics.get("disk_read", metrics.get("disk_read_mb_s")),
+            "disk_write_mb_s": metrics.get("disk_write", metrics.get("disk_write_mb_s")),
+            "disk_read_time": metrics.get("disk_read_time"),
+            "disk_write_time": metrics.get("disk_write_time"),
+            "net_rate_mb_s": metrics.get("net_rate_mb_s"),
+            "net_bytes_sent": metrics.get("net_bytes_sent"),
+            "net_bytes_recv": metrics.get("net_bytes_received", metrics.get("net_bytes_recv")),
+            "net_packets_sent": metrics.get("net_packets_sent"),
+            "net_packets_recv": metrics.get("net_packets_received", metrics.get("net_packets_recv")),
+            "net_errs": metrics.get("net_errs"),
+            "net_drops": metrics.get("net_drops"),
+            "load_avg_1": metrics.get("load_avg1", metrics.get("load_avg_1")),
+            "load_avg_5": metrics.get("load_avg5", metrics.get("load_avg_5")),
+            "load_avg_15": metrics.get("load_avg15", metrics.get("load_avg_15")),
+            "total_processes": metrics.get("total_processes"),
+            "running_processes": metrics.get("running_processes"),
+            "sleeping_processes": metrics.get("sleeping_processes"),
+            "zombie_processes": metrics.get("zombie_processes"),
+            "avg_temp": metrics.get("avg_temp"),
+            "max_temp": metrics.get("max_temp"),
+            "battery_percent": metrics.get("battery_percent"),
+            "process_data": process_data,
+            "num_threads": thread_count,
+            "udp_tcp_ratio": metrics.get("udp_tcp_ratio"),
+        }
+        row.update({column: metrics.get(column) for column in LAYER1_NEW_COLUMNS})
+        return row
+
+    @staticmethod
+    def _layer2_row(top_cpu: list, top_mem: list, row_id: int, timestamp: float) -> dict:
+        row = {"id": row_id, "timestamp": float(timestamp)}
+        for prefix, processes, fields in (
+            ("cpu", top_cpu, ("pid", "ppid", "name", "status", "cpu_peak")),
+            ("ram", top_mem, ("pid", "ppid", "name", "status", "ram_peak", "open_fds")),
+        ):
+            for index in range(1, 6):
+                process = processes[index - 1] if index <= len(processes) else {}
+                for field in fields:
+                    row[f"{prefix}_{index}_{field}"] = process.get(field)
+        return row
+
+    def append_layer1(self, metrics: dict) -> None:
+        with self._lock:
+            self._layer1_id += 1
+            self._layer1.append(self._layer1_row(metrics, self._layer1_id))
+            self._layer1_frame = pd.DataFrame.from_records(tuple(self._layer1))
+
+    def append_layer2(self, top_cpu: list, top_mem: list, timestamp: float | None = None) -> None:
+        with self._lock:
+            self._layer2_id += 1
+            self._layer2.append(
+                self._layer2_row(top_cpu, top_mem, self._layer2_id, time.time() if timestamp is None else timestamp)
+            )
+            self._layer2_frame = pd.DataFrame.from_records(tuple(self._layer2))
+
+    def layer1_frame(self, limit: int = 30, min_rows: int = 1):
+        with self._lock:
+            if len(self._layer1_frame) < int(min_rows):
+                return None
+            return self._layer1_frame.tail(max(1, int(limit))).copy(deep=True)
+
+    def layer2_frame(self, limit: int = 24, min_rows: int = 1):
+        with self._lock:
+            if len(self._layer2_frame) < int(min_rows):
+                return None
+            return self._layer2_frame.tail(max(1, int(limit))).copy(deep=True)
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {"layer1_rows": len(self._layer1), "layer2_rows": len(self._layer2)}
+
+    def clear(self) -> None:
+        with self._lock:
+            self._layer1.clear()
+            self._layer2.clear()
+            self._layer1_frame = pd.DataFrame()
+            self._layer2_frame = pd.DataFrame()
+
+
+_focus_window_ring = FocusWindowRingBuffer()
 
 _doctor_workload_lock = threading.Lock()
 _current_doctor_workload = {"id": 0, "confidence": 0.0}
@@ -109,7 +240,7 @@ def _humanize_duration(seconds):
     return parts[0] if parts else "0 seconds"
 
 
-def run_layer1_loop(stop_event, publisher=None, poll_interval: float = 1.0):
+def run_layer1_loop(stop_event, publisher=None, poll_interval: float = 1.0, ring_buffer=None):
     logger = get_layer_logger("layer1")
     logger.info(f"Starting Layer 1 collection. Saving metrics to '{DB_PATH}' every {poll_interval:g} second(s).")
 
@@ -156,6 +287,9 @@ def run_layer1_loop(stop_event, publisher=None, poll_interval: float = 1.0):
                     metrics = collect_layer1_metrics(process_snapshot=snap)
                 else:
                     metrics = collect_layer1_metrics()
+
+                if ring_buffer is not None:
+                    ring_buffer.append_layer1(metrics)
 
                 # --- Write to permanent DB (cognios_telemetry.db) ---
                 write_layer1(
@@ -228,7 +362,13 @@ def run_layer1_loop(stop_event, publisher=None, poll_interval: float = 1.0):
         if conn is not None:
             conn.close()
 
-def run_layer2_loop(stop_event, retry_delay: float = 5.0, publisher=None, poll_interval: float = 5.0):
+def run_layer2_loop(
+    stop_event,
+    retry_delay: float = 5.0,
+    publisher=None,
+    poll_interval: float = 5.0,
+    ring_buffer=None,
+):
     logger = get_layer_logger("layer2")
     conn = None
     baselines = {}
@@ -257,6 +397,8 @@ def run_layer2_loop(stop_event, retry_delay: float = 5.0, publisher=None, poll_i
                     )
                 else:
                     top_cpu, top_mem, baselines = collect_layer2_metrics(baselines)
+                if ring_buffer is not None:
+                    ring_buffer.append_layer2(top_cpu, top_mem)
                 write_layer2(conn, top_cpu, top_mem)
                 top_cpu_desc = (
                     f"{top_cpu[0]['name']} score={top_cpu[0]['cpu_score']}"
@@ -291,7 +433,7 @@ def run_layer2_loop(stop_event, retry_delay: float = 5.0, publisher=None, poll_i
         logger.info("Layer 2 thread exited.")
 
 
-def run_rule_engine_loop(stop_event, publisher=None, eval_interval: float = 2.0):
+def run_rule_engine_loop(stop_event, publisher=None, eval_interval: float = 2.0, ring_buffer=None):
     logger = get_layer_logger("focusos")
     logger.info("Starting FocusOS Deterministic Rule Engine loop.")
     
@@ -363,8 +505,18 @@ def run_rule_engine_loop(stop_event, publisher=None, eval_interval: float = 2.0)
                 mem_bytes = sys_metrics_norm.get("memory_used", 0)
                 sys_metrics_norm["memory_used"] = float(mem_bytes) / (1024 * 1024) if mem_bytes > 1024 else float(mem_bytes)
 
-                # Get ML Inference for current window
-                ml_result = predict_live_workload()
+                # Use the daemon-owned memory window once warm; SQLite remains
+                # the cold-start/offline fallback for standalone consumers.
+                live_window = (
+                    ring_buffer.layer1_frame(limit=30, min_rows=5)
+                    if ring_buffer is not None
+                    else None
+                )
+                ml_result = (
+                    predict_live_workload(window_df=live_window)
+                    if live_window is not None
+                    else predict_live_workload()
+                )
 
                 # Evaluate against deterministic workload rules with 8-cycle persistence ratios
                 scores = evaluate(
@@ -465,6 +617,10 @@ def run_daemon():
 
     # Import OS Doctor modules
     from os_doctor.i_forest_predict import flag_anomaly
+    from os_doctor.featuring import (
+        get_inference_payload_from_frames,
+        get_inference_payload_predict,
+    )
     from os_doctor.llm_layer import run_llm_daemon
 
     notify("CogniOS", "CogniOS started")
@@ -472,15 +628,45 @@ def run_daemon():
     publisher = get_process_publisher()
     publisher.start(stop_event)
 
-    t1 = threading.Thread(target=run_layer1_loop, args=(stop_event, publisher), daemon=True)
-    t2 = threading.Thread(target=run_layer2_loop, args=(stop_event, 5.0, publisher), daemon=True)
-    t3 = threading.Thread(target=run_rule_engine_loop, args=(stop_event, publisher), daemon=True)
+    ring_buffer = _focus_window_ring
+    ring_buffer.clear()
+
+    def _doctor_payload_provider():
+        layer1_frame = ring_buffer.layer1_frame(limit=168, min_rows=2)
+        layer2_frame = ring_buffer.layer2_frame(limit=24, min_rows=1)
+        if layer1_frame is None or layer2_frame is None:
+            return get_inference_payload_predict(DB_PATH)
+        return get_inference_payload_from_frames(
+            layer1_frame,
+            layer2_frame,
+            now=time.time(),
+        )
+
+    t1 = threading.Thread(
+        target=run_layer1_loop,
+        args=(stop_event, publisher),
+        kwargs={"ring_buffer": ring_buffer},
+        daemon=True,
+    )
+    t2 = threading.Thread(
+        target=run_layer2_loop,
+        args=(stop_event, 5.0, publisher),
+        kwargs={"ring_buffer": ring_buffer},
+        daemon=True,
+    )
+    t3 = threading.Thread(
+        target=run_rule_engine_loop,
+        args=(stop_event, publisher),
+        kwargs={"ring_buffer": ring_buffer},
+        daemon=True,
+    )
     t4 = threading.Thread(
         target=flag_anomaly,
         args=(_get_workload_for_doctor,),
         kwargs={
             "stop_event": stop_event,
             "poll_interval": getattr(config, "ANOMALY_CHECK_INTERVAL_SEC", 120),
+            "payload_provider": _doctor_payload_provider,
         },
         daemon=True,
     )

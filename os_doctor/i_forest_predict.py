@@ -1285,6 +1285,7 @@ def _load_alerted_row_markers(alerts_db_path: str | None = None) -> tuple[set[in
 def flag_anomaly(
     get_workload_id=None,
     *,
+    payload_provider=None,
     stop_event=None,
     max_ticks: int | None = None,
     poll_interval: float = ANOMALY_CHECK_INTERVAL_SEC,
@@ -1302,6 +1303,11 @@ def flag_anomaly(
     rolling host IQR calibration (persisted across restarts in os_doctor.db),
     rate-limited background host refits with atomic model/scaler swaps,
     and stateful multi-tick deterministic kernel guardrails.
+
+    ``payload_provider`` may be supplied by the live daemon to return
+    ``(raw_df, scaled_df_or_none, metadata)`` from its in-memory telemetry
+    ring.  When omitted, the existing SQLite-backed feature pipeline remains
+    the fallback for offline callers, tests, and tools.
     """
     if get_workload_id is None:
         get_workload_id = _get_default_workload_id
@@ -1373,7 +1379,10 @@ def flag_anomaly(
     seen_timestamps: set[str] = set()
     if alert_writer is write_to_alerts_table:
         persisted_ids, persisted_ts = _load_alerted_row_markers()
-        seen_sys_ids.update(persisted_ids)
+        # Ring-buffer row IDs are daemon-session-local and restart from one;
+        # only SQLite IDs are durable enough to compare across restarts.
+        if payload_provider is None:
+            seen_sys_ids.update(persisted_ids)
         seen_timestamps.update(persisted_ts)
 
     results = []
@@ -1387,7 +1396,10 @@ def flag_anomaly(
             in_warmup = False
             try:
                 workload_id, focusos_confidence = _parse_workload_input(get_workload_id())
-                raw_df, _, metadata = get_inference_payload_predict(target_db_path)
+                if payload_provider is None:
+                    raw_df, _, metadata = get_inference_payload_predict(target_db_path)
+                else:
+                    raw_df, _, metadata = payload_provider()
 
                 if raw_df is None or metadata is None:
                     in_warmup = True

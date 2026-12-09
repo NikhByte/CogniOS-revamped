@@ -1351,6 +1351,114 @@ def get_inference_payload_predict(db_path, scaler=None, now=None):
         return None, None, None
 
 
+def get_inference_payload_from_frames(layer1_df, layer2_df, scaler=None, now=None):
+    """Build the live OS Doctor payload directly from daemon-owned telemetry frames.
+
+    ``layer1_df`` and ``layer2_df`` use the corresponding SQLite table schemas and
+    are expected in chronological order, as returned by ``FocusWindowRingBuffer``.
+    The same active-session freshness, continuity, warm-up, and process-lag rules
+    as :func:`get_inference_payload_predict` are applied.  This keeps SQLite as a
+    persistence/offline fallback without making it part of live inference.
+    """
+    req_sys = int(getattr(config, "OS_DOCTOR_L1_WINDOW", 30))
+    req_proc = int(getattr(config, "OS_DOCTOR_L2_WINDOW", 6))
+    ref_now = time.time() if now is None else to_utc_epoch(now)
+
+    try:
+        if ref_now is None or layer1_df is None or layer1_df.empty:
+            sys_count = 0
+            proc_count = 0
+        else:
+            required_sys_cols = {"id", "timestamp", *_SYS_SOURCE_COLS}
+            missing_sys_cols = required_sys_cols.difference(layer1_df.columns)
+            if missing_sys_cols:
+                raise ValueError(
+                    "Layer 1 frame is missing required columns: "
+                    + ", ".join(sorted(missing_sys_cols))
+                )
+
+            sys_tail = layer1_df.tail(168)
+            sys_epochs = [to_utc_epoch(value) for value in sys_tail["timestamp"].tolist()]
+            latest_sys_epoch = sys_epochs[-1] if sys_epochs else None
+            if (
+                latest_sys_epoch is None
+                or (ref_now - latest_sys_epoch) > MAX_SESSION_STALE_SEC
+            ):
+                sys_count = 0
+                proc_count = 0
+            else:
+                sys_cut = contiguous_suffix_start_index(
+                    sys_epochs, max_gap_sec=MAX_SYS_GAP_SEC
+                )
+                active_sys = sys_tail.iloc[sys_cut:]
+                active_sys_epochs = sys_epochs[sys_cut:]
+                sys_count = min(len(active_sys), 120)
+                session_start_epoch = active_sys_epochs[0]
+
+                active_proc = None
+                proc_count = 0
+                if layer2_df is not None and not layer2_df.empty:
+                    if "timestamp" not in layer2_df.columns:
+                        raise ValueError("Layer 2 frame is missing required column: timestamp")
+                    proc_tail = layer2_df.tail(24)
+                    proc_epochs = [
+                        to_utc_epoch(value) for value in proc_tail["timestamp"].tolist()
+                    ]
+                    proc_cut = contiguous_suffix_start_index(
+                        proc_epochs, max_gap_sec=MAX_PROC_GAP_SEC
+                    )
+                    active_proc = proc_tail.iloc[proc_cut:].copy()
+                    active_proc["_osd_epoch"] = proc_epochs[proc_cut:]
+                    active_proc = active_proc[
+                        active_proc["_osd_epoch"].map(
+                            lambda epoch: epoch is not None
+                            and epoch >= (session_start_epoch - 5.0)
+                        )
+                    ]
+                    proc_count = len(active_proc)
+
+        if sys_count < req_sys or proc_count < req_proc:
+            print(f"Pipeline Warm-up Phase: {sys_count}/{req_sys} records collected. Skipping tick.")
+            print(f"Pipeline Warm-up Phase: {proc_count}/{req_proc} records collected. Skipping tick.")
+            return None, None, None
+
+        rows = list(
+            active_sys.loc[:, ["id", "timestamp", *_SYS_SOURCE_COLS]]
+            .itertuples(index=False, name=None)
+        )
+        computed = _compute_sys_vector_from_rows(
+            rows,
+            active_sys_epochs,
+            coerce_nulls=True,
+            max_gap_sec=MAX_SYS_GAP_SEC,
+        )
+        if computed is None:
+            print("Warning: System feature vector returned an empty frame. Skipping inference.")
+            return None, None, None
+
+        row_values, latest_ts, sys_id = computed
+        raw_df = _build_ml_features_df(row_values)
+        metadata = {"timestamp": latest_ts, "sys_id": sys_id}
+
+        if active_proc is not None and not active_proc.empty:
+            proc_row = active_proc.iloc[-1]
+            proc_epoch = proc_row["_osd_epoch"]
+            if proc_epoch is not None and (latest_sys_epoch - proc_epoch) <= MAX_PROC_LAG_SEC:
+                for col in _PROC_COLS:
+                    raw_val = proc_row[col] if col in active_proc.columns else None
+                    if col in _PROC_TEXT_COLS_SET:
+                        metadata[col] = raw_val
+                    else:
+                        fval = _to_float_or_nan(raw_val)
+                        metadata[col] = round(fval, 2) if math.isfinite(fval) else 0.0
+
+        scaled_df = scale_features(raw_df, scaler) if scaler is not None else None
+        return raw_df, scaled_df, metadata
+    except Exception as e:
+        print(f"Critical error during in-memory feature engineering: {e}")
+        return None, None, None
+
+
 def get_inference_payload_train(db_path, scaler=None, coerce_nulls=False, now=None):
     req_sys = int(getattr(config, "OS_DOCTOR_L1_WINDOW", 30))
     req_proc = int(getattr(config, "OS_DOCTOR_L2_WINDOW", 6))
