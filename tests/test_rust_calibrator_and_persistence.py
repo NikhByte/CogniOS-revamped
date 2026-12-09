@@ -421,7 +421,7 @@ class TestRustCalibratorAndPersistence(unittest.TestCase):
 
         # 2. Cold-start model trained on coupled distributions scores coupled CPU+NVMe bursts cleanly
         with tempfile.TemporaryDirectory() as tmpdir:
-            m_path = os.path.join(tmpdir, "iso_forest_coding.joblib")
+            m_path = os.path.join(tmpdir, "iso_forest_coding.json")
             s_path = os.path.join(tmpdir, "scaler_coding.json")
             fit_and_export_from_dataframe(2, df_coding, model_path=m_path, scaler_path=s_path)
             wl_cfg = {2: {"name": "coding", "table": "os_doctor_train_c", "model_path": m_path, "scaler_path": s_path}}
@@ -508,7 +508,7 @@ class TestRustCalibratorAndPersistence(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             host_dir = os.path.join(tmpdir, "host_models")
             os.makedirs(host_dir, exist_ok=True)
-            m_host = os.path.join(host_dir, "iso_forest_coding.joblib")
+            m_host = os.path.join(host_dir, "iso_forest_coding.json")
             s_host = os.path.join(host_dir, "scaler_coding.json")
             fit_and_export_from_dataframe(2, df_coding, model_path=m_host, scaler_path=s_host)
 

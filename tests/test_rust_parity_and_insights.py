@@ -17,13 +17,13 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
 from unittest.mock import patch
 
-import joblib
 import numpy as np
 import pandas as pd
 
@@ -361,8 +361,8 @@ class TestRustParityAndInsights(unittest.TestCase):
             conn.close()
 
     def test_05_os_doctor_rust_isolation_forest_sys_features_and_iqr_shrinkage(self):
-        """RustIsolationForest & engineer_os_doctor_sys_rs match sklearn/Python within 1e-9; zero joblib.load on JSON startup."""
-        with patch.object(joblib, "load", side_effect=AssertionError("joblib.load must not run when JSON forests exist")):
+        """RustIsolationForest & engineer_os_doctor_sys_rs match sklearn/Python within 1e-9; zero joblib import on JSON startup."""
+        with patch.dict(sys.modules, {"joblib": None}):
             models = load_available_models()
         self.assertEqual(sorted(models.keys()), [0, 1, 2, 3])
 

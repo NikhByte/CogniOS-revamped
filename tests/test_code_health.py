@@ -403,7 +403,7 @@ print(json.dumps({"sqlite_calls": sqlite_calls, "fit_calls": fit_calls, "importe
 
         with tempfile.TemporaryDirectory() as tmpdir:
             temp_train_db = os.path.join(tmpdir, "os_doctor.db")
-            temp_model = os.path.join(tmpdir, "iso_forest_idle.joblib")
+            temp_model = os.path.join(tmpdir, "iso_forest_idle.json")
             temp_scaler = os.path.join(tmpdir, "scaler_idle.json")
 
             df, timestamps = generate_linux_workload_dataframe(0, n_rows=256, seed=7)

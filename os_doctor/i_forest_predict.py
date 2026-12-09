@@ -9,7 +9,6 @@ import threading
 import time
 import types
 
-import joblib
 import numpy as np
 import pandas as pd
 import sklearn
@@ -701,7 +700,7 @@ class BackgroundHostRefitter:
     Once `>= min_rows` (default 256) confirmed healthy ticks accumulate for a workload,
     spawns a single background daemon thread per workload to:
       1. Fit a fresh RobustScaler + IsolationForest on the host reservoir (<= 1024 rows)
-      2. Atomically export `scaler_*.json`, `iso_forest_*.joblib`, `iso_forest_*.json`, and `manifest.json`
+      2. Atomically export `scaler_*.json`, `iso_forest_*.json`, and `manifest.json`
       3. Load a fresh `JsonIsolationForest` (backed by `RustIsolationForest`) and `JsonRobustScaler`
       4. Atomically swap `models[workload_id]` under `models_lock` and invalidate calibrator caches
     """
@@ -859,10 +858,10 @@ def _compute_file_sha256(path: str) -> str:
 
 def verify_forest_manifest_entry(model_path: str, workload_id: int, workload_name: str) -> dict:
     """
-    Validate manifest.json metadata for an IsolationForest .joblib model BEFORE unpickling.
+    Validate manifest.json metadata for a JSON IsolationForest model before loading.
 
     Checks schema_version, pinned scikit-learn version match, feature ordering/count,
-    and SHA-256 digest integrity so mismatched or tampered pickles never load silently.
+    and SHA-256 digest integrity so mismatched or tampered artifacts never load silently.
     """
     manifest_path = os.path.join(os.path.dirname(os.path.abspath(model_path)), MANIFEST_FILENAME)
     if not os.path.exists(manifest_path):
@@ -935,10 +934,7 @@ def verify_forest_manifest_entry(model_path: str, workload_id: int, workload_nam
 
 def _load_workload_assets(workload_id: int, workloads_cfg: dict | None = None):
     """
-    Load the IsolationForest model and JSON scaler for a given workload.
-
-    Prefers portable JSON trees (`iso_forest_*.json`) executed in Rust or NumPy so
-    runtime startup avoids `joblib.load()`, falling back to validated `.joblib` if needed.
+    Load the portable JSON IsolationForest model and JSON scaler for a given workload.
     """
     wl_table = workloads_cfg if workloads_cfg is not None else WORKLOADS
     if workload_id not in wl_table:
@@ -962,12 +958,13 @@ def _load_workload_assets(workload_id: int, workloads_cfg: dict | None = None):
 
     scaler = load_scaler(scaler_path)
     entry = verify_forest_manifest_entry(model_path, workload_id, name)
-    json_model_path = os.path.splitext(model_path)[0] + ".json"
-    if os.path.exists(json_model_path):
-        model = JsonIsolationForest.from_json_file(json_model_path, manifest_entry=entry)
-        return model, scaler, name
-    model = joblib.load(model_path)
-    _bind_fast_single_row_scoring(model)
+    json_model_path = model_path if model_path.endswith(".json") else os.path.splitext(model_path)[0] + ".json"
+    if not os.path.exists(json_model_path):
+        raise FileNotFoundError(
+            f"JSON IsolationForest model missing for workload '{name}' at '{json_model_path}'. "
+            "Export iso_forest_*.json via i_forest_train."
+        )
+    model = JsonIsolationForest.from_json_file(json_model_path, manifest_entry=entry)
     return model, scaler, name
 
 

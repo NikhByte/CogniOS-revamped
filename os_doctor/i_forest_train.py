@@ -8,7 +8,6 @@ import sys
 import threading
 import time
 
-import joblib
 import numpy as np
 import pandas as pd
 import sklearn
@@ -41,22 +40,6 @@ def _atomic_write_text(target_path: str, text: str) -> None:
         with open(tmp_path, "w", encoding="utf-8") as fh:
             fh.write(text)
             fh.flush()
-        os.replace(tmp_path, target_path)
-    finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-
-
-def _atomic_joblib_dump(obj, target_path: str) -> None:
-    parent = os.path.dirname(os.path.abspath(target_path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp_path = f"{target_path}.tmp.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}"
-    try:
-        joblib.dump(obj, tmp_path)
         os.replace(tmp_path, target_path)
     finally:
         if os.path.exists(tmp_path):
@@ -169,8 +152,11 @@ def write_forest_manifest_entry(
     model: IsolationForest,
     json_path: str | None = None,
 ) -> str:
-    """Create or update manifest.json alongside exported IsolationForest joblib files."""
-    models_dir = os.path.dirname(os.path.abspath(model_path))
+    """Create or update manifest.json alongside exported IsolationForest JSON files."""
+    resolved_json_path = json_path or (
+        model_path if model_path.endswith(".json") else os.path.splitext(model_path)[0] + ".json"
+    )
+    models_dir = os.path.dirname(os.path.abspath(resolved_json_path))
     os.makedirs(models_dir, exist_ok=True)
     manifest_path = os.path.join(models_dir, MANIFEST_FILENAME)
 
@@ -189,20 +175,14 @@ def write_forest_manifest_entry(
         if not isinstance(models_map, dict):
             models_map = {}
 
-        resolved_json_path = json_path
-        if resolved_json_path is None:
-            candidate = os.path.splitext(model_path)[0] + ".json"
-            if os.path.exists(candidate):
-                resolved_json_path = candidate
-
-        model_file = os.path.basename(model_path)
+        model_file = os.path.basename(resolved_json_path)
+        sha_hex = _compute_file_sha256(resolved_json_path)
         entry = {
             "workload_id": int(workload_id),
             "workload_name": str(workload_name),
             "model_file": model_file,
             "scaler_file": os.path.basename(scaler_path),
             "sklearn_version": str(sklearn.__version__),
-            "joblib_version": str(joblib.__version__),
             "n_features_in": int(getattr(model, "n_features_in_", len(ML_FEATURES))),
             "feature_names": list(ML_FEATURES),
             "n_estimators": int(getattr(model, "n_estimators", 100)),
@@ -210,18 +190,16 @@ def write_forest_manifest_entry(
             "contamination": float(getattr(model, "contamination", 0.002)),
             "offset": float(getattr(model, "offset_", 0.0)),
             "threshold": float(getattr(model, "threshold_", 0.0)),
-            "sha256": _compute_file_sha256(model_path),
+            "sha256": sha_hex,
+            "json_file": model_file,
+            "json_sha256": sha_hex,
         }
-        if resolved_json_path and os.path.exists(resolved_json_path):
-            entry["json_file"] = os.path.basename(resolved_json_path)
-            entry["json_sha256"] = _compute_file_sha256(resolved_json_path)
         models_map[model_file] = entry
 
         manifest_payload = {
             "schema_version": MANIFEST_SCHEMA_VERSION,
             "format": MANIFEST_FORMAT,
             "sklearn_version": str(sklearn.__version__),
-            "joblib_version": str(joblib.__version__),
             "feature_names": list(ML_FEATURES),
             "models": models_map,
         }
@@ -229,9 +207,19 @@ def write_forest_manifest_entry(
     return manifest_path
 
 
-def count_feature_splits(model: IsolationForest) -> dict[str, int]:
+def count_feature_splits(model: IsolationForest | object) -> dict[str, int]:
     """Count total decision tree split nodes per feature in ML_FEATURES order."""
     splits = np.zeros(len(ML_FEATURES), dtype=int)
+    json_path = model if isinstance(model, (str, os.PathLike)) else getattr(model, "json_path", None)
+    if json_path:
+        with open(os.fspath(json_path), "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        for tr in payload.get("trees", []):
+            for feat_idx in tr.get("f", []):
+                if feat_idx >= 0:
+                    splits[int(feat_idx)] += 1
+        return {ML_FEATURES[i]: int(splits[i]) for i in range(len(ML_FEATURES))}
+
     for estimator, est_features in zip(model.estimators_, model.estimators_features_):
         for tree_feat_idx in estimator.tree_.feature:
             if tree_feat_idx >= 0:
@@ -250,7 +238,7 @@ def fit_and_export_from_dataframe(
 ):
     """
     Validate a Linux feature DataFrame (>= min_rows, zero NULL /proc columns),
-    fit RobustScaler + IsolationForest, and atomically export `.joblib`, `.json`,
+    fit RobustScaler + IsolationForest, and atomically export `iso_forest_*.json`,
     `scaler_*.json`, and `manifest.json`.
     """
     if sys.platform != "linux":
@@ -323,11 +311,14 @@ def fit_and_export_from_dataframe(
     if legacy_scaler_joblib != scaler_path and os.path.exists(legacy_scaler_joblib):
         os.remove(legacy_scaler_joblib)
 
-    _atomic_joblib_dump(model, model_path)
-    target_json_path = os.path.splitext(model_path)[0] + ".json"
+    target_json_path = model_path if model_path.endswith(".json") else os.path.splitext(model_path)[0] + ".json"
+    legacy_model_joblib = os.path.splitext(target_json_path)[0] + ".joblib"
+    if legacy_model_joblib != target_json_path and os.path.exists(legacy_model_joblib):
+        os.remove(legacy_model_joblib)
+
     export_forest_json(model, target_json_path)
     manifest_path = write_forest_manifest_entry(
-        model_path=model_path,
+        model_path=target_json_path,
         scaler_path=scaler_path,
         workload_id=workload_id,
         workload_name=name,
@@ -335,7 +326,7 @@ def fit_and_export_from_dataframe(
         json_path=target_json_path,
     )
     print(
-        f"[{name}] Model saved to {model_path}. "
+        f"[{name}] Model saved to {target_json_path}. "
         f"Scaler saved to {scaler_path}. Manifest updated at {manifest_path}."
     )
     return model, scaler
