@@ -109,9 +109,9 @@ def _humanize_duration(seconds):
     return parts[0] if parts else "0 seconds"
 
 
-def run_layer1_loop(stop_event, publisher=None):
+def run_layer1_loop(stop_event, publisher=None, poll_interval: float = 1.0):
     logger = get_layer_logger("layer1")
-    logger.info(f"Starting Layer 1 collection. Saving metrics to '{DB_PATH}' every 1 second.")
+    logger.info(f"Starting Layer 1 collection. Saving metrics to '{DB_PATH}' every {poll_interval:g} second(s).")
 
     conn = None
     bb_conn = None
@@ -216,7 +216,7 @@ def run_layer1_loop(stop_event, publisher=None):
                 logger.error(f"Error collecting or writing metrics: {e}")
 
             elapsed = time.monotonic() - cycle_start
-            stop_event.wait(timeout=max(0.0, 1.0 - elapsed))
+            stop_event.wait(timeout=max(0.0, poll_interval - elapsed))
 
     finally:
         logger.info("Stopping Layer 1 collection. Shutting down gracefully...")

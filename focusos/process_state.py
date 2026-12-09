@@ -168,9 +168,11 @@ def _db_clear(db_path: str | None = None):
         return
     try:
         conn = sqlite3.connect(target_db, timeout=5.0)
-        conn.execute("DELETE FROM process_state_registry")
-        conn.commit()
-        conn.close()
+        try:
+            conn.execute("DELETE FROM process_state_registry")
+            conn.commit()
+        finally:
+            conn.close()
     except Exception:
         pass
 

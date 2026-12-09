@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import cProfile
 from collections import namedtuple
+import inspect
 import logging
 import os
 import pstats
@@ -457,7 +458,14 @@ class TestUnifiedProcessPublisher(unittest.TestCase):
                     return real_process_iter(*args, **kwargs)
 
                 stop_event = threading.Event()
-                pub = ProcessSnapshotPublisher(interval_sec=1.0, window_ticks=5)
+                l2_committed = threading.Event()
+                sweep_interval = 0.35
+                pub = ProcessSnapshotPublisher(interval_sec=sweep_interval, window_ticks=5)
+                orig_write_layer2 = cognios_as_daemon.write_layer2
+
+                def spy_write_layer2(c, tc, tm):
+                    orig_write_layer2(c, tc, tm)
+                    l2_committed.set()
 
                 with patch.object(cognios_as_daemon, "DB_PATH", temp_db), \
                      patch.object(db, "DB_PATH", temp_db), \
@@ -466,6 +474,7 @@ class TestUnifiedProcessPublisher(unittest.TestCase):
                          "create_layer2_connection",
                          lambda: db.create_layer2_connection(temp_db),
                      ), \
+                     patch.object(cognios_as_daemon, "write_layer2", side_effect=spy_write_layer2), \
                      patch("blackbox.recorder.BLACKBOX_DB_PATH", temp_bb), \
                      patch.object(cognios_as_daemon, "notify", lambda *_a, **_k: None), \
                      patch.object(cognios_as_daemon, "notify_critical", lambda *_a, **_k: None), \
@@ -474,15 +483,19 @@ class TestUnifiedProcessPublisher(unittest.TestCase):
                      patch("psutil.process_iter", side_effect=counting_process_iter):
 
                     pub.start(stop_event)
-                    t_l1 = threading.Thread(target=cognios_as_daemon.run_layer1_loop, args=(stop_event, pub), daemon=True)
+                    t_l1 = threading.Thread(
+                        target=cognios_as_daemon.run_layer1_loop,
+                        args=(stop_event, pub, sweep_interval),
+                        daemon=True,
+                    )
                     t_l2 = threading.Thread(
                         target=cognios_as_daemon.run_layer2_loop,
-                        args=(stop_event, 1.0, pub, 5.0),
+                        args=(stop_event, 1.0, pub, 5 * sweep_interval + 0.15),
                         daemon=True,
                     )
                     t_fo = threading.Thread(
                         target=cognios_as_daemon.run_rule_engine_loop,
-                        args=(stop_event, pub, 2.0),
+                        args=(stop_event, pub, 2 * sweep_interval),
                         daemon=True,
                     )
 
@@ -491,9 +504,12 @@ class TestUnifiedProcessPublisher(unittest.TestCase):
                     t_l2.start()
                     t_fo.start()
 
-                    # Run for 5.35s so 5 steady 1 Hz ticks complete and Layer 2 commits at t=5.0s
-                    time.sleep(5.35)
-                    window_end = window_start + 5.0
+                    # Wait deterministically on the 5-tick Layer 2 commit barrier (instead of 5.35s blind sleep)
+                    self.assertTrue(
+                        l2_committed.wait(timeout=3.0),
+                        "Layer 2 daemon did not commit snapshot within 3.0s",
+                    )
+                    window_end = window_start + (5 * sweep_interval)
 
                     top_cpu, _, _ = pub.get_layer2_snapshot(top_n=30, include_top_ram_fds=False)
 
@@ -503,10 +519,14 @@ class TestUnifiedProcessPublisher(unittest.TestCase):
                     t_l2.join(timeout=2.0)
                     t_fo.join(timeout=2.0)
 
-                # 1. Verify /proc sweeps over the 5.0s steady-state window dropped from ~24 to 5
+                # 1. Verify /proc sweeps over the 5-tick window match ~5 sweeps (no 2x+ polling)
                 steady_sweeps = [t for t in sweep_timestamps if window_start < t <= window_end + 0.15]
                 self.assertGreaterEqual(len(steady_sweeps), 4)
-                self.assertLessEqual(len(steady_sweeps), 6, f"Expected ~5 sweeps per 5s, got {len(steady_sweeps)}")
+                self.assertLessEqual(
+                    len(steady_sweeps),
+                    6,
+                    f"Expected ~5 sweeps over {5 * sweep_interval:.2f}s, got {len(steady_sweeps)}",
+                )
 
                 # 2. Verify steady 1-core burner cpu_peak is within 95%..105% (no 207.6% psutil._pmap aliasing)
                 burner_rows = [p for p in top_cpu if p["pid"] == burner.pid]
@@ -555,7 +575,13 @@ class TestUnifiedProcessPublisher(unittest.TestCase):
             "core_count": 1,
         })
 
+        eval_interval = 0.20
+        self.assertEqual(
+            inspect.signature(cognios_as_daemon.run_rule_engine_loop).parameters["eval_interval"].default,
+            2.0,
+        )
         log_times: list[float] = []
+        done_event = threading.Event()
         captured_procs: list[list[dict]] = []
         attribution_calls: list[tuple[float, float]] = []
 
@@ -577,6 +603,8 @@ class TestUnifiedProcessPublisher(unittest.TestCase):
             def emit(self, record):
                 if "FocusOS State:" in record.getMessage():
                     log_times.append(time.monotonic())
+                    if len(log_times) >= 3:
+                        done_event.set()
 
         focus_logger = cognios_as_daemon.get_layer_logger("focusos")
         handler = _TimingHandler()
@@ -594,21 +622,24 @@ class TestUnifiedProcessPublisher(unittest.TestCase):
 
                     t = threading.Thread(
                         target=cognios_as_daemon.run_rule_engine_loop,
-                        args=(stop_event, pub, 2.0),
+                        args=(stop_event, pub, eval_interval),
                         daemon=True,
                     )
                     t.start()
-                    time.sleep(4.35)
+                    self.assertTrue(
+                        done_event.wait(timeout=2.0),
+                        f"Expected >=3 evaluations within 2.0s, got {len(log_times)}",
+                    )
                     stop_event.set()
                     t.join(timeout=2.0)
         finally:
             focus_logger.removeHandler(handler)
 
-        # Must complete 3 evaluations at ~0.0s, ~2.0s, ~4.0s (never stalled to 7.2s)
-        self.assertGreaterEqual(len(log_times), 3, f"Expected >=3 evaluations in 4.35s, got {len(log_times)}")
+        # Must complete 3 evaluations cleanly at eval_interval cadence without blocking
+        self.assertGreaterEqual(len(log_times), 3, f"Expected >=3 evaluations, got {len(log_times)}")
         intervals = [log_times[i + 1] - log_times[i] for i in range(len(log_times) - 1)]
         for dt in intervals:
-            self.assertAlmostEqual(dt, 2.0, delta=0.3, msg=f"Rule engine cadence drifted to {dt:.3f}s")
+            self.assertAlmostEqual(dt, eval_interval, delta=0.10, msg=f"Rule engine cadence drifted to {dt:.3f}s")
 
         self.assertTrue(len(captured_procs) >= 3)
         gcc_entry = next(p for p in captured_procs[0] if p["name"] == "gcc")
