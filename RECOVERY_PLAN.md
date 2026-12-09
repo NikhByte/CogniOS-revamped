@@ -5,10 +5,10 @@
 ---
 
 ## 1. Active Checkpoint (Read & Update Every Run)
-* **Current Branch / Baseline:** `main` @ `4a02582` + `R3.1` complete (`R3.1` in `Phase R3`)
-* **Next Checklist Item (`[ ]`):** **`R3.2`** — Make `PySide6` optional (`desktop` extra) if keeping Streamlit web UI as primary
+* **Current Branch / Baseline:** `main` @ `dde6bdb` + `R3.2` complete (`R3.2` in `Phase R3`)
+* **Next Checklist Item (`[ ]`):** **`R3.3`** — Eliminate wall-clock sleeps in `tests/test_unified_process_publisher.py` & shutdown `ResourceWarning`s
 * **In-Progress Notes / Partial Work:** ``
-* **Last Verified By:** `Antigravity` on `2026-12-09 17:57 IST` (`125` pytest passed in `26.73s`, `125` unittest passed, `main.py --profile-overhead` `0.84 ms`, `uv lock --check` passed after removing all 4 `.joblib` model binaries & `joblib` runtime dep)
+* **Last Verified By:** `Antigravity` on `2026-12-09 18:00 IST` (`126` pytest passed in `26.55s`, `uv lock --check` passed after making `PySide6` optional `desktop` extra & defaulting `--ui browser`)
 * **Rule for Switching Between Codex & Antigravity:** Never rely on chat memory across tools. Before stopping or switching, update this block, mark completed checkboxes `[x]` (or `[~]` if paused mid-step with notes), append a row to **Section 6**, update `HANDOFF.md` once PR #15 is merged, commit, and push `main`.
 
 ---
@@ -78,10 +78,8 @@
 ### Phase R3 — Simplify Architecture, Remove Dead Baggage & Speed Up Loops
 - [x] **`R3.1` Prune legacy `5.57 MB` `.joblib` pickles or decouple runtime tests/config from `.joblib`**
   * Deleted 4 shipped `iso_forest_*.joblib` binaries (`os_doctor/models/` `7.3M -> 2.0M`), switched `config.py`, `os_doctor/i_forest_train.py`, `os_doctor/i_forest_predict.py` (`JsonIsolationForest.from_json_file()` only), `os_doctor/models/manifest.json`, `requirements.txt`, `pyproject.toml`, `uv.lock`, docs, and tests strictly to `iso_forest_*.json`. Verified: `.venv/bin/pytest -q` `125 passed` (`26.73s`), `unittest` `Ran 125 tests` (`24.811s`), `main.py --profile-overhead` `0.84 ms`, `uv lock --check` `0`.
-- [ ] **`R3.2` Decide & simplify dual UI baggage (`PySide6` wrapper vs browser-only)**
-  * Files: `pyproject.toml`, `requirements.txt`, `main.py`, `dashboard/desktop.py`, `install.sh`, `tests/test_code_health.py`.
-  * Action: Make `PySide6` optional extra (`[project.optional-dependencies] desktop = ["PySide6>=6.7.0"]`) instead of forcing QtWebEngine onto every headless/CI install, keeping `--ui browser` default and clean fallback error if `desktop` extra isn't installed.
-  * Verify: `test_code_health.py` + `main.py --ui` argument tests pass cleanly.
+- [x] **`R3.2` Decide & simplify dual UI baggage (`PySide6` wrapper vs browser-only)**
+  * Moved `PySide6>=6.7.0` out of core `pyproject.toml` dependencies (`uv.lock` & `requirements.txt`) into `[project.optional-dependencies] desktop`, switched `main.py` `--ui` default to `"browser"`, updated `install.sh` desktop entry + `README.md` / `dashboard/app.py`, guarded `dashboard/desktop.py` (`is_desktop_ui_available()` / `RuntimeError` fallback) and `main.py` cleanly, and added `test_07` in `tests/test_code_health.py`. Verified: `.venv/bin/pytest -q` `126 passed` (`26.55s`), `uv lock --check` `0`.
 - [ ] **`R3.3` Eliminate wall-clock sleeps in `tests/test_unified_process_publisher.py` & shutdown `ResourceWarning`s**
   * Files: `tests/test_unified_process_publisher.py`, plus locating the remaining 2 `<sys>:0` unclosed `sqlite3.Connection` handles (check `tests/` via `-X tracemalloc` + `-W error::ResourceWarning`!).
   * Action: Speed up `test_05`/`test_06` (~`10s` of sleeping) with faster tick intervals / deterministic wait barriers, and close every lingering test DB handle so `unittest -W error::ResourceWarning` passes with **0** warnings.
@@ -142,4 +140,5 @@
 | `2026-12-09 17:40` | Antigravity | `R2.2` (Cold-Start Z-Score Smoothing) | `main` (`9014561`) | Added synchronized `n < 120` warmup std floor + full-window dispersion smoothing across `blackbox/replay.py` and `rust/focusos_kernel/src/lib.rs` (`bb_compute_baseline`), preserving `n >= 120` parity while preventing `46.5σ` cold-start cliffs; added Cargo & `test_blackbox_parity.py:test_04`. Verified: `cargo test` `15 passed`, `maturin` `0` warnings, `.venv/bin/pytest -q` `123 passed`. |
 | `2026-12-09 17:45` | Antigravity | `R2.3` (Extended Process Table) | `main` (`56fa24e`) | Added `dp.get_extended_processes_list(20)` & `system_overview.format_extended_process_label()` matching table count cleanly with `test_08` in `tests/test_unified_process_publisher.py`. Verified: `.venv/bin/pytest -q` `124 passed`. |
 | `2026-12-09 17:48` | Antigravity | `R2.4` (Honest UI Status States) | `main` (`4a02582`) | Bound sidebar daemon pill (`render_sidebar_daemon_badge()`), replaced synthetic OS Doctor index & `"L4"` label with real `WARMING UP` / `NOMINAL` / `Host-Adapted` status, wired proportional `compute_cpu_time_split()`, and added `test_13` in `tests/test_os_doctor_baselines.py`. Phase `R2` complete! Verified: `.venv/bin/pytest -q` `125 passed`. |
-| `2026-12-09 17:57` | Antigravity | `R3.1` (JSON-Only Forest Baselines) | `main` (`R3.1`) | Deleted 4 shipped `.joblib` binaries (`git rm`, shrunk `os_doctor/models/` `7.3M -> 2.0M`), switched `config.py`, `os_doctor/i_forest_train.py`, `os_doctor/i_forest_predict.py`, `os_doctor/models/manifest.json`, `requirements.txt`, `pyproject.toml`, `uv.lock`, docs & tests strictly to `iso_forest_*.json`. Verified: `.venv/bin/pytest -q` `125 passed` (`26.73s`), `unittest` `Ran 125 tests` (`24.811s`), `main.py --profile-overhead` `0.84 ms`, `uv lock --check` `0`. |
+| `2026-12-09 17:57` | Antigravity | `R3.1` (JSON-Only Forest Baselines) | `main` (`dde6bdb`) | Deleted 4 shipped `.joblib` binaries (`git rm`, shrunk `os_doctor/models/` `7.3M -> 2.0M`), switched `config.py`, `os_doctor/i_forest_train.py`, `os_doctor/i_forest_predict.py`, `os_doctor/models/manifest.json`, `requirements.txt`, `pyproject.toml`, `uv.lock`, docs & tests strictly to `iso_forest_*.json`. Verified: `.venv/bin/pytest -q` `125 passed` (`26.73s`), `unittest` `Ran 125 tests` (`24.811s`), `main.py --profile-overhead` `0.84 ms`, `uv lock --check` `0`. |
+| `2026-12-09 18:00` | Antigravity | `R3.2` (Optional PySide6 Extra) | `main` (`R3.2`) | Moved `PySide6>=6.7.0` to `[project.optional-dependencies].desktop` (`pyproject.toml`, `uv.lock`, `requirements.txt`), defaulted `main.py --ui` to `browser`, guarded missing `desktop` extra in `dashboard/desktop.py` + `main.py`, updated `install.sh` + docs, and added `test_07` in `tests/test_code_health.py`. Verified: `.venv/bin/pytest -q` `126 passed` (`26.55s`), `uv lock --check` `0`. |

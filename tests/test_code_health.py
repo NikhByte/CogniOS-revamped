@@ -439,6 +439,43 @@ print(json.dumps({"sqlite_calls": sqlite_calls, "fit_calls": fit_calls, "importe
         self.assertEqual(summary["ticks"], 8)
         self.assertEqual(summary["sklearn_warning_count"], 0)
 
+    def test_07_optional_desktop_extra_and_ui_arguments(self):
+        import tomllib
+        import check_requirements
+        import main
+        from dashboard import desktop as dash_desktop
+
+        pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        core_deps = [d.lower() for d in pyproject["project"]["dependencies"]]
+        self.assertTrue(all("pyside6" not in d for d in core_deps), f"PySide6 must be optional: {core_deps}")
+        desktop_extra = pyproject["project"]["optional-dependencies"]["desktop"]
+        self.assertTrue(any("pyside6" in d.lower() for d in desktop_extra))
+
+        req_lines = [r.lower() for r in check_requirements.parse_requirements()]
+        self.assertTrue(all("pyside6" not in r for r in req_lines))
+
+        parser = main.build_arg_parser()
+        self.assertEqual(parser.parse_args([]).ui, "browser")
+        self.assertEqual(parser.parse_args(["--ui", "browser"]).ui, "browser")
+        self.assertEqual(parser.parse_args(["--ui", "desktop"]).ui, "desktop")
+
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "PySide6": None,
+                "PySide6.QtCore": None,
+                "PySide6.QtWebEngineWidgets": None,
+                "PySide6.QtWidgets": None,
+            },
+        ):
+            with self.assertRaisesRegex(RuntimeError, r"--ui browser"):
+                dash_desktop.run_dashboard()
+
+        with mock.patch.object(main, "_ensure_environment", return_value=None), \
+             mock.patch.object(dash_desktop, "is_desktop_ui_available", return_value=False):
+            with self.assertRaisesRegex(SystemExit, r"desktop"):
+                main.main("desktop")
+
 
 if __name__ == "__main__":
     unittest.main()

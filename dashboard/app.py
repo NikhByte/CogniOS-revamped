@@ -115,10 +115,10 @@ def render_help_dialog():
     # Start all background telemetry, FocusOS & OS Doctor engines:
     python cognios_as_daemon.py
 
-    # Launch Unified Dashboard in your browser:
+    # Launch Unified Dashboard in your browser (default):
     python main.py --ui browser
 
-    # Launch native desktop Qt shell:
+    # Optional native desktop Qt shell (`pip install ".[desktop]"`):
     python main.py --ui desktop
     ```
 
