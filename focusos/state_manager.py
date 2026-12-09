@@ -34,6 +34,57 @@ def _normalize_wl(name: str | None) -> str:
     return cleaned
 
 
+def _safe_float(val, default: float = 0.0) -> float:
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
+        return default
+    return out if out == out and abs(out) != float("inf") else default
+
+
+def _is_ml_promotion_grounded(
+    ml_workload: str | None,
+    scored_buckets: dict[str, dict],
+    system_metrics: dict,
+    system_cpu: float,
+    candidate_workload: str = "UNKNOWN",
+) -> bool:
+    """Gate noisy XGBoost overrides when deterministic process/host evidence contradicts them."""
+    if ml_workload in (None, "IDLE", "UNKNOWN"):
+        return False
+
+    ml_bucket = scored_buckets.get(ml_workload) or {}
+    ml_proc_count = int(ml_bucket.get("process_count", 0) or 0)
+    browsing_bucket = scored_buckets.get("BROWSING") or {}
+    browsing_procs = browsing_bucket.get("matched_processes") or []
+
+    active_other_buckets = [
+        b for b in ("CODING", "COMPILATION", "MEDIA_PROCESSING", "BROWSING", "VIDEO_CALL", "GAMING")
+        if b != ml_workload and (scored_buckets.get(b, {}).get("process_count", 0) or 0) > 0
+    ]
+
+    if ml_workload == "GAMING":
+        if ml_proc_count > 0:
+            return True
+        # Reject low/moderate desktop or IDE noise posing as GAMING without game processes.
+        return candidate_workload == "UNKNOWN" and system_cpu >= 30.0 and not active_other_buckets
+
+    if ml_workload == "VIDEO_CALL":
+        if int((scored_buckets.get("VIDEO_CALL") or {}).get("process_count", 0) or 0) > 0:
+            return True
+        if not browsing_procs or candidate_workload not in ("UNKNOWN", "BROWSING"):
+            return False
+        browsing_cpu_attr = _safe_float(browsing_bucket.get("cpu_attribution", 0.0), 0.0)
+        net_rate = _safe_float(system_metrics.get("net_rate_mb_s", 0.0), 0.0)
+        udp_ratio = _safe_float(system_metrics.get("udp_tcp_ratio", 0.0), 0.0)
+        # Require non-trivial browser CPU or sustained network stream before WebRTC promotion.
+        return browsing_cpu_attr >= 0.15 or net_rate >= 0.15 or udp_ratio >= 0.60
+
+    if candidate_workload not in ("UNKNOWN", ml_workload):
+        return ml_proc_count > 0
+    return ml_proc_count > 0 or not active_other_buckets
+
+
 class WorkloadStateManager:
     """Manages workload transitions using 8-cycle temporal history, config thresholds, and hybrid ML+Rule fusion."""
 
@@ -167,11 +218,14 @@ class WorkloadStateManager:
             )
             scored_buckets[bucket] = data
 
-        # Check system IDLE: go IDLE if CPU is below idle threshold and neither rules nor ML show an active workload
+        # Check system IDLE: go IDLE if CPU is below idle threshold and neither rules nor grounded ML show an active workload
         has_active_workload = any(
             res.get("qualified") and (res.get("process_count", 0) > 0 or res.get("score", 0.0) > 0.05)
             for res in scored_buckets.values()
-        ) or bool(ml_valid and ml_conf >= 0.70 and ml_workload not in (None, "IDLE", "UNKNOWN"))
+        ) or (
+            bool(ml_valid and ml_conf >= 0.70 and ml_workload not in (None, "IDLE", "UNKNOWN"))
+            and _is_ml_promotion_grounded(ml_workload, scored_buckets, system_metrics, system_cpu)
+        )
 
         if system_cpu < idle_threshold and not has_active_workload:
             if self.current_workload != "IDLE":
@@ -221,7 +275,13 @@ class WorkloadStateManager:
             (candidate_workload == "UNKNOWN" or top_score < 0.30)
             and ml_valid
             and ml_conf >= 0.60
-            and ml_workload not in (None, "IDLE", "UNKNOWN")
+            and _is_ml_promotion_grounded(
+                ml_workload,
+                scored_buckets,
+                system_metrics,
+                system_cpu,
+                candidate_workload=candidate_workload,
+            )
         ):
             candidate_workload = ml_workload
             score_to_use = ml_conf
@@ -233,6 +293,13 @@ class WorkloadStateManager:
             and ml_valid
             and ml_workload == "VIDEO_CALL"
             and ml_conf >= 0.75
+            and _is_ml_promotion_grounded(
+                "VIDEO_CALL",
+                scored_buckets,
+                system_metrics,
+                system_cpu,
+                candidate_workload="BROWSING",
+            )
         ):
             webrtc_carrier_res = top_res
             candidate_workload = "VIDEO_CALL"
