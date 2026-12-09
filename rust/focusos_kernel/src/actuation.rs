@@ -1137,10 +1137,11 @@ fn apply_policy_batch_core(
         }
     }
 
-    // Avoid one-sided background depression if foreground priority boost was denied under RLIMIT_NICE
+    // Avoid one-sided or irreversible background depression when foreground boost was denied
+    // or when target_nice >= 0 without CAP_SYS_NICE (non-root Linux cannot restore +nice -> 0).
     let allow_bg_depress = bg_nice != 0
         && !fg_nice_denied
-        && !(target_nice < 0 && target_candidates.is_empty() && !has_cap_sys_nice);
+        && (has_cap_sys_nice || (target_nice < 0 && !target_candidates.is_empty()));
 
     if allow_bg_depress {
         for cand in &bg_candidates {

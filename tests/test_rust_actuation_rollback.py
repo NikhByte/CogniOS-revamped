@@ -130,6 +130,25 @@ class TestRustActuationAndRollback(unittest.TestCase):
             self.assertEqual(actions_denied, [])
             self.assertEqual(saved_denied, [])
 
+            # Unprivileged BROWSING (target_nice=0, bg_nice=2, has_cap_sys_nice=False) must NOT depress bg processes
+            actions_browsing_unpriv, saved_browsing_unpriv = rk.apply_policy_batch_rs(
+                "BROWSING",
+                0,
+                2,
+                False,
+                [],
+                [],
+                False,
+                [],
+                [],
+                False,
+                100.0,
+                tmpdir,
+                True,
+            )
+            self.assertEqual(actions_browsing_unpriv, [])
+            self.assertEqual(saved_browsing_unpriv, [])
+
             # With has_cap_sys_nice=True and bg_nice=3, pid=203 (old_nice=3 >= bg_nice) is skipped
             actions_ok, saved_ok = rk.apply_policy_batch_rs(
                 "CODING",
@@ -253,6 +272,24 @@ class TestRustActuationAndRollback(unittest.TestCase):
                             "SELECT COUNT(*) FROM optimization_events WHERE action = 'restore_all' AND success = 1",
                         ).fetchone()[0]
                         self.assertEqual(restore_evt_cnt, 1)
+
+                        # Unprivileged BROWSING (target_nice=0, bg_nice=2, no CAP_SYS_NICE) skips irreversible bg depression
+                        browsing_policy = {
+                            "workload": "BROWSING",
+                            "target_bucket_nice": 0,
+                            "background_nice": 2,
+                            "affinity_pin": False,
+                        }
+                        with patch("focusos.optimisation._has_cap_sys_nice", return_value=False):
+                            acts_rs = optimisation.apply_policy(browsing_policy, {"target_pids": []}, conn=conn)
+                            self.assertEqual(acts_rs, [])
+                            with force_python_fallback():
+                                acts_py = optimisation.apply_policy(browsing_policy, {"target_pids": []}, conn=conn)
+                                self.assertEqual(acts_py, [])
+                            self.assertEqual(
+                                conn.execute("SELECT COUNT(*) FROM process_state_registry").fetchone()[0],
+                                0,
+                            )
                 finally:
                     process_state.clear_registry(db_path=opt_db)
                     conn.close()
