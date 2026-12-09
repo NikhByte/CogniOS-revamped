@@ -5,10 +5,10 @@
 ---
 
 ## 1. Active Checkpoint (Read & Update Every Run)
-* **Current Branch / Baseline:** `main` @ `3c60425` + `R2.1`–`R2.2` complete & verified
-* **Next Checklist Item (`[ ]`):** **`R2.3`** — Make `System Overview` Process Table match its label (`Top 20` vs `Top 10`)
-* **In-Progress Notes / Partial Work:** `R2.1–R2.2 complete & verified; proceeding directly to R2.3`
-* **Last Verified By:** `Antigravity` on `2026-12-09 17:40 IST` (`15` Rust tests, `maturin` `0` warnings, `123` pytest passed after `R2.2` cold-start smoothing)
+* **Current Branch / Baseline:** `main` @ `9014561` + `R2.3` complete & verified
+* **Next Checklist Item (`[ ]`):** **`R2.4`** — Replace static/synthetic UI placeholders with genuine live status states (`dashboard/app.py`, `dashboard/views/os_doctor_view.py`, `dashboard/data_provider.py`)
+* **In-Progress Notes / Partial Work:** `R2.3 complete & verified; proceeding directly to R2.4`
+* **Last Verified By:** `Antigravity` on `2026-12-09 17:45 IST` (`124` pytest passed after `R2.3` extended process table alignment)
 * **Rule for Switching Between Codex & Antigravity:** Never rely on chat memory across tools. Before stopping or switching, update this block, mark completed checkboxes `[x]` (or `[~]` if paused mid-step with notes), append a row to **Section 6**, update `HANDOFF.md` once PR #15 is merged, commit, and push `main`.
 
 ---
@@ -70,10 +70,8 @@
   * Added `sync_ai_postmortem_state()` in `dashboard/views/blackbox_view.py` syncing `st.session_state["ai_postmortem"]` against `(scrub_val, row_count, span_str, incident_count, last_beat, len(event_chain))` while preserving same-window custom Q&A until scrub changes, added `reload_config_overrides_if_changed()` inside `dashboard/data_provider.py:get_ai_post_mortem()`, and added `test_10` in `tests/test_blackbox_numpy_ttl_unification.py`. Verified: `.venv/bin/pytest -q` `122 passed`.
 - [x] **`R2.2` Fix cold-start `46.5σ` Z-score distortion in BlackBox replay**
   * Added warmup smoothing (`n < 120`: full-window dispersion + warmup std floors `5.0`/`2.5`/`2.0`/`2.0` while preserving exact steady-state floors for `n >= 120`) symmetrically across `blackbox/replay.py` and `rust/focusos_kernel/src/lib.rs` (`bb_compute_baseline`), added Cargo test `test_blackbox_warmup_baseline_smoothing`, and added Rust-vs-Python parity test `test_04_cold_start_warmup_zscore_smoothing_parity` in `tests/test_blackbox_parity.py`. Verified: `cargo test` `15 passed`, `maturin develop --release` `0` warnings, `.venv/bin/pytest -q` `123 passed`.
-- [ ] **`R2.3` Make `System Overview` Process Table match its label (`Top 20` vs `Top 10`)**
-  * Files: `collectors/process_monitor.py`, `db.py` or `dashboard/data_provider.py`, `dashboard/views/system_overview.py`.
-  * Action: Either expose real live Top-20 snapshot via publisher/data_provider fallback when requested by expander, OR honestly label the SQLite-backed view as `Top Active Processes (CPU & RAM Top-5 Union)` so UI never claims "Top 20" while showing 6 rows.
-  * Verify: Dashboard unit test confirming displayed row count matches header description.
+- [x] **`R2.3` Make `System Overview` Process Table match its label (`Top 20` vs `Top 10`)**
+  * Added `dp.get_extended_processes_list(20)` (TTL-cached live `sample_top_processes(top_n=20)` with `_read_fresh_sqlite_processes()` fallback) and `system_overview.format_extended_process_label()` so the expander header count and table row count always agree (showing real 20 live rows instead of truncating to 6); added `test_08` in `tests/test_unified_process_publisher.py`. Verified: `.venv/bin/pytest -q` `124 passed`.
 - [ ] **`R2.4` Replace static/synthetic UI placeholders with genuine live status states**
   * Files: `dashboard/app.py`, `dashboard/views/os_doctor_view.py`, `dashboard/data_provider.py`.
   * Action:
@@ -148,4 +146,5 @@
 | `2026-12-09 17:28` | Antigravity | `R1.6` (Runtime Config Overrides) | `main` (`3389c03`) | Synced `os.environ` & caches in `config.py` (`_apply_override_mapping`), wired dynamic `BLACKBOX_*_CRITICAL` thresholds into `notifier.py`, removed import-time Groq freezing in `blackbox/nl_query.py` + `os_doctor/llm_layer.py`, switched all 4 views + `dashboard/app.py` to `dp.render_live_fragment()` honoring `AUTO_REFRESH`, and added `test_09` in `tests/test_os_doctor_llm_layer.py`. Verified: `.venv/bin/pytest -q` `120 passed`. |
 | `2026-12-09 17:32` | Antigravity | `R1.7` (NL Query & LLM Guards) | `main` (`3c60425`) | Fixed `blackbox/nl_query.py` off-topic regexes & locked concise `_chat_history`, added expiry-pruned cache & strict payload/float validation in `os_doctor/llm_layer.py`, and added `test_10` in `tests/test_os_doctor_llm_layer.py`. Phase `R1` complete! Verified: `.venv/bin/pytest -q` `121 passed`. |
 | `2026-12-09 17:35` | Antigravity | `R2.1` (`ai_postmortem` Sync) | `main` (`R2.1`) | Added `sync_ai_postmortem_state()` in `dashboard/views/blackbox_view.py` + override reload in `get_ai_post_mortem()`, keeping executive incident counts synchronized with `Replay & Baselines` and clearing custom Q&A on scrub change; added `test_10` in `tests/test_blackbox_numpy_ttl_unification.py`. Verified: `.venv/bin/pytest -q` `122 passed`. |
-| `2026-12-09 17:40` | Antigravity | `R2.2` (Cold-Start Z-Score Smoothing) | `main` (`R2.2`) | Added synchronized `n < 120` warmup std floor + full-window dispersion smoothing across `blackbox/replay.py` and `rust/focusos_kernel/src/lib.rs` (`bb_compute_baseline`), preserving `n >= 120` parity while preventing `46.5σ` cold-start cliffs; added Cargo & `test_blackbox_parity.py:test_04`. Verified: `cargo test` `15 passed`, `maturin` `0` warnings, `.venv/bin/pytest -q` `123 passed`. |
+| `2026-12-09 17:40` | Antigravity | `R2.2` (Cold-Start Z-Score Smoothing) | `main` (`9014561`) | Added synchronized `n < 120` warmup std floor + full-window dispersion smoothing across `blackbox/replay.py` and `rust/focusos_kernel/src/lib.rs` (`bb_compute_baseline`), preserving `n >= 120` parity while preventing `46.5σ` cold-start cliffs; added Cargo & `test_blackbox_parity.py:test_04`. Verified: `cargo test` `15 passed`, `maturin` `0` warnings, `.venv/bin/pytest -q` `123 passed`. |
+| `2026-12-09 17:45` | Antigravity | `R2.3` (Extended Process Table) | `main` (`R2.3`) | Added `dp.get_extended_processes_list(20)` & `system_overview.format_extended_process_label()` matching table count cleanly with `test_08` in `tests/test_unified_process_publisher.py`. Verified: `.venv/bin/pytest -q` `124 passed`. |

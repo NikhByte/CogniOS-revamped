@@ -1092,6 +1092,34 @@ def get_top_processes_list(limit=10):
         return []
 
 
+@_ttl_cache(ttl=2.0)
+def _cached_extended_processes_list(limit: int, _sim_key: str) -> list[dict]:
+    sim = get_active_simulation()
+    if sim and sim.get("processes"):
+        return get_top_processes_list(limit=limit)
+
+    live_procs = []
+    try:
+        live_procs = sample_top_processes(top_n=limit) or []
+    except Exception:
+        live_procs = []
+
+    if live_procs:
+        live_procs.sort(key=lambda x: (float(x.get("cpu", 0.0)), float(x.get("ram", 0.0))), reverse=True)
+        return live_procs[:limit]
+
+    db_procs = _read_fresh_sqlite_processes()
+    if db_procs:
+        db_procs.sort(key=lambda x: (float(x.get("cpu", 0.0)), float(x.get("ram", 0.0))), reverse=True)
+        return db_procs[:limit]
+    return []
+
+
+def get_extended_processes_list(limit: int = 20) -> list[dict]:
+    """Return extended active process snapshot (up to `limit` rows) with TTL caching."""
+    return [dict(p) for p in _cached_extended_processes_list(int(limit), _get_sim_cache_key())]
+
+
 # =====================================================================
 # SECTION 3: OS DOCTOR AI ANOMALY DIAGNOSTICS (OS DOCTOR AI)
 # =====================================================================

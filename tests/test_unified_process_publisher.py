@@ -687,6 +687,41 @@ class TestUnifiedProcessPublisher(unittest.TestCase):
             self.assertEqual(offline_hogs[0]["name"], "offline_vim")
             self.assertAlmostEqual(offline_hogs[0]["impact"], 9.0, places=1)
 
+    def test_08_extended_process_table_matches_label_and_count(self):
+        """Extended process table returns live Top-20 snapshot cleanly and header label matches row count."""
+        from dashboard import data_provider as dp
+        from dashboard.views import system_overview
+
+        fake_20 = [
+            {
+                "pid": 1000 + i,
+                "name": f"worker_{i}",
+                "cpu": round(20.0 - i * 0.5, 1),
+                "ram": round(5.0 - i * 0.1, 1),
+                "status": "running",
+            }
+            for i in range(20)
+        ]
+        with patch.object(dp, "get_active_simulation", return_value=None), \
+             patch.object(dp, "sample_top_processes", return_value=fake_20):
+            dp.clear_dashboard_caches()
+            rows_20 = dp.get_extended_processes_list(20)
+
+        self.assertEqual(len(rows_20), 20)
+        self.assertEqual(system_overview.format_extended_process_label(rows_20), "🔍 View Extended Process Table (Top 20)")
+
+        fake_6 = fake_20[:6]
+        with patch.object(dp, "get_active_simulation", return_value={"processes": fake_6}):
+            dp.clear_dashboard_caches()
+            rows_6 = dp.get_extended_processes_list(20)
+
+        self.assertEqual(len(rows_6), 6)
+        self.assertEqual(system_overview.format_extended_process_label(rows_6), "🔍 View Extended Process Table (Top 6)")
+        self.assertEqual(
+            system_overview.format_extended_process_label([]),
+            "🔍 View Extended Process Table (Top Active Processes)",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
