@@ -1392,37 +1392,52 @@ fn np_round_places(val: f64, factor: f64) -> f64 {
     }
 }
 
-fn bb_compute_baseline(raw: &[f64], n_base: usize, std_floor: f64, fill_with_mean: bool) -> (f64, f64, Vec<f64>) {
-    let base_len = raw.len().min(n_base);
+const BB_WARMUP_MIN_SAMPLES: usize = 120;
+
+fn bb_slice_std(slice: &[f64]) -> (f64, f64, usize) {
     let mut sum = 0.0_f64;
     let mut cnt = 0usize;
-    for &v in &raw[..base_len] {
+    for &v in slice {
         if !v.is_nan() {
             sum += v;
             cnt += 1;
         }
     }
-    let (mean, std) = if cnt > 0 {
-        let m = sum / (cnt as f64);
-        let mut sq = 0.0_f64;
-        for &v in &raw[..base_len] {
-            if !v.is_nan() {
-                let d = v - m;
-                sq += d * d;
-            }
+    if cnt == 0 {
+        return (0.0, 0.0, 0);
+    }
+    let m = sum / (cnt as f64);
+    let mut sq = 0.0_f64;
+    for &v in slice {
+        if !v.is_nan() {
+            let d = v - m;
+            sq += d * d;
         }
-        (m, (sq / (cnt as f64)).sqrt().max(std_floor))
+    }
+    (m, (sq / (cnt as f64)).sqrt(), cnt)
+}
+
+fn bb_compute_baseline(
+    raw: &[f64],
+    n_base: usize,
+    std_floor: f64,
+    warmup_floor: f64,
+    fill_with_mean: bool,
+) -> (f64, f64, Vec<f64>) {
+    let is_warmup = raw.len() < BB_WARMUP_MIN_SAMPLES;
+    let eff_floor = if is_warmup { std_floor.max(warmup_floor) } else { std_floor };
+    let base_len = raw.len().min(n_base);
+    let (base_m, base_std, base_cnt) = bb_slice_std(&raw[..base_len]);
+    let (all_m, all_std, all_cnt) = if base_cnt == 0 || is_warmup {
+        bb_slice_std(raw)
     } else {
-        let mut a_sum = 0.0_f64;
-        let mut a_cnt = 0usize;
-        for &v in raw {
-            if !v.is_nan() {
-                a_sum += v;
-                a_cnt += 1;
-            }
-        }
-        let m = if a_cnt > 0 { a_sum / (a_cnt as f64) } else { 0.0 };
-        (m, std_floor)
+        (0.0, 0.0, 0)
+    };
+    let mean = if base_cnt > 0 { base_m } else { all_m };
+    let std = if is_warmup && all_cnt >= 2 {
+        base_std.max(all_std).max(eff_floor)
+    } else {
+        base_std.max(eff_floor)
     };
     let fill_val = if fill_with_mean { mean } else { 0.0 };
     let vals = raw.iter().map(|&v| if v.is_nan() { fill_val } else { v }).collect();
@@ -1572,10 +1587,10 @@ pub fn blackbox_analyze_metrics_rs<'py>(
         };
 
         let n_base = n_rows.min(10usize.max(n_rows / 5));
-        let (cpu_mean, cpu_std, cpu_vals) = bb_compute_baseline(raw_cpu, n_base, 0.5, true);
-        let (mem_mean, mem_std, mem_vals) = bb_compute_baseline(raw_mem, n_base, 0.2, true);
-        let (disk_mean, disk_std, disk_vals) = bb_compute_baseline(raw_disk, n_base, 0.5, false);
-        let (swap_mean, swap_std, swap_vals) = bb_compute_baseline(raw_swap, n_base, 0.2, false);
+        let (cpu_mean, cpu_std, cpu_vals) = bb_compute_baseline(raw_cpu, n_base, 0.5, 5.0, true);
+        let (mem_mean, mem_std, mem_vals) = bb_compute_baseline(raw_mem, n_base, 0.2, 2.5, true);
+        let (disk_mean, disk_std, disk_vals) = bb_compute_baseline(raw_disk, n_base, 0.5, 2.0, false);
+        let (swap_mean, swap_std, swap_vals) = bb_compute_baseline(raw_swap, n_base, 0.2, 2.0, false);
 
         let cpu_z: Vec<f64> = cpu_vals.iter().map(|&v| (v - cpu_mean) / cpu_std).collect();
         let mem_z: Vec<f64> = mem_vals.iter().map(|&v| (v - mem_mean) / mem_std).collect();
@@ -1869,5 +1884,20 @@ mod tests {
         let parsed = RustIsolationForest::from_json_str(json_payload).expect("valid forest JSON");
         assert!((parsed.compute_score_sample_row(&[0.0]) - s_left).abs() < 1e-12);
         assert!((parsed.compute_score_sample_row(&[1.0]) - s_right).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_blackbox_warmup_baseline_smoothing() {
+        let mut raw = vec![26.0; 20];
+        raw.extend(vec![36.0; 40]);
+        let (mean, std, _vals) = bb_compute_baseline(&raw, 12, 0.2, 2.5, true);
+        assert!((mean - 26.0).abs() < 1e-9);
+        assert!(std > 4.0, "expected smoothed warmup std > 4.0, got {}", std);
+        let z = (36.0 - mean) / std;
+        assert!(z < 2.8, "expected cold-start step Z < 2.8, got {}", z);
+
+        let full_raw = vec![42.0; 1800];
+        let (_fm, fstd, _fv) = bb_compute_baseline(&full_raw, 360, 0.2, 2.5, true);
+        assert!((fstd - 0.2).abs() < 1e-9);
     }
 }

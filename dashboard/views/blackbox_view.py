@@ -18,6 +18,35 @@ def _on_scrub_preset(offset_minutes: int):
     st.session_state["bb_scrub_val"] = offset_minutes
 
 
+def sync_ai_postmortem_state(
+    session_state,
+    fetcher,
+    *,
+    scrub_val: int,
+    signature: tuple,
+) -> str:
+    """Keep auto-generated AI post-mortem synchronized with live scrub/incident state.
+
+    Preserves custom user Q&A responses while staying on the same scrub window,
+    and refreshes automatically whenever the user moves the scrub slider or
+    the active window's sample/incident/heartbeat signature changes.
+    """
+    scrub_int = int(scrub_val)
+    is_custom = bool(session_state.get("ai_postmortem_is_custom"))
+    if is_custom and session_state.get("ai_postmortem_query_scrub") != scrub_int:
+        is_custom = False
+        session_state["ai_postmortem_is_custom"] = False
+        session_state["ai_postmortem_query"] = ""
+
+    cur_text = session_state.get("ai_postmortem", "")
+    cur_sig = session_state.get("ai_postmortem_sig")
+    if (not is_custom and cur_sig != signature) or not cur_text:
+        cur_text = fetcher(scrub_minutes=scrub_int)
+        session_state["ai_postmortem"] = cur_text
+        session_state["ai_postmortem_sig"] = signature
+    return cur_text
+
+
 def _render_fragment():
     # Enhanced CSS for better UI
     st.markdown("""
@@ -516,13 +545,39 @@ def _render_fragment():
                 </div>
             """)
 
-            # Initialize AI postmortem on first load only
-            if "ai_postmortem" not in st.session_state:
-                st.session_state["ai_postmortem"] = ""
-
-            if not st.session_state["ai_postmortem"]:
+            summary_sig = (
+                int(scrub_val),
+                int(buffer_stat.get("row_count", 0)),
+                str(buffer_stat.get("span_str", "")),
+                int(incident_stat.get("incident_count", 0)),
+                str(hb.get("last_beat", "")),
+                len(event_chain or []),
+            )
+            if (
+                "ai_postmortem" not in st.session_state
+                or (
+                    not st.session_state.get("ai_postmortem_is_custom")
+                    and st.session_state.get("ai_postmortem_sig") != summary_sig
+                )
+                or (
+                    st.session_state.get("ai_postmortem_is_custom")
+                    and st.session_state.get("ai_postmortem_query_scrub") != int(scrub_val)
+                )
+            ):
                 with st.spinner("Analyzing telemetry..."):
-                    st.session_state["ai_postmortem"] = dp.get_ai_post_mortem(scrub_minutes=scrub_val)
+                    sync_ai_postmortem_state(
+                        st.session_state,
+                        dp.get_ai_post_mortem,
+                        scrub_val=int(scrub_val),
+                        signature=summary_sig,
+                    )
+            else:
+                sync_ai_postmortem_state(
+                    st.session_state,
+                    dp.get_ai_post_mortem,
+                    scrub_val=int(scrub_val),
+                    signature=summary_sig,
+                )
 
             # Always display the current AI response from session state
             formatted_html = dp.format_ai_response_to_html(st.session_state["ai_postmortem"])
@@ -536,6 +591,10 @@ def _render_fragment():
             def _run_ai_query(query_text):
                 with st.spinner("Querying AI..."):
                     st.session_state["ai_postmortem"] = dp.get_ai_post_mortem(query_text, scrub_minutes=scrub_val)
+                    st.session_state["ai_postmortem_is_custom"] = True
+                    st.session_state["ai_postmortem_query"] = query_text
+                    st.session_state["ai_postmortem_query_scrub"] = int(scrub_val)
+                    st.session_state["ai_postmortem_sig"] = summary_sig
 
             # Query input with synthesize button
             with st.form("bb_ai_query_form", border=False):

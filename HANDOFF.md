@@ -2,12 +2,12 @@
 
 > **Handoff Rule:** Read this file **first** at the start of every run on `CogniOS-revamped`, verify live state (`git status --short`, `gh pr list`, `jules tasks list`), and update every section below before finishing the run. Only record directly observed commits, file paths, PR/task states, and post-edit test/benchmark results.
 >
-> **Last Updated:** `2026-12-09 17:32 IST` (completed `Phase R1` (`R1.1`–`R1.7`): finalized `nl_query.py` & `llm_layer.py` hardening; starting `Phase R2.1`)
+> **Last Updated:** `2026-12-09 17:40 IST` (completed `R2.1`–`R2.2`: fixed stale BlackBox `ai_postmortem` & cold-start `46.5σ` Z-score cliffs in Rust+Python; moving to `R2.3`)
 
 ## 1. Project Overview
 * **Goal:** Stabilize, simplify, and maintain **CogniOS** (`NikhByte/CogniOS-revamped`) following [RECOVERY_PLAN.md](RECOVERY_PLAN.md) cleanly across **Codex** and **Antigravity** sessions, keeping PR #1–#15 Rust migrations (`rust/focusos_kernel`) green while fixing host safety, calibration, and UI truthfulness before picking up parked ambitious items.
 * **Tech Stack:** Python `>=3.11` (runtime venv `.venv` on Python 3.14), Rust + PyO3 (`maturin`, `abi3-py310` crate `rust/focusos_kernel`), SQLite (WAL mode), NumPy, Pandas, `scikit-learn==1.9.1`, `xgboost==3.4.1`, `joblib==1.6.0`, Streamlit, Plotly, PySide6, Groq (`groq`) & Gemini (`google-genai`), `/proc` + `/sys` + PSI Linux telemetry.
-* **Current Phase:** Executing [RECOVERY_PLAN.md](RECOVERY_PLAN.md) (`Phase R0` & `Phase R1` **done**; next **`R2.1`** — fix stale `ai_postmortem` caching in BlackBox view).
+* **Current Phase:** Executing [RECOVERY_PLAN.md](RECOVERY_PLAN.md) (`Phase R0`, `Phase R1`, `R2.1`–`R2.2` **done**; next **`R2.3`** — reconcile `System Overview` Process Table row count & header).
 
 ## 2. Completed Work (Done)
 * **PRs #1, #3–#11 & Direct Rust Migrations (`d8500c3`..`8c08d4d`, `aabe057`):**
@@ -47,6 +47,10 @@
   * Shared `_apply_override_mapping()` in `config.py` syncing `os.environ` & clearing dashboard caches on reload, wired dynamic `BLACKBOX_*_CRITICAL` thresholds into `notifier.py`, unfroze default `GROQ_MODEL` parameters in `blackbox/nl_query.py` + `os_doctor/llm_layer.py`, and replaced static `@st.fragment(run_every=1|2)` across all 4 `dashboard/views/*.py` with `dp.render_live_fragment()` honoring `AUTO_REFRESH` (`test_09` in `tests/test_os_doctor_llm_layer.py`).
 * **Completed `R1.7` (`ff0c7d25` NL Query & LLM Payload Guards — Phase `R1` Complete):**
   * Fixed `blackbox/nl_query.py` (`_compile_on_topic_regex`, expanded domain terms, unified `_GENERAL_QUESTION_RE`, thread-safe concise `_chat_history`), added expiry-pruned cooldown cache & strict dict/float validation across `os_doctor/llm_layer.py`, and added `test_10` in `tests/test_os_doctor_llm_layer.py`.
+* **Completed `R2.1` (BlackBox `ai_postmortem` Live Sync on `main`):**
+  * Added `sync_ai_postmortem_state()` in `dashboard/views/blackbox_view.py` + `reload_config_overrides_if_changed()` in `get_ai_post_mortem()`, keeping executive summary counts synced with `Replay & Baselines` and resetting custom Q&A when scrub changes (`test_10` in `tests/test_blackbox_numpy_ttl_unification.py`).
+* **Completed `R2.2` (BlackBox Cold-Start `46.5σ` Smoothing on `main`):**
+  * Synchronized `n < 120` warmup std smoothing across `blackbox/replay.py` and `rust/focusos_kernel/src/lib.rs` (`bb_compute_baseline`), preventing false `memory_growth` cliffs while retaining exact `1e-6` steady-state parity for `n >= 120` (`test_blackbox_parity.py:test_04` + Cargo `test_blackbox_warmup_baseline_smoothing`).
 * **Audited Remaining `P2 | impact=MEDIUM` Candidates on `main`:**
   * `9636c8c5` (BlackBox Rust/TTL caching) and `443e6326` (JSON vocab/Rust scoring/`inplace_predict`) are largely already implemented.
   * `e064841f` / `32e73be3` (in-memory daemon ring buffers serving live FocusOS `predict_live_workload()` and OS Doctor `flag_anomaly()` windows in `cognios_as_daemon.py` without steady-state SQLite `SELECT`s) remain as the follow-up `P2` target once `86534f1d` merges.
@@ -56,14 +60,14 @@
   * Prior to merging any Stitch PR, review full diff + test locally; comment in natural language as `@NikhByte` if ambiguous, fix minor issues directly, and always explain changes to the user before merging.
 
 ## 3. Current State & Blockers
-* **Working (`main` @ `3389c03` + `R1.7`, `.venv` rebuilt):**
-  * `RUSTFLAGS="-D warnings" cargo test --manifest-path rust/focusos_kernel/Cargo.toml`: **`14 passed; 0 failed`** (`0` warnings).
+* **Working (`main` @ `3c60425` + `R2.1`–`R2.2`, `.venv` rebuilt):**
+  * `RUSTFLAGS="-D warnings" cargo test --manifest-path rust/focusos_kernel/Cargo.toml`: **`15 passed; 0 failed`** (`0` warnings).
   * `maturin develop --release`: **`0` compiler warnings** (`focusos-kernel-0.1.0`).
-  * `.venv/bin/pytest -q`: **`121 passed, 1 warning in 28.27s`** (external `google/genai/types.py:42` `DeprecationWarning` only).
-  * `.venv/bin/python -W default::ResourceWarning -m unittest discover -s tests -q`: **`Ran 115 tests in 26.172s`, `OK`** (`R1.1`; full pytest `121 passed` after `R1.7`).
+  * `.venv/bin/pytest -q`: **`123 passed, 1 warning in 28.38s`** (external `google/genai/types.py:42` `DeprecationWarning` only).
+  * `.venv/bin/python -W default::ResourceWarning -m unittest discover -s tests -q`: **`Ran 115 tests in 26.172s`, `OK`** (`R1.1`; full pytest `123 passed` after `R2.2`).
   * `./start.sh --profile-overhead`: exited cleanly with `0` warnings (`models_loaded: 4`).
 * **Active / In-Progress:**
-  * `0` open GitHub PRs; executing `RECOVERY_PLAN.md` sequentially (`Phase R0` & `Phase R1` done; moving to **`R2.1`**).
+  * `0` open GitHub PRs; executing `RECOVERY_PLAN.md` sequentially (`Phase R0`, `Phase R1`, `R2.1`–`R2.2` done; moving to **`R2.3`**).
 * **Constraints / Gotchas:**
   * `tests/test_code_health.py` forbids SQLite connections, network calls, and `sklearn.fit()` at module import time in non-test `.py` files, and requires all non-test `.py` modules to remain reachable from the 6 `ENTRYPOINTS` (`main.py`, `cognios_as_daemon.py`, `dashboard/app.py`, `os_doctor/os_doctor_db.py`, `os_doctor/i_forest_train.py`, `focusos/models/classifier.py`).
   * Pruned heavy packages (`sqlalchemy`, `matplotlib`, `seaborn`, `umap`) must remain absent (enforced in `.github/workflows/code-health.yml`).
