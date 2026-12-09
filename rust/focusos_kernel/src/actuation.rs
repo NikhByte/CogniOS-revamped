@@ -1,6 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "linux")]
+use std::ffi::CStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::sync::{Arc, Condvar, Mutex};
+use std::sync::RwLock;
 
 use once_cell::sync::Lazy;
 use pyo3::prelude::*;
@@ -13,6 +18,17 @@ use crate::proc_scanner::{
 use crate::{is_protected_internal, match_bucket_internal};
 
 static LIVE_PROC_BOOT_TIME: Lazy<f64> = Lazy::new(|| read_boot_time_sec(Path::new("/proc")));
+
+#[derive(Clone)]
+struct CachedProcMeta {
+    raw_comm: String,
+    resolved_name: String,
+    is_protected: bool,
+    matched_bucket: Option<&'static str>,
+}
+
+static LIVE_PROC_META_CACHE: Lazy<RwLock<HashMap<(i32, u64), CachedProcMeta>>> =
+    Lazy::new(|| RwLock::new(HashMap::with_capacity(512)));
 
 #[inline]
 fn get_boot_time_sec(proc_root: &Path) -> f64 {
@@ -290,27 +306,260 @@ fn read_pid_stat_reused(
     res
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn read_pid_stat(proc_root: &Path, pid: i32, scratch: &mut Vec<u8>) -> Option<ProcStatFields> {
     let mut path_buf = proc_root.to_path_buf();
     read_pid_stat_reused(&mut path_buf, pid, scratch)
 }
 
-#[cfg(unix)]
-fn is_live_proc_dir_owned_by_root(path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    fs::metadata(path).map(|m| m.uid() == 0).unwrap_or(false)
+#[cfg(target_os = "linux")]
+#[inline]
+fn build_rel_proc_cpath<'a>(pid: i32, suffix: Option<&[u8]>, out: &'a mut [u8; 48]) -> &'a CStr {
+    let mut dig = [0u8; 16];
+    let pid_bytes = format_pid_stack(pid, &mut dig).as_bytes();
+    out[..pid_bytes.len()].copy_from_slice(pid_bytes);
+    let mut pos = pid_bytes.len();
+    if let Some(suf) = suffix {
+        out[pos] = b'/';
+        pos += 1;
+        let copy_len = suf.len().min(out.len() - pos - 1);
+        out[pos..pos + copy_len].copy_from_slice(&suf[..copy_len]);
+        pos += copy_len;
+    }
+    out[pos] = 0;
+    // SAFETY: valid ASCII bytes ending in single NUL terminator
+    unsafe { CStr::from_bytes_with_nul_unchecked(&out[..=pos]) }
 }
 
-#[cfg(not(unix))]
-fn is_live_proc_dir_owned_by_root(_path: &Path) -> bool {
-    false
+#[cfg(target_os = "linux")]
+#[inline]
+fn read_proc_at_stack<'a>(
+    proc_fd: libc::c_int,
+    rel_cstr: &CStr,
+    buf: &'a mut [u8; 2048],
+) -> Option<&'a [u8]> {
+    let fd = unsafe { libc::openat(proc_fd, rel_cstr.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    let mut total = 0usize;
+    while total < buf.len() {
+        let n = unsafe {
+            libc::read(
+                fd,
+                buf.as_mut_ptr().add(total) as *mut libc::c_void,
+                buf.len() - total,
+            )
+        };
+        if n > 0 {
+            total += n as usize;
+            // /proc/<pid>/stat and small /proc/<pid>/cmdline fit comfortably in 2048 bytes in 1 read
+            if total < buf.len() {
+                break;
+            }
+        } else if n == 0 {
+            break;
+        } else {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == libc::EINTR {
+                continue;
+            }
+            unsafe { libc::close(fd) };
+            return None;
+        }
+    }
+    unsafe { libc::close(fd) };
+    Some(&buf[..total])
+}
+
+#[cfg(target_os = "linux")]
+struct BorrowedStat<'a> {
+    comm: &'a str,
+    state_char: char,
+    ppid: i64,
+    nice: i64,
+    starttime_ticks: u64,
+    rss_pages: i64,
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn parse_pid_stat_borrowed(s: &str) -> Option<BorrowedStat<'_>> {
+    let lparen = s.find('(')?;
+    let rparen = s.rfind(") ")?;
+    if rparen <= lparen {
+        return None;
+    }
+    let comm = &s[lparen + 1..rparen];
+    let after = &s[rparen + 2..];
+    let mut it = after.split_ascii_whitespace();
+    let state_char = it.next()?.chars().next().unwrap_or('S');
+    let ppid = it.next()?.parse::<i64>().unwrap_or(0);
+    // Advance past fields 5..=18 (14 tokens) to reach nice (field 19)
+    for _ in 0..14 {
+        it.next()?;
+    }
+    let nice = it.next()?.parse::<i64>().unwrap_or(0);
+    // Advance past fields 20, 21 to reach starttime (field 22)
+    it.next()?;
+    it.next()?;
+    let starttime_ticks = it.next()?.parse::<u64>().ok()?;
+    // Advance past vsize (field 23) to rss (field 24)
+    it.next()?;
+    let rss_pages = it.next().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+
+    Some(BorrowedStat {
+        comm,
+        state_char,
+        ppid,
+        nice,
+        starttime_ticks,
+        rss_pages,
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn resolve_proc_name_at(proc_fd: libc::c_int, pid: i32, comm: &str, buf: &mut [u8; 2048]) -> String {
+    if comm.len() < 15 {
+        return comm.to_string();
+    }
+    let mut cbuf = [0u8; 48];
+    let cpath = build_rel_proc_cpath(pid, Some(b"cmdline"), &mut cbuf);
+    let Some(raw) = read_proc_at_stack(proc_fd, cpath, buf) else {
+        return comm.to_string();
+    };
+    if raw.is_empty() {
+        return comm.to_string();
+    }
+    let first_arg = raw.split(|&b| b == 0).next().unwrap_or(&[]);
+    if first_arg.is_empty() {
+        return comm.to_string();
+    }
+    let arg_str = String::from_utf8_lossy(first_arg);
+    let base = match arg_str.rsplit_once('/') {
+        Some((_, b)) if !b.is_empty() => b,
+        _ => arg_str.as_ref(),
+    };
+    if base.starts_with(comm) {
+        base.to_string()
+    } else {
+        comm.to_string()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn discover_real_proc_chunk(
+    proc_fd: libc::c_int,
+    pids: &[i32],
+    workload: &str,
+    webrtc_browser_call: bool,
+    target_pids: &HashSet<i32>,
+    need_bg: bool,
+    cache_snapshot: &HashMap<(i32, u64), CachedProcMeta>,
+) -> (Vec<DiscoveredCandidate>, Vec<DiscoveredCandidate>, Vec<((i32, u64), CachedProcMeta)>) {
+    let mut target_candidates = Vec::new();
+    let mut bg_candidates = if need_bg {
+        Vec::with_capacity(pids.len())
+    } else {
+        Vec::new()
+    };
+    let mut new_cache_entries: Vec<((i32, u64), CachedProcMeta)> = Vec::new();
+    let mut stat_buf = [0u8; 2048];
+    let mut cmd_buf = [0u8; 2048];
+    let mut cbuf = [0u8; 48];
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+
+    for &pid in pids {
+        let dir_cstr = build_rel_proc_cpath(pid, None, &mut cbuf);
+        let rc = unsafe { libc::fstatat(proc_fd, dir_cstr.as_ptr(), &mut st, 0) };
+        if rc != 0 || st.st_uid == 0 {
+            continue;
+        }
+
+        let stat_cstr = build_rel_proc_cpath(pid, Some(b"stat"), &mut cbuf);
+        let Some(bytes) = read_proc_at_stack(proc_fd, stat_cstr, &mut stat_buf) else {
+            continue;
+        };
+        let Ok(s) = std::str::from_utf8(bytes) else {
+            continue;
+        };
+        let Some(stat) = parse_pid_stat_borrowed(s) else {
+            continue;
+        };
+
+        if stat.state_char == 'Z' {
+            continue;
+        }
+
+        let cache_key = (pid, stat.starttime_ticks);
+        let (cached_ref, fresh_tuple) = match cache_snapshot.get(&cache_key) {
+            Some(cached) if cached.raw_comm == stat.comm => (Some(cached), None),
+            _ => {
+                let resolved = if stat.comm.len() < 15 || ((pid == 2 || stat.ppid == 2) && stat.rss_pages == 0) {
+                    stat.comm.to_string()
+                } else {
+                    resolve_proc_name_at(proc_fd, pid, stat.comm, &mut cmd_buf)
+                };
+                let prot = is_protected_internal(&resolved);
+                let bucket = if prot { None } else { match_bucket_internal(&resolved) };
+                new_cache_entries.push((
+                    cache_key,
+                    CachedProcMeta {
+                        raw_comm: stat.comm.to_string(),
+                        resolved_name: resolved.clone(),
+                        is_protected: prot,
+                        matched_bucket: bucket,
+                    },
+                ));
+                (None, Some((resolved, prot, bucket)))
+            }
+        };
+
+        let (is_prot, matched_bucket) = if let Some(c) = cached_ref {
+            (c.is_protected, c.matched_bucket)
+        } else {
+            let Some((_, prot, bucket)) = fresh_tuple.as_ref() else {
+                continue;
+            };
+            (*prot, *bucket)
+        };
+
+        if is_prot {
+            continue;
+        }
+
+        let is_target = target_pids.contains(&pid) || matched_bucket == Some(workload);
+        if !is_target && (!need_bg || (webrtc_browser_call && matched_bucket == Some("BROWSING"))) {
+            continue;
+        }
+
+        let name = if let Some(c) = cached_ref {
+            c.resolved_name.clone()
+        } else {
+            fresh_tuple.map(|(n, _, _)| n).unwrap_or_default()
+        };
+
+        let cand = DiscoveredCandidate {
+            pid,
+            name,
+            starttime_ticks: stat.starttime_ticks,
+            nice: stat.nice,
+        };
+
+        if is_target {
+            target_candidates.push(cand);
+        } else {
+            bg_candidates.push(cand);
+        }
+    }
+
+    (target_candidates, bg_candidates, new_cache_entries)
 }
 
 fn discover_candidates_chunk(
     proc_root: &Path,
     pids: &[(i32, String)],
-    is_real_proc: bool,
     workload: &str,
     webrtc_browser_call: bool,
     target_pids: &HashSet<i32>,
@@ -322,12 +571,6 @@ fn discover_candidates_chunk(
 
     for (pid, name_str) in pids {
         path_buf.push(name_str);
-
-        // Fast-path on real /proc: skip root-owned PIDs (~60-70% of host processes) with a single stat()
-        if is_real_proc && is_live_proc_dir_owned_by_root(&path_buf) {
-            path_buf.pop();
-            continue;
-        }
 
         path_buf.push("stat");
         let stat_opt = read_proc_into(&path_buf, &mut scratch).and_then(|bytes| {
@@ -402,18 +645,289 @@ fn discover_candidates_chunk(
     (target_candidates, bg_candidates)
 }
 
+#[cfg(target_os = "linux")]
+type RealProcPart = (
+    Vec<DiscoveredCandidate>,
+    Vec<DiscoveredCandidate>,
+    Vec<((i32, u64), CachedProcMeta)>,
+);
+
+#[cfg(target_os = "linux")]
+struct RealProcJob {
+    proc_fd: libc::c_int,
+    pids: Vec<i32>,
+    workload: String,
+    webrtc_browser_call: bool,
+    target_pids: HashSet<i32>,
+    need_bg: bool,
+    ranges: Vec<(usize, usize)>,
+}
+
+#[cfg(target_os = "linux")]
+struct RealProcPoolState {
+    generation: u64,
+    job: Option<Arc<RealProcJob>>,
+    worker_results: Vec<Option<RealProcPart>>,
+    done_workers: usize,
+}
+
+#[cfg(target_os = "linux")]
+struct RealProcPool {
+    dispatch_lock: Mutex<()>,
+    num_bg_workers: usize,
+    shared: Arc<(Mutex<RealProcPoolState>, Condvar, Condvar)>,
+}
+
+#[cfg(target_os = "linux")]
+static REAL_PROC_POOL: Lazy<RealProcPool> = Lazy::new(|| {
+    let max_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(4, 8);
+    let num_bg = max_threads - 1;
+    let shared = Arc::new((
+        Mutex::new(RealProcPoolState {
+            generation: 0,
+            job: None,
+            worker_results: (0..num_bg).map(|_| None).collect(),
+            done_workers: 0,
+        }),
+        Condvar::new(),
+        Condvar::new(),
+    ));
+    for worker_idx in 0..num_bg {
+        let shared_w = Arc::clone(&shared);
+        let _ = std::thread::Builder::new()
+            .name(format!("focusos-act-{}", worker_idx))
+            .spawn(move || {
+                let (lock, work_cv, done_cv) = &*shared_w;
+                let mut seen_gen = 0u64;
+                loop {
+                    let job = {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.generation == seen_gen {
+                            guard = work_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        seen_gen = guard.generation;
+                        guard.job.clone()
+                    };
+
+                    let res = if let Some(j) = job {
+                        let (start, end) = j.ranges.get(worker_idx).copied().unwrap_or((0, 0));
+                        if start < end {
+                            let cache_guard =
+                                LIVE_PROC_META_CACHE.read().unwrap_or_else(|e| e.into_inner());
+                            discover_real_proc_chunk(
+                                j.proc_fd,
+                                &j.pids[start..end],
+                                &j.workload,
+                                j.webrtc_browser_call,
+                                &j.target_pids,
+                                j.need_bg,
+                                &cache_guard,
+                            )
+                        } else {
+                            (Vec::new(), Vec::new(), Vec::new())
+                        }
+                    } else {
+                        (Vec::new(), Vec::new(), Vec::new())
+                    };
+
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.worker_results[worker_idx] = Some(res);
+                    guard.done_workers += 1;
+                    if guard.done_workers >= num_bg {
+                        done_cv.notify_one();
+                    }
+                }
+            });
+    }
+    RealProcPool {
+        dispatch_lock: Mutex::new(()),
+        num_bg_workers: num_bg,
+        shared,
+    }
+});
+
 /// Discovers non-protected, non-root target and background process candidates from `proc_root`.
 pub(crate) fn discover_candidates_core(
     proc_root: &Path,
     workload: &str,
     target_pids: &HashSet<i32>,
+    need_bg: bool,
 ) -> (Vec<DiscoveredCandidate>, Vec<DiscoveredCandidate>) {
+    let is_real_proc = proc_root == Path::new("/proc");
+    let webrtc_browser_call = workload == "VIDEO_CALL" && !target_pids.is_empty();
+
+    #[cfg(target_os = "linux")]
+    if is_real_proc {
+        let mut pids: Vec<i32> = Vec::with_capacity(512);
+        let dir_ptr = unsafe { libc::opendir(b"/proc\0".as_ptr() as *const libc::c_char) };
+        if dir_ptr.is_null() {
+            return (Vec::new(), Vec::new());
+        }
+        let proc_fd = unsafe { libc::dirfd(dir_ptr) };
+        loop {
+            let ent = unsafe { libc::readdir(dir_ptr) };
+            if ent.is_null() {
+                break;
+            }
+            let d_name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
+            if d_name.is_empty() || !d_name.iter().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if let Some(pid_u64) = parse_u64_ascii(d_name) {
+                let pid = pid_u64 as i32;
+                if pid >= 10 {
+                    pids.push(pid);
+                }
+            }
+        }
+
+        let (target_candidates, bg_candidates, cache_updates) = if pids.len() < 128 {
+            let cache_guard = LIVE_PROC_META_CACHE.read().unwrap_or_else(|e| e.into_inner());
+            discover_real_proc_chunk(
+                proc_fd,
+                &pids,
+                workload,
+                webrtc_browser_call,
+                target_pids,
+                need_bg,
+                &cache_guard,
+            )
+        } else if let Ok(_busy) = REAL_PROC_POOL.dispatch_lock.try_lock() {
+            let total_workers = REAL_PROC_POOL.num_bg_workers + 1;
+            let n_pids = pids.len();
+            let chunk_size = n_pids.div_ceil(total_workers);
+            let caller_end = chunk_size.min(n_pids);
+            let mut ranges = Vec::with_capacity(REAL_PROC_POOL.num_bg_workers);
+            let mut pos = caller_end;
+            for _ in 0..REAL_PROC_POOL.num_bg_workers {
+                let end = (pos + chunk_size).min(n_pids);
+                ranges.push((pos, end));
+                pos = end;
+            }
+
+            let job = Arc::new(RealProcJob {
+                proc_fd,
+                pids,
+                workload: workload.to_string(),
+                webrtc_browser_call,
+                target_pids: target_pids.clone(),
+                need_bg,
+                ranges,
+            });
+            let (lock, work_cv, done_cv) = &*REAL_PROC_POOL.shared;
+            {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                for slot in &mut guard.worker_results {
+                    *slot = None;
+                }
+                guard.done_workers = 0;
+                guard.job = Some(Arc::clone(&job));
+                guard.generation += 1;
+                work_cv.notify_all();
+            }
+
+            let (mut target_acc, mut bg_acc, mut cache_acc) = {
+                let cache_guard = LIVE_PROC_META_CACHE.read().unwrap_or_else(|e| e.into_inner());
+                discover_real_proc_chunk(
+                    proc_fd,
+                    &job.pids[..caller_end],
+                    &job.workload,
+                    webrtc_browser_call,
+                    &job.target_pids,
+                    need_bg,
+                    &cache_guard,
+                )
+            };
+
+            let parts: Vec<Option<RealProcPart>> = {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while guard.done_workers < REAL_PROC_POOL.num_bg_workers {
+                    guard = done_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                guard.job = None;
+                guard.worker_results.iter_mut().map(|s| s.take()).collect()
+            };
+
+            for part_opt in parts {
+                if let Some((mut t, mut b, mut c)) = part_opt {
+                    target_acc.append(&mut t);
+                    bg_acc.append(&mut b);
+                    cache_acc.append(&mut c);
+                }
+            }
+            (target_acc, bg_acc, cache_acc)
+        } else {
+            let max_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 6);
+            let workers = if pids.len() >= 256 { max_threads } else { max_threads.min(4) };
+            let cache_guard = LIVE_PROC_META_CACHE.read().unwrap_or_else(|e| e.into_inner());
+            let chunk_size = pids.len().div_ceil(workers);
+            let chunks: Vec<&[i32]> = pids.chunks(chunk_size).collect();
+            let cache_ref: &HashMap<(i32, u64), CachedProcMeta> = &cache_guard;
+            let mut parts: Vec<RealProcPart> = Vec::with_capacity(chunks.len());
+
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(chunks.len().saturating_sub(1));
+                for chunk in &chunks[1..] {
+                    handles.push(s.spawn(move || {
+                        discover_real_proc_chunk(
+                            proc_fd,
+                            chunk,
+                            workload,
+                            webrtc_browser_call,
+                            target_pids,
+                            need_bg,
+                            cache_ref,
+                        )
+                    }));
+                }
+                parts.push(discover_real_proc_chunk(
+                    proc_fd,
+                    chunks[0],
+                    workload,
+                    webrtc_browser_call,
+                    target_pids,
+                    need_bg,
+                    cache_ref,
+                ));
+                for h in handles {
+                    parts.push(h.join().unwrap_or_default());
+                }
+            });
+
+            let mut target_acc = Vec::new();
+            let mut bg_acc = Vec::new();
+            let mut cache_acc = Vec::new();
+            for (mut t, mut b, mut c) in parts {
+                target_acc.append(&mut t);
+                bg_acc.append(&mut b);
+                cache_acc.append(&mut c);
+            }
+            (target_acc, bg_acc, cache_acc)
+        };
+        unsafe { libc::closedir(dir_ptr) };
+
+        if !cache_updates.is_empty() {
+            let mut write_guard = LIVE_PROC_META_CACHE.write().unwrap_or_else(|e| e.into_inner());
+            if write_guard.len() > 2048 {
+                write_guard.clear();
+            }
+            for (k, v) in cache_updates {
+                write_guard.insert(k, v);
+            }
+        }
+        return (target_candidates, bg_candidates);
+    }
+
+    let _ = is_real_proc;
     let Ok(entries) = fs::read_dir(proc_root) else {
         return (Vec::new(), Vec::new());
     };
-
-    let is_real_proc = proc_root == Path::new("/proc");
-    let webrtc_browser_call = workload == "VIDEO_CALL" && !target_pids.is_empty();
 
     let mut pids: Vec<(i32, String)> = Vec::with_capacity(256);
     for entry in entries.flatten() {
@@ -445,7 +959,6 @@ pub(crate) fn discover_candidates_core(
         return discover_candidates_chunk(
             proc_root,
             &pids,
-            is_real_proc,
             workload,
             webrtc_browser_call,
             target_pids,
@@ -464,7 +977,6 @@ pub(crate) fn discover_candidates_core(
                 discover_candidates_chunk(
                     proc_root,
                     chunk,
-                    is_real_proc,
                     workload,
                     webrtc_browser_call,
                     target_pids,
@@ -474,7 +986,6 @@ pub(crate) fn discover_candidates_core(
         parts.push(discover_candidates_chunk(
             proc_root,
             chunks[0],
-            is_real_proc,
             workload,
             webrtc_browser_call,
             target_pids,
@@ -516,7 +1027,8 @@ fn apply_policy_batch_core(
     };
     let boot_time = get_boot_time_sec(proc_root);
 
-    let (target_candidates, bg_candidates) = discover_candidates_core(proc_root, workload, target_pids);
+    let (target_candidates, bg_candidates) =
+        discover_candidates_core(proc_root, workload, target_pids, bg_nice != 0);
 
     let mut actions_log: Vec<ActionRecord> = Vec::with_capacity(target_candidates.len() + bg_candidates.len());
     let mut newly_saved: Vec<SavedOriginalEntry> = Vec::new();
@@ -810,7 +1322,7 @@ pub fn discover_policy_candidates_rs(
     let target_set: HashSet<i32> = target_pids.into_iter().collect();
 
     let (targets, bgs) = py.allow_threads(|| {
-        discover_candidates_core(&root_path, &workload_owned, &target_set)
+        discover_candidates_core(&root_path, &workload_owned, &target_set, true)
     });
 
     let py_targets = PyList::empty(py);
@@ -1050,7 +1562,7 @@ mod tests {
         write_fake_proc(&root, 202, "bg_indexer", 'S', 0, 502, 1000, None);
 
         let targets_in: HashSet<i32> = [200].into_iter().collect();
-        let (targets, bgs) = discover_candidates_core(&root, "VIDEO_CALL", &targets_in);
+        let (targets, bgs) = discover_candidates_core(&root, "VIDEO_CALL", &targets_in, true);
 
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].pid, 200);

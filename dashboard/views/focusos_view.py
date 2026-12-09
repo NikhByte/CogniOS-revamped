@@ -1,5 +1,6 @@
 """FocusOS Resource Engine Dashboard View matching Stitch design specs."""
 
+import contextlib
 import os
 import re
 import json
@@ -347,9 +348,8 @@ def render():
             if st.button("⚡ Apply Optimization Policy Now", width="stretch", key="focus_btn_opt"):
                 try:
                     from focusos.optimisation import apply_policy
-                    conn = sqlite3.connect(DB_PATH, timeout=5.0)
-                    actions = apply_policy(policy_info, state or {}, conn=conn)
-                    conn.close()
+                    with contextlib.closing(sqlite3.connect(DB_PATH, timeout=5.0)) as conn:
+                        actions = apply_policy(policy_info, state or {}, conn=conn)
                     if actions:
                         st.success(f"Applied FocusOS optimization policy for {current_workload} to {len(actions)} process(es)!")
                         try:
@@ -366,9 +366,8 @@ def render():
             if st.button("↺ Restore Default Priorities", width="stretch", key="focus_btn_restore"):
                 try:
                     from focusos.optimisation import restore_workload_state
-                    conn = sqlite3.connect(DB_PATH, timeout=5.0)
-                    restored = restore_workload_state(conn=conn)
-                    conn.close()
+                    with contextlib.closing(sqlite3.connect(DB_PATH, timeout=5.0)) as conn:
+                        restored = restore_workload_state(conn=conn)
                     if restored > 0:
                         st.success(f"Restored {restored} process(es) to default scheduling priorities!")
                         try:

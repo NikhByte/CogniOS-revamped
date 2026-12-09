@@ -17,6 +17,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -86,17 +87,33 @@ class TestRustActuationAndRollback(unittest.TestCase):
             _write_fake_pid(tmpdir, pid=101, comm="cognios-daemon", uid=1000)
             _write_fake_pid(tmpdir, pid=102, comm="systemd", uid=1000)
             _write_fake_pid(tmpdir, pid=103, comm="worker_zombie", state="Z", uid=1000)
+            # Truncated 15-char comm resolved via /proc/<pid>/cmdline into CODING
+            _write_fake_pid(
+                tmpdir,
+                pid=104,
+                comm="jetbrains-pycha",
+                state="S",
+                uid=1000,
+                starttime=450,
+                cmdline="/opt/pycharm/bin/jetbrains-pycharm",
+            )
             _write_fake_pid(tmpdir, pid=200, comm="google-chrome", state="R", uid=1000, starttime=500)
             _write_fake_pid(tmpdir, pid=201, comm="google-chrome", state="S", uid=1000, starttime=501)
             _write_fake_pid(tmpdir, pid=202, comm="bg_worker", state="S", uid=1000, starttime=502)
+            # Background process already at nice=3 must be skipped when bg_nice=3
+            _write_fake_pid(tmpdir, pid=203, comm="bg_depressed", state="S", nice=3, uid=1000, starttime=503)
 
             targets, bgs = rk.discover_policy_candidates_rs("VIDEO_CALL", [200], tmpdir)
             self.assertEqual([t["pid"] for t in targets], [200])
-            self.assertEqual([b["pid"] for b in bgs], [202])
+            self.assertEqual(sorted(b["pid"] for b in bgs), [104, 202, 203])
+
+            targets_coding, bgs_coding = rk.discover_policy_candidates_rs("CODING", [], tmpdir)
+            self.assertEqual([t["pid"] for t in targets_coding], [104])
+            self.assertEqual(sorted(b["pid"] for b in bgs_coding), [200, 201, 202, 203])
 
             # Under dry_run=True, apply_policy_batch_rs classifies and enforces RLIMIT_NICE guard
             actions_denied, saved_denied = rk.apply_policy_batch_rs(
-                "CODING",
+                "TEST_NONE",
                 -5,
                 3,
                 False,
@@ -113,7 +130,7 @@ class TestRustActuationAndRollback(unittest.TestCase):
             self.assertEqual(actions_denied, [])
             self.assertEqual(saved_denied, [])
 
-            # With has_cap_sys_nice=True and bg_nice=3, background candidates are actuated cleanly
+            # With has_cap_sys_nice=True and bg_nice=3, pid=203 (old_nice=3 >= bg_nice) is skipped
             actions_ok, saved_ok = rk.apply_policy_batch_rs(
                 "CODING",
                 0,
@@ -135,22 +152,27 @@ class TestRustActuationAndRollback(unittest.TestCase):
         # Live host parity: spawned non-root child process appears identically in Rust and Python discovery
         child = subprocess.Popen(["sleep", "5"])
         try:
-            rs_targets, rs_bgs = rk.discover_policy_candidates_rs("CODING", [child.pid], "/proc")
-            self.assertIn(child.pid, {t["pid"] for t in rs_targets})
+            rs_targets, _rs_bgs = rk.discover_policy_candidates_rs("TEST_TARGET", [child.pid], "/proc")
+            self.assertEqual([t["pid"] for t in rs_targets], [child.pid])
             self.assertFalse(optimisation.is_protected(psutil.Process(child.pid)))
         finally:
             child.terminate()
             child.wait(timeout=5)
 
     def test_02_live_child_actuation_affinity_gating_and_rollback(self):
-        """Rust apply_policy_batch_rs + restore_batch_rs mutate and restore live child processes safely."""
-        rk = get_rust_kernel()
+        """Rust optimisation.apply_policy() + restore_workload_state() actuate and restore child processes cleanly."""
+        self.assertTrue(optimisation._can_use_rust_actuation())
+        self.assertTrue(process_state._can_use_rust_rollback())
+
         child = subprocess.Popen(["sleep", "10"])
+        proc = psutil.Process(child.pid)
+        orig_aff = list(proc.cpu_affinity())
         try:
-            proc = psutil.Process(child.pid)
             orig_nice = proc.nice()
-            orig_aff = list(proc.cpu_affinity())
             self.assertGreaterEqual(len(orig_aff), 1)
+            total_cores = os.cpu_count() or 4
+            p_cores, _e_cores = optimisation.get_cores()
+            expected_fg_cores = p_cores if p_cores else [c for c in range(total_cores) if c % 2 == 0] or [0]
             pin_cores = [orig_aff[0]]
 
             with tempfile.TemporaryDirectory() as tmpdir:
@@ -158,58 +180,67 @@ class TestRustActuationAndRollback(unittest.TestCase):
                 conn = db.create_connection(opt_db)
                 db.init_optimization_events_table(conn)
                 try:
-                    # Actuate child via Rust batch API with affinity_pin=True and target_nice=4 (always permitted)
-                    actions, saved = rk.apply_policy_batch_rs(
-                        "CODING",
-                        4,
-                        0,
-                        True,
-                        pin_cores,
-                        [],
-                        True,
-                        [child.pid],
-                        [],
-                        False,
-                        optimisation._CLK_TCK,
-                        "/proc",
-                        False,
-                    )
-                    child_actions = [a for a in actions if a["pid"] == child.pid]
-                    self.assertEqual(len(child_actions), 1)
-                    self.assertTrue(child_actions[0]["success"])
-                    self.assertEqual(proc.nice(), 4)
-                    self.assertEqual(proc.cpu_affinity(), pin_cores)
-
-                    child_saved = [s for s in saved if s["pid"] == child.pid]
-                    self.assertEqual(len(child_saved), 1)
-                    self.assertEqual(child_saved[0]["original_nice"], orig_nice)
-                    self.assertEqual(child_saved[0]["original_affinity"], orig_aff)
-                    self.assertIsInstance(child_saved[0]["original_ionice"], list)
-                    self.assertEqual(len(child_saved[0]["original_ionice"]), 2)
-
-                    # Persist via process_state.save_originals_batch & verify JSON [ioclass, value]
                     with patch.object(config, "DB_PATH", opt_db):
                         process_state.clear_registry(db_path=opt_db)
+
+                        policy = {
+                            "workload": "TEST_TARGET",
+                            "target_bucket_nice": 4,
+                            "background_nice": 0,
+                            "affinity_pin": True,
+                            "io_priority": "high",
+                        }
+                        # Exercise optimisation.apply_policy() Rust fast path end-to-end (isolated to child.pid)
+                        actions = optimisation.apply_policy(policy, {"target_pids": [child.pid]}, conn=conn)
+                        child_actions = [a for a in actions if a["pid"] == child.pid]
+                        self.assertEqual(len(child_actions), 1)
+                        self.assertTrue(child_actions[0]["success"])
+                        self.assertEqual(proc.nice(), 4)
+                        self.assertEqual(proc.cpu_affinity(), expected_fg_cores)
+
+                        self.assertTrue(process_state.is_tracked(child.pid, db_path=opt_db))
+                        saved_row = conn.execute(
+                            "SELECT original_nice, original_affinity, original_ionice FROM process_state_registry WHERE pid = ?",
+                            (child.pid,),
+                        ).fetchone()
+                        self.assertIsNotNone(saved_row)
+                        self.assertEqual(saved_row[0], orig_nice)
+                        self.assertEqual(json.loads(saved_row[1]), orig_aff)
+                        parsed_io = json.loads(saved_row[2])
+                        self.assertEqual(len(parsed_io), 2)
+
+                        opt_cnt = conn.execute(
+                            "SELECT COUNT(*) FROM optimization_events WHERE pid = ? AND action = 'nice' AND success = 1",
+                            (child.pid,),
+                        ).fetchone()[0]
+                        self.assertEqual(opt_cnt, 1)
+
+                        # Second apply_policy call must preserve initial baseline (not overwrite original_nice=orig_nice with 4)
+                        optimisation.apply_policy(policy, {"target_pids": [child.pid]}, conn=conn)
+                        saved_again = conn.execute(
+                            "SELECT original_nice FROM process_state_registry WHERE pid = ?",
+                            (child.pid,),
+                        ).fetchone()
+                        self.assertEqual(saved_again[0], orig_nice)
+                        self.assertEqual(process_state._registry[child.pid]["original_nice"], orig_nice)
+
+                        # Non-root AccessDenied check: cannot lower nice 4 -> 0, so record stays tracked while affinity restores
+                        if os.geteuid() != 0 and orig_nice < 4:
+                            denied_ok = process_state.restore_process(child.pid, db_path=opt_db)
+                            self.assertFalse(denied_ok)
+                            self.assertEqual(proc.cpu_affinity(), orig_aff)
+                            self.assertTrue(process_state.is_tracked(child.pid, db_path=opt_db))
+                            proc.cpu_affinity(pin_cores)
+
+                        # Set original_nice=4 so rollback tests full DB delete + optimization_events audit write
                         state_entry = {
-                            **child_saved[0],
-                            "original_nice": 4,  # keep nice=4 so non-root rollback verifies affinity/ionice restore
-                            "policy": "CODING",
-                            "timestamp": time.time(),
+                            **process_state._registry[child.pid],
+                            "original_nice": 4,
                         }
                         process_state._registry[child.pid] = state_entry
                         process_state.save_originals_batch([state_entry], db_path=opt_db)
 
-                        row = conn.execute(
-                            "SELECT original_ionice FROM process_state_registry WHERE pid = ?",
-                            (child.pid,),
-                        ).fetchone()
-                        self.assertIsNotNone(row)
-                        parsed_io = json.loads(row[0])
-                        self.assertEqual(len(parsed_io), 2)
-
-                        # Restore via Rust-backed process_state.restore_all
-                        self.assertTrue(process_state._can_use_rust_rollback())
-                        restored = process_state.restore_all(db_path=opt_db)
+                        restored = optimisation.restore_workload_state(conn)
                         self.assertEqual(restored, 1)
                         self.assertEqual(proc.cpu_affinity(), orig_aff)
                         self.assertFalse(process_state.is_tracked(child.pid, db_path=opt_db))
@@ -218,9 +249,18 @@ class TestRustActuationAndRollback(unittest.TestCase):
                             (child.pid,),
                         ).fetchone()[0]
                         self.assertEqual(remaining, 0)
+                        restore_evt_cnt = conn.execute(
+                            "SELECT COUNT(*) FROM optimization_events WHERE action = 'restore_all' AND success = 1",
+                        ).fetchone()[0]
+                        self.assertEqual(restore_evt_cnt, 1)
                 finally:
+                    process_state.clear_registry(db_path=opt_db)
                     conn.close()
         finally:
+            try:
+                proc.cpu_affinity(orig_aff)
+            except Exception:
+                pass
             child.terminate()
             child.wait(timeout=5)
 
@@ -310,27 +350,34 @@ class TestRustActuationAndRollback(unittest.TestCase):
         self.assertTrue(process_state._can_use_rust_rollback())
 
     def test_05_batch_actuation_and_rollback_latency_under_1_5ms(self):
-        """Rust batch actuation and rollback complete in <1.5 ms median latency."""
+        """Rust batch actuation and rollback complete in <1.5 ms median latency without mutating host processes."""
         rk = get_rust_kernel()
 
-        # 1. Live /proc batch actuation & rollback across real spawned child processes
+        # 1. Live /proc batch actuation & rollback across real spawned child processes (isolated TEST_TARGET workload)
         children = [subprocess.Popen(["sleep", "10"]) for _ in range(12)]
         try:
             child_pids = [c.pid for c in children]
             orig_aff = list(psutil.Process(child_pids[0]).cpu_affinity())
             pin_cores = [orig_aff[0]]
 
-            # Warmup
-            rk.apply_policy_batch_rs(
-                "CODING", 4, 0, True, pin_cores, [], False, child_pids, [], False, optimisation._CLK_TCK, "/proc", False
-            )
+            # Warmup worker pool, /proc dentry cache, and CPU turbo state
+            for _ in range(3):
+                _acts, warmup_saved = rk.apply_policy_batch_rs(
+                    "TEST_TARGET", 4, 0, True, pin_cores, [], False, child_pids, [], False, optimisation._CLK_TCK, "/proc", False
+                )
+                warmup_reqs = [
+                    (int(s["pid"]), float(s["create_time"]), int(s["starttime_ticks"]), 4, orig_aff, None)
+                    for s in warmup_saved
+                    if s["pid"] in child_pids
+                ]
+                rk.restore_batch_rs(warmup_reqs, optimisation._CLK_TCK, "/proc", False)
 
             live_act_ms = []
             live_rb_ms = []
             for _ in range(11):
                 t0 = time.perf_counter()
                 actions, saved = rk.apply_policy_batch_rs(
-                    "CODING", 4, 0, True, pin_cores, [], False, child_pids, [], False, optimisation._CLK_TCK, "/proc", False
+                    "TEST_TARGET", 4, 0, True, pin_cores, [], False, child_pids, [], False, optimisation._CLK_TCK, "/proc", False
                 )
                 live_act_ms.append((time.perf_counter() - t0) * 1000.0)
                 self.assertEqual(len([a for a in actions if a["pid"] in child_pids and a["success"]]), len(child_pids))
@@ -371,7 +418,7 @@ class TestRustActuationAndRollback(unittest.TestCase):
             for c in children:
                 c.wait(timeout=5)
 
-        # 2. Realistic synthetic 120-PID mix (80 root/protected + 40 user processes) on in-memory tmpfs
+        # 2. Realistic synthetic 120-PID mix + concurrent GIL-release verification on in-memory tmpfs
         tmp_base = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
         with tempfile.TemporaryDirectory(dir=tmp_base) as tmpdir:
             _init_fake_proc_root(tmpdir)
@@ -428,6 +475,36 @@ class TestRustActuationAndRollback(unittest.TestCase):
                 rb_times_ms.append((time.perf_counter() - t0) * 1000.0)
             self.assertEqual(len(res), 35)
             self.assertTrue(all(ok and rm for _, ok, rm in res))
+
+            # Concurrent Python thread + Rust worker calls verify GIL-released safety
+            errors: list[BaseException] = []
+            stop_tick = threading.Event()
+            ticks = [0]
+
+            def _py_counter():
+                while not stop_tick.is_set():
+                    ticks[0] += 1
+                    time.sleep(0.0005)
+
+            def _rust_worker():
+                try:
+                    for _ in range(10):
+                        rk.apply_policy_batch_rs(
+                            "CODING", 0, 3, False, [], [], False, [5000], [], True, 100.0, tmpdir, True
+                        )
+                        rk.restore_batch_rs(restore_entries, 100.0, tmpdir, True)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            t_py = threading.Thread(target=_py_counter)
+            t_rs = threading.Thread(target=_rust_worker)
+            t_py.start()
+            t_rs.start()
+            t_rs.join(timeout=5)
+            stop_tick.set()
+            t_py.join(timeout=5)
+            self.assertEqual(errors, [])
+            self.assertGreater(ticks[0], 0)
 
             act_med = statistics.median(act_times_ms)
             rb_med = statistics.median(rb_times_ms)
