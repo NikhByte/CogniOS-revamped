@@ -1,0 +1,157 @@
+# CogniOS Stabilization & Simplification Plan (`RECOVERY_PLAN.md`)
+
+> **Purpose:** Single source of truth for stabilizing, simplifying, and restoring `NikhByte/CogniOS-revamped` cleanly across **Codex** and **Antigravity** sessions. Work strictly top-to-bottom in small verified increments so pausing or switching tools at any moment never loses context or breaks `main`.
+
+---
+
+## 1. Active Checkpoint (Read & Update Every Run)
+* **Current Branch / Baseline:** `main` @ `c1cd95f` (with hardened **PR #15** ready & `CLEAN` @ `cbd5044` on branch `stitch/rust-batch-actuation-rollback-jm0-86534f1d-da84-49f1-be1b-3c29f8b2bd9b`)
+* **Next Checklist Item (`[ ]`):** **`R0.1`** — Merge green PR #15 (`cbd5044`) into `main`, delete the Stitch branch, rebuild `.venv`, and verify baseline checks.
+* **In-Progress Notes / Partial Work:** `none` (clean working tree)
+* **Last Verified By:** `Antigravity` on `2026-12-09 16:38 IST`
+* **Rule for Switching Between Codex & Antigravity:** Never rely on chat memory across tools. Before stopping or switching, update this block, mark completed checkboxes `[x]` (or `[~]` if paused mid-step with notes), append a row to **Section 6**, update `HANDOFF.md` once PR #15 is merged, commit, and push `main`.
+
+---
+
+## 2. Recursive Execution Protocol (Run on Every Step)
+1. **Orient (`< 30s`):** Read [AGENTS.md](AGENTS.md), [RECOVERY_PLAN.md](RECOVERY_PLAN.md), and [HANDOFF.md](HANDOFF.md). Run `git status --short`, `git branch --show-current`, and `gh pr list -R NikhByte/CogniOS-revamped --state open`. Ensure `.venv`'s `focusos_kernel` matches the checked-out branch (`maturin develop --release`).
+2. **Select ONE Item:** Pick the single `[~]` item in **Section 1**, or the highest-priority unchecked `[ ]` item from **Section 4** (`R0` -> `R1` -> `R2` -> `R3` -> `R4`). Do not mix multiple phases in one commit.
+3. **Fix & Subtract Complexity:** Prefer deleting broken magic/shortcuts and fixing root causes over adding new frameworks or abstractions. Never build anything parked in **Section 5 (Deferred / Ambitious Park)** unless explicitly requested.
+4. **Recurse on Discovery:** If fixing one item uncovers a new defect or regression, immediately add a focused `[ ]` sub-item (`R#.#a`) under the active phase so nothing gets swept under the rug.
+5. **Verify Locally Before Marking `[x]`:**
+   * Rust changed -> `PATH="$HOME/.cargo/bin:$PATH" RUSTFLAGS="-D warnings" cargo test --manifest-path rust/focusos_kernel/Cargo.toml` and `PATH="$HOME/.cargo/bin:$PATH" VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release --manifest-path rust/focusos_kernel/Cargo.toml`
+   * Full suite -> `.venv/bin/pytest -q` (using `PYTHONPATH=.` until `R0.3` lands) and `PYTHONPATH=. .venv/bin/python -W default::ResourceWarning -m unittest discover -s tests -q`
+   * Daemon / UI changed -> verify live daemon + `http://127.0.0.1:8501` renders cleanly with zero tracebacks or log errors
+6. **Checkpoint & Push:** Mark `[x]`, update **Section 1**, append **Section 6**, update `HANDOFF.md`, commit cleanly, and push.
+
+---
+
+## 3. Priority Order of Hurdles (Most Important First)
+1. **`R0` — Unblock Repo, CI, and Dev Ergonomics First:** If PR #15 remains unmerged on a branch, CI skips Rust + 11/16 test files, bare `pytest` fails with 15 `ModuleNotFoundError`s, and automated Jules tasks keep firing merge-conflicted PRs, every future edit pays a manual rework tax.
+2. **`R1` — Stop Host-Safety & Core Telemetry Bugs:** Unprivileged `BROWSING` (`bg_nice=2`) currently depresses user processes it cannot restore (`AccessDenied` on `+2 -> 0`); `FocusOS conf: 0.0` starves `RollingIQRCalibrator` so `os_doctor.db` is never populated; noisy XGBoost `GAMING`/`VIDEO_CALL` predictions override zero-evidence desktop activity.
+3. **`R2` — Fix UI & Telemetry Lies in the Dashboard:** `blackbox_view.py` caches `ai_postmortem` permanently (`8` vs `6` contradiction on screen); `MEM_STD_FLOOR = 0.2` produces `46.5σ` startup cliffs; `Extended Process Table (Top 20)` silently truncates to 5–10 rows; static HTML/bars (`width:70%/30%`, hardcoded labels, fake `21/100` warmup gauge) mask real state.
+4. **`R3` — Simplify Bloat, Test Slowdowns & File Sprawl:** Cut `PySide6` wrapper / duplicate `5.57 MB` `.joblib` pickles (once decoupled safely with `test_code_health.py`), speed up `10.06s` sleeping unit tests (`test_unified_process_publisher.py`), trim `<sys>:0` `ResourceWarning`s, reduce `data_provider.py` (`2,154` LOC) query/connection churn, and soften OS Doctor's 2-minute cold-start blind spot.
+5. **`R4` — End-to-End Live Verification:** Verify sustained live daemon + browser operation (`cognios_as_daemon.py` + `http://127.0.0.1:8501`) with clean shutdown rollback (`0` stuck processes in `process_state_registry`, live `os_doctor.db` healthy ticks, consistent BlackBox counts, 100% green CI).
+
+---
+
+## 4. Detailed Plain Stabilization Checklist
+
+### Phase R0 — Converge `main`, Make CI Honest & Fix Dev Setup (`Do First`)
+- [ ] **`R0.1` Merge green PR #15 cleanly into `main`** *(once user confirms merge)*
+  * Check `gh pr checks 15 -R NikhByte/CogniOS-revamped` (`SUCCESS`), merge PR #15 into `main`, delete remote & local `stitch/rust-batch-actuation-rollback-jm0-86534f1d-da84-49f1-be1b-3c29f8b2bd9b`, pull `main`, rebuild `.venv` via `maturin develop --release`, and verify `14` Rust tests + `115` pytest/unittest tests pass on `main`.
+- [ ] **`R0.2` Pause new Jules feature tasks until `R0`–`R2` finish & clean stale insights**
+  * Keep focus on stabilization; audit `jules insights list -w fd003580-c895-41e9-82af-e5f111ff8959` (`12 ACTIVE` stale backlog) and avoid launching new optimization PRs until CI covers everything.
+- [ ] **`R0.3` Fix `pyproject.toml` so bare `.venv/bin/pytest` works without `PYTHONPATH=.`**
+  * Files: `pyproject.toml`.
+  * Action: Add `[tool.pytest.ini_options]` with `pythonpath = ["."]` and `testpaths = ["tests"]`.
+  * Verify: `.venv/bin/pytest -q` runs all `115` tests cleanly with zero collection errors.
+- [ ] **`R0.4` Make GitHub Actions CI run Rust tests + all 16 Python test files**
+  * Files: `.github/workflows/code-health.yml`.
+  * Action: Run `RUSTFLAGS="-D warnings" cargo test --manifest-path rust/focusos_kernel/Cargo.toml` and `.venv/bin/pytest -q` (full suite) instead of only 5 test files. Also confirm `git` working tree cleanliness / parity tests pass.
+  * Verify: Workflow YAML is valid and every local command matches CI 1:1.
+- [ ] **`R0.5` Fix `start.sh` so fresh/branch-switched local runs build `focusos_kernel`**
+  * Files: `start.sh`, `install.sh` (verify parity).
+  * Action: Ensure `start.sh` checks/builds `rust/focusos_kernel` (`maturin develop --release` when `cargo`+`maturin` exist or warns clearly if using pure-Python fallback) rather than silently running mismatched `.so` binaries.
+  * Verify: Clean syntax check (`bash -n start.sh`) and smoke run `--profile-overhead`.
+
+### Phase R1 — Host Safety, Scheduling Guards & ML/Calibration Correctness
+- [ ] **`R1.1` Prevent unprivileged one-way `nice` depression in FocusOS**
+  * Problem observed live: `BROWSING` (`target_nice=0, bg_nice=2`) depressed 140 user processes (`antigravity`, `bash`, `python`, `gnome-*`) to `nice=+2`; non-root `restore_process()` then hit `AccessDenied` raising `+2 -> 0` and left 134 stuck entries in `process_state_registry`.
+  * Files: `focusos/optimisation.py`, `focusos/process_state.py`, `rust/focusos_kernel/src/actuation.rs`, `tests/test_rust_parity_and_insights.py`, `tests/test_rust_actuation_rollback.py`.
+  * Action: Gate background `nice` depression on `_has_cap_sys_nice()` (or `euid == 0`) **whenever `bg_nice > 0` or rollback would require privilege**, OR apply only reversible scheduling actions when unprivileged (leaving `nice` untouched if `AccessDenied` would block restoring it). Ensure `process_state_registry` cleans stale entries cleanly when policy disables irreversible depression.
+  * Verify: Unit tests covering unprivileged (`euid != 0`, no `CAP_SYS_NICE`) `BROWSING` policy and confirming zero un-restorable processes get throttled.
+- [ ] **`R1.2` Stop `FocusOS conf: 0.0` starvation so `os_doctor.db` calibration actually works**
+  * Problem observed live: `cognios_as_daemon.py` sets `_current_doctor_workload["confidence"] = 0.0` whenever FocusOS is not `CONFIRMED`/`OPTIMIZED`/`IDLE` (and logs show `FocusOS conf: 0.0` even with valid rule scores / `ml_confidence=0.7035`), causing `i_forest_predict.py` (`conf_norm >= 0.65`) to skip `RollingIQRCalibrator.record_healthy_tick()` completely (`os_doctor.db` never created).
+  * Files: `cognios_as_daemon.py`, `os_doctor/i_forest_predict.py`, `tests/test_rust_calibrator_and_persistence.py`.
+  * Action: Pass effective FocusOS confidence (`state.get("score")` / `max(rule_score, ml_confidence)` when FocusOS is `CONFIRMED` or `OPTIMIZED`, instead of `ml_confidence` alone which can be `0.0` during rule-driven `CODING`) and verify healthy ticks persist to `OS_DOCTOR_DB_PATH` (`os_doctor.db`) reliably.
+  * Verify: Multi-tick test through daemon wiring verifying `os_doctor_host_reservoir` and `os_doctor_calibrator_state` get populated.
+- [ ] **`R1.3` Reconcile `config.OS_DOCTOR_DB_PATH` location and add missing `os_doctor` check**
+  * Problem observed live: `config.py` puts `os_doctor.db` at repo root while `ALERTS_DB_PATH` is at `os_doctor/alerts.db` (`data_provider` / human confusion over `os_doctor/os_doctor.db` vs `./os_doctor.db`).
+  * Files: `config.py`, `os_doctor/os_doctor_db.py`, `.gitignore`, `HANDOFF.md`.
+  * Action: Confirm single canonical path (`os_doctor/os_doctor.db` or clearly documented root `./os_doctor.db` checked consistently everywhere including health/UI diagnostics) with zero split-path ambiguity.
+- [ ] **`R1.4` Gate noisy XGBoost `GAMING`/`VIDEO_CALL` overrides when process evidence is zero**
+  * Problem observed live: `logs/focusos.log` classified coding/idle host ticks (`11.5–24.3%` CPU) as `GAMING` (`0.86`, `CPU Attr: 0%`, `RAM Attr: 0%`) and `VIDEO_CALL` (`0.87–0.92`, `CPU Attr: 1%`), misrouting OS Doctor anomaly baseline selection.
+  * Files: `focusos/state_manager.py`, `focusos/rules/rule_engine.py`, `tests/test_rule_engine.py`, `tests/test_focusos_7class_rust.py`.
+  * Action: Tighten `WorkloadStateManager.update()` so ML cannot promote `GAMING` (without gaming process / high GPU/CPU load) or `VIDEO_CALL` (without active browser/video-call process signals or high UDP/symmetric traffic) over deterministic process evidence, keeping 7-class parity tests green.
+  * Verify: Replay captured trace windows from typical coding/browsing loads and assert zero false `GAMING` promotions.
+
+### Phase R2 — Make Dashboard UI & BlackBox Telemetry Honest
+- [ ] **`R2.1` Fix stale `ai_postmortem` caching in BlackBox (`8` vs `6` incidents mismatch)**
+  * Files: `dashboard/views/blackbox_view.py`, `dashboard/data_provider.py`, `tests/test_blackbox_numpy_ttl_unification.py`.
+  * Action: Recompute/refresh `st.session_state["ai_postmortem"]` whenever `scrub_val` or the summary signature (`sample_count`, `incident_count`, `latest_ts`) changes unless user submitted a custom Q&A prompt (keep custom query answers clearly tagged/scoped to the active scrub window).
+  * Verify: Unit test confirming changing incident counts or scrub slider updates the executive summary count in lockstep with `Replay & Baselines`.
+- [ ] **`R2.2` Fix cold-start `46.5σ` Z-score distortion in BlackBox replay**
+  * Files: `blackbox/replay.py`, `rust/focusos_kernel/src/lib.rs`, `tests/test_blackbox_parity.py`.
+  * Action: Smooth cold-start variance floor (e.g., use full-window MAD/robust std or realistic host RAM floor when `n < 120` / warmup buffer < 2 min) while maintaining strict Rust `blackbox_analyze_metrics_rs` parity and clamping misleading peak `σ` alerts during tiny warmup windows.
+  * Verify: Parity test + replay test on a 26% -> 36% RAM warmup buffer showing calibrated Z-scores instead of `46.5σ`.
+- [ ] **`R2.3` Make `System Overview` Process Table match its label (`Top 20` vs `Top 10`)**
+  * Files: `collectors/process_monitor.py`, `db.py` or `dashboard/data_provider.py`, `dashboard/views/system_overview.py`.
+  * Action: Either expose real live Top-20 snapshot via publisher/data_provider fallback when requested by expander, OR honestly label the SQLite-backed view as `Top Active Processes (CPU & RAM Top-5 Union)` so UI never claims "Top 20" while showing 6 rows.
+  * Verify: Dashboard unit test confirming displayed row count matches header description.
+- [ ] **`R2.4` Replace static/synthetic UI placeholders with genuine live status states**
+  * Files: `dashboard/app.py`, `dashboard/views/os_doctor_view.py`, `dashboard/data_provider.py`.
+  * Action:
+    1. Bind sidebar `DAEMON ONLINE` / `DAEMON IDLE` badge to real `daemon_status['is_running']` (`app.py:1335`).
+    2. Show `WARMING UP` / active host-adapted vs shipped baseline badge accurately instead of hardcoded `"MODEL: i-Forest (L4)"` + synthetic `int(cpu*0.55 + mem*0.45)` score (`os_doctor_view.py:97`, `data_provider.py:1084`).
+    3. Make OS Doctor CPU Time `User / Sys` progress bar proportional to actual `user_s` and `sys_s` instead of hardcoded `width:70%` / `width:30%` (`os_doctor_view.py:322-325`).
+  * Verify: Headless/unit render checks verifying idle, warmup, and active states reflect real DB/daemon state.
+
+### Phase R3 — Simplify Architecture, Remove Dead Baggage & Speed Up Loops
+- [ ] **`R3.1` Prune legacy `5.57 MB` `.joblib` pickles or decouple runtime tests/config from `.joblib`**
+  * Files: `config.py`, `os_doctor/i_forest_predict.py`, `os_doctor/i_forest_train.py`, `os_doctor/models/`, `tests/test_os_doctor_baselines.py`, `tests/test_code_health.py`.
+  * Action: Use `.json` forests (`iso_forest_*.json`) + `scaler_*.json` + `manifest.json` as the sole model format, removing ~`5.57 MB` duplicate `.joblib` binaries and `joblib` runtime dependency if unused anywhere else cleanly.
+  * Verify: Full test suite + `test_code_health.py` + `overhead.py` with zero `joblib` warnings.
+- [ ] **`R3.2` Decide & simplify dual UI baggage (`PySide6` wrapper vs browser-only)**
+  * Files: `pyproject.toml`, `requirements.txt`, `main.py`, `dashboard/desktop.py`, `install.sh`, `tests/test_code_health.py`.
+  * Action: Make `PySide6` optional extra (`[project.optional-dependencies] desktop = ["PySide6>=6.7.0"]`) instead of forcing QtWebEngine onto every headless/CI install, keeping `--ui browser` default and clean fallback error if `desktop` extra isn't installed.
+  * Verify: `test_code_health.py` + `main.py --ui` argument tests pass cleanly.
+- [ ] **`R3.3` Eliminate wall-clock sleeps in `tests/test_unified_process_publisher.py` & shutdown `ResourceWarning`s**
+  * Files: `tests/test_unified_process_publisher.py`, plus locating the remaining 2 `<sys>:0` unclosed `sqlite3.Connection` handles (check `tests/` via `-X tracemalloc` + `-W error::ResourceWarning`!).
+  * Action: Speed up `test_05`/`test_06` (~`10s` of sleeping) with faster tick intervals / deterministic wait barriers, and close every lingering test DB handle so `unittest -W error::ResourceWarning` passes with **0** warnings.
+  * Verify: Full `pytest -q` drops meaningfully below ~`18s`, and `python -W error::ResourceWarning -m unittest discover -s tests -q` exits `0`.
+- [ ] **`R3.4` Reduce `dashboard/data_provider.py` (`2,154` LOC) & add shared read-only SQLite connection helper**
+  * Files: `dashboard/data_provider.py`, `cognios_as_daemon.py` (shared WAL reader / TTL snapshot cleanup).
+  * Action: Extract cohesive query modules or a single safe read-only WAL connection helper + batch/snapshot reader instead of repeating 14 ad-hoc `sqlite3.connect(...)` blocks across `2,154` lines.
+- [ ] **`R3.5` Reduce OS Doctor 2-minute cold-start blind spot**
+  * Files: `config.py`, `os_doctor/featuring.py`, `os_doctor/i_forest_predict.py`, `cognios_as_daemon.py`.
+  * Action: Lower warmup requirement / poll interval reasonably (or pre-seed/score once contiguous ~30s L1 + ~4–6 L2 samples are available with clear warmup telemetry) instead of staying blind for 2 full minutes (`120` L1 + `24` L2 * 5s, checked every `120s`).
+  * Verify: Daemon logs begin real Isolation Forest scoring within ~30–45s after startup cleanly.
+
+### Phase R4 — Full End-to-End Live Health Verification ("Hale & Hearty" Exit Gate)
+- [ ] **`R4.1` Run full local verification & live browser + DB + log end-to-end audit**
+  * Verify `RUSTFLAGS="-D warnings" cargo test`, `maturin develop --release`, `.venv/bin/pytest -q`, `.venv/bin/python -W error::ResourceWarning -m unittest discover -s tests -q`, `overhead.py --ticks 40 --hotspots`, and GitHub Actions CI all pass (`0` failures, `0` skipped Rust/Python suites).
+  * Launch `cognios_as_daemon.py` + `streamlit run dashboard/app.py` (`http://127.0.0.1:8501`), run cleanly through all 4 pages & dialogs in browser, verify `os_doctor.db` records healthy ticks, `optimization_events` never applies non-restorable user `nice` changes, BlackBox synthesis matches incident counts, and clean shutdown leaves zero orphan PIDs or dirty DB locks.
+
+---
+
+## 5. Deferred / Ambitious Park (Do NOT Implement Now — Pick Up Later)
+> High-ambition alternatives intentionally parked here so we keep the codebase simple while preserving them cleanly for future roadmap sprints:
+
+1. **`A1` — Removing Pure-Python `force_python_fallback()` Layer or Full Pure-Rust Daemon Rewrite:**
+   * *Why parked:* Maintaining both Rust (`focusos_kernel`) and `1e-6` Python fallback currently doubles effort, but deleting Python fallbacks or rewriting daemon orchestration (`cognios_as_daemon.py` + Streamlit IPC) in pure Rust/Tokio right now would break cross-platform safety and stall stabilization.
+   * *Pick up when:* After `R0`–`R4` complete and CI executes every Rust + Python test cleanly.
+
+2. **`A2` — Consolidating All 4 SQLite DBs + Replacing Streamlit/PySide6 with FastAPI + WebSocket + React/Tauri:**
+   * *Why parked:* Unifying `cognios_telemetry.db`, `blackbox/blackbox.db`, `os_doctor/alerts.db`, and `os_doctor.db` into a single storage schema plus replacing Streamlit reruns with push-based WebSockets is a multi-week UI/storage rewrite.
+   * *Pick up when:* Product logic (`R1`) and telemetry honesty (`R2`) are rock solid and you want a standalone desktop/web product overhaul.
+
+3. **`A3` — In-Memory Daemon Ring Buffers (`FocusWindowRingBuffer` / `e064841f` / `32e73be3`) & Full ML Dataset Retraining:**
+   * *Why parked:* Eliminating steady-state `SELECT * FROM layer1_sys` in FocusOS/OS Doctor (`e064841f`) and re-collecting multi-host Linux traces to retrain the 7-class XGBoost model + validate `BackgroundHostRefitter` continual learning require clean telemetry first (`R1.2` + `R1.4`).
+   * *Pick up when:* `R1` finishes — `e064841f` becomes a clean, low-risk next `P2` Jules task once CI covers everything.
+
+4. **`A4` — Real Systemd User-Slice `cgroups v2` (`CPUWeight`/`IOWeight`) or `CAP_SYS_NICE` Helper Service:**
+   * *Why parked:* Linux forbids unprivileged `nice` restoration (`+2 -> 0`). Unprivileged **systemd user slices / `cgroups v2`** or an opt-in `systemd` unit with `AmbientCapabilities=CAP_SYS_NICE` solves this cleanly, whereas ad-hoc `setpriority` hacks fail.
+   * *Pick up when:* Ready to ship real production workload throttling beyond observability + `R1.1` safe guardrails.
+
+5. **`A5` — Resuming High-Velocity Autonomous Jules/Stitch PRs Without Manual Triage:**
+   * *Why parked:* Launching new Stitch PRs while CI skips Rust/`test_rust_*` and `HANDOFF.md` conflicts every branch guarantees manual rework.
+   * *Pick up when:* `R0.4` (full CI) and `R0.5` pass and `HANDOFF.md` is updated post-merge instead of cross-branch edited inside PRs.
+
+---
+
+## 6. Execution & Handoff Log
+| Date / Time (IST) | Tool | Step | Commit / Branch | Summary & Exact Verification Results |
+| :--- | :--- | :--- | :--- | :--- |
+| `2026-12-09 15:54` | Antigravity | Pre-Plan (`PR #15`) | `cbd5044` (`stitch/...86534f1d`) | Hardened PR #15 (cleared `HANDOFF.md` conflict, fixed `"CODING"` live-`/proc` test mutation, cut real `/proc` actuation latency `7.358 -> 0.937 ms`, `0.115 ms` rollback). Verified `14` Rust tests, `115` pytest/unittest, CI `48280469974` `SUCCESS`, `MERGEABLE`. |
+| `2026-12-09 16:40` | Antigravity | Plan Created (`R0` Setup) | `main` (`c1cd95f` + plan) | Audited 10 blockers + live browser/DB behavior, created `RECOVERY_PLAN.md` and updated `AGENTS.md` with cross-tool Codex/Antigravity handoff loop (`PR #15` kept `CLEAN` awaiting user merge confirmation). |
