@@ -13,7 +13,9 @@ TELEMETRY_PRUNE_INTERVAL_SEC = 60  # Run telemetry retention cleanup once every 
 
 # OS Doctor Config
 # All paths are absolute (built from BASE_DIR) so they do not depend on the
-# folder you run a script from.
+# folder you run a script from. Canonical calibration/training DB lives at
+# ./os_doctor.db (beside ./cognios_telemetry.db), while LLM alerts live at
+# os_doctor/alerts.db.
 OS_DOCTOR_DB_PATH = os.path.join(BASE_DIR, "os_doctor.db")
 OS_DOCTOR_TRAIN_TABLE = "os_doctor_train_v2"
 ALERTS_DB_PATH = os.path.join(BASE_DIR, "os_doctor", "alerts.db")

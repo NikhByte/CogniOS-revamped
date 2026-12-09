@@ -22,13 +22,23 @@ from os_doctor.featuring import (
 HOST_RESERVOIR_TABLE = "os_doctor_host_reservoir"
 CALIBRATOR_STATE_TABLE = "os_doctor_calibrator_state"
 DEFAULT_RESERVOIR_CAP = int(getattr(config, "OS_DOCTOR_RESERVOIR_CAP", 1024))
+_INIT_OS_DOCTOR_DB_PATH = OS_DOCTOR_DB_PATH
+
+
+def resolve_os_doctor_db_path(os_doctor_db_path: str | None = None) -> str:
+    """Resolve canonical OS Doctor calibration/training DB path (honoring config overrides)."""
+    raw = os_doctor_db_path
+    if not raw or raw == _INIT_OS_DOCTOR_DB_PATH:
+        raw = getattr(config, "OS_DOCTOR_DB_PATH", OS_DOCTOR_DB_PATH)
+    return raw if os.path.isabs(raw) else os.path.join(config.BASE_DIR, raw)
 
 
 def _open_os_doctor_db(os_doctor_db_path: str = OS_DOCTOR_DB_PATH) -> sqlite3.Connection:
-    parent = os.path.dirname(os.path.abspath(os_doctor_db_path))
+    resolved_path = resolve_os_doctor_db_path(os_doctor_db_path)
+    parent = os.path.dirname(os.path.abspath(resolved_path))
     if parent:
         os.makedirs(parent, exist_ok=True)
-    conn = sqlite3.connect(os_doctor_db_path, timeout=5.0)
+    conn = sqlite3.connect(resolved_path, timeout=5.0)
     conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
@@ -477,7 +487,7 @@ def create_connection(os_doctor_db_path: str = OS_DOCTOR_DB_PATH, workload_id: i
     wid = resolve_workload_id(workload_id)
     table_name = WORKLOADS[wid]["table"]
 
-    conn = sqlite3.connect(os_doctor_db_path)
+    conn = _open_os_doctor_db(os_doctor_db_path)
     cursor = conn.cursor()
 
     feature_columns = ",\n            ".join(f"{name} REAL" for name in ML_FEATURES)

@@ -40,7 +40,7 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 import config
-from config import DB_PATH, BLACKBOX_DB_PATH, ALERTS_DB_PATH
+from config import DB_PATH, BLACKBOX_DB_PATH, ALERTS_DB_PATH, OS_DOCTOR_DB_PATH
 
 # Ensure database paths are always absolute regardless of current working directory
 if not os.path.isabs(BLACKBOX_DB_PATH):
@@ -49,10 +49,13 @@ if not os.path.isabs(DB_PATH):
     DB_PATH = os.path.join(BASE_DIR, DB_PATH)
 if not os.path.isabs(ALERTS_DB_PATH):
     ALERTS_DB_PATH = os.path.join(BASE_DIR, ALERTS_DB_PATH)
+if not os.path.isabs(OS_DOCTOR_DB_PATH):
+    OS_DOCTOR_DB_PATH = os.path.join(BASE_DIR, OS_DOCTOR_DB_PATH)
 
 _INIT_BLACKBOX_DB_PATH = BLACKBOX_DB_PATH
 _INIT_DB_PATH = DB_PATH
 _INIT_ALERTS_DB_PATH = ALERTS_DB_PATH
+_INIT_OS_DOCTOR_DB_PATH = OS_DOCTOR_DB_PATH
 
 SIMULATION_STATE_PATH = os.path.join(BASE_DIR, "simulation_state.json")
 
@@ -152,6 +155,15 @@ def _resolve_alerts_db_path() -> str:
         ALERTS_DB_PATH
         if ALERTS_DB_PATH != _INIT_ALERTS_DB_PATH
         else getattr(config, "ALERTS_DB_PATH", ALERTS_DB_PATH)
+    )
+    return _anchor_path(str(raw))
+
+
+def _resolve_os_doctor_db_path() -> str:
+    raw = (
+        OS_DOCTOR_DB_PATH
+        if OS_DOCTOR_DB_PATH != _INIT_OS_DOCTOR_DB_PATH
+        else getattr(config, "OS_DOCTOR_DB_PATH", OS_DOCTOR_DB_PATH)
     )
     return _anchor_path(str(raw))
 
@@ -314,12 +326,15 @@ def get_daemon_status():
         else:
             uptime_str = "Active"
 
+    osd_db_path = _resolve_os_doctor_db_path()
     return {
         "is_running": is_running,
         "pid": daemon_pid,
         "db_mode": "WAL" if wal_mode else "DELETE",
         "uptime_str": uptime_str,
-        "latency_ms": latency_ms if is_running else 0
+        "latency_ms": latency_ms if is_running else 0,
+        "os_doctor_db_path": osd_db_path,
+        "os_doctor_db_exists": os.path.exists(osd_db_path),
     }
 
 
@@ -1392,10 +1407,64 @@ def _cached_os_doctor_summary_stats(alerts_db_path: str) -> dict:
     return stats
 
 
+@_ttl_cache(ttl=2.0)
+def _cached_os_doctor_calibration_status(os_doctor_db_path: str) -> dict:
+    """Inspect canonical os_doctor.db for persisted host reservoir and calibrator ticks."""
+    info = {
+        "os_doctor_db_path": os_doctor_db_path,
+        "exists": False,
+        "reservoir_rows": 0,
+        "calibrated_ticks": 0,
+        "workloads": {},
+    }
+    try:
+        if os.path.exists(os_doctor_db_path):
+            info["exists"] = True
+            with contextlib.closing(sqlite3.connect(os_doctor_db_path, timeout=2.0)) as conn:
+                cur = conn.cursor()
+                tables = {
+                    row[0]
+                    for row in cur.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                if "os_doctor_host_reservoir" in tables:
+                    row = cur.execute("SELECT COUNT(*) FROM os_doctor_host_reservoir").fetchone()
+                    info["reservoir_rows"] = int(row[0] or 0) if row else 0
+                if "os_doctor_calibrator_state" in tables:
+                    rows = cur.execute(
+                        "SELECT workload_id, sample_count, total_confirmed_ticks FROM os_doctor_calibrator_state"
+                    ).fetchall()
+                    wl_map = {}
+                    total_ticks = 0
+                    for wid, scount, ticks in rows:
+                        t_int = int(ticks or 0)
+                        total_ticks += t_int
+                        wl_map[int(wid)] = {
+                            "sample_count": int(scount or 0),
+                            "total_confirmed_ticks": t_int,
+                        }
+                    info["workloads"] = wl_map
+                    info["calibrated_ticks"] = total_ticks
+    except Exception:
+        pass
+    return info
+
+
+def get_os_doctor_calibration_status() -> dict:
+    """Return canonical OS Doctor calibration database status and tick counts."""
+    return dict(_cached_os_doctor_calibration_status(_resolve_os_doctor_db_path()))
+
+
 def get_os_doctor_summary_stats():
-    """Calculates summary statistics for OS Doctor AI diagnoses."""
+    """Calculates summary statistics for OS Doctor AI diagnoses and host calibration."""
     stats = dict(_cached_os_doctor_summary_stats(_resolve_alerts_db_path()))
+    cal_info = _cached_os_doctor_calibration_status(_resolve_os_doctor_db_path())
     stats["provider"] = detect_active_llm_provider()
+    stats["os_doctor_db_path"] = cal_info["os_doctor_db_path"]
+    stats["os_doctor_db_exists"] = cal_info["exists"]
+    stats["reservoir_rows"] = cal_info["reservoir_rows"]
+    stats["calibrated_ticks"] = cal_info["calibrated_ticks"]
     return stats
 
 
