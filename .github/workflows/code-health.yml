@@ -22,16 +22,17 @@ jobs:
         run: |
           uv sync --frozen
           uv pip install pytest maturin
+          RUSTFLAGS="-D warnings" cargo test --manifest-path rust/focusos_kernel/Cargo.toml
           VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release --manifest-path rust/focusos_kernel/Cargo.toml
 
       - name: Verify pruned dependencies are absent
         run: |
           .venv/bin/python -c "import importlib.util; assert all(importlib.util.find_spec(m) is None for m in ('sqlalchemy', 'matplotlib', 'seaborn', 'umap'))"
 
-      - name: Run code health and baseline test suites
+      - name: Run full code health, parity, and Rust integration suite
         run: |
-          PYTHONPATH=. .venv/bin/pytest -v tests/test_code_health.py tests/test_os_doctor_baselines.py tests/test_rule_engine.py tests/test_time_parser_and_session_guards.py tests/test_focusos_7class_rust.py
+          .venv/bin/pytest -v
 
       - name: Smoke-test CLI overhead profiler
         run: |
-          PYTHONPATH=. .venv/bin/python main.py --profile-overhead
+          .venv/bin/python main.py --profile-overhead

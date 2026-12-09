@@ -5,10 +5,10 @@
 ---
 
 ## 1. Active Checkpoint (Read & Update Every Run)
-* **Current Branch / Baseline:** `main` @ `c1cd95f` (with hardened **PR #15** ready & `CLEAN` @ `cbd5044` on branch `stitch/rust-batch-actuation-rollback-jm0-86534f1d-da84-49f1-be1b-3c29f8b2bd9b`)
-* **Next Checklist Item (`[ ]`):** **`R0.1`** — Merge green PR #15 (`cbd5044`) into `main`, delete the Stitch branch, rebuild `.venv`, and verify baseline checks.
-* **In-Progress Notes / Partial Work:** `none` (clean working tree)
-* **Last Verified By:** `Antigravity` on `2026-12-09 16:38 IST`
+* **Current Branch / Baseline:** `main` @ `445c73c` + Phase `R0` (`R0.1`–`R0.5` complete & verified)
+* **Next Checklist Item (`[ ]`):** **`R1.1`** — Prevent unprivileged one-way `nice` depression in FocusOS (`focusos/optimisation.py`, `focusos/process_state.py`, `actuation.rs`)
+* **In-Progress Notes / Partial Work:** `Phase R0 complete; starting Phase R1 host safety & calibration fixes`
+* **Last Verified By:** `Antigravity` on `2026-12-09 16:55 IST` (`14` Rust tests, `115` pytest & unittest passed, `./start.sh --profile-overhead` OK)
 * **Rule for Switching Between Codex & Antigravity:** Never rely on chat memory across tools. Before stopping or switching, update this block, mark completed checkboxes `[x]` (or `[~]` if paused mid-step with notes), append a row to **Section 6**, update `HANDOFF.md` once PR #15 is merged, commit, and push `main`.
 
 ---
@@ -38,22 +38,16 @@
 ## 4. Detailed Plain Stabilization Checklist
 
 ### Phase R0 — Converge `main`, Make CI Honest & Fix Dev Setup (`Do First`)
-- [ ] **`R0.1` Merge green PR #15 cleanly into `main`** *(once user confirms merge)*
-  * Check `gh pr checks 15 -R NikhByte/CogniOS-revamped` (`SUCCESS`), merge PR #15 into `main`, delete remote & local `stitch/rust-batch-actuation-rollback-jm0-86534f1d-da84-49f1-be1b-3c29f8b2bd9b`, pull `main`, rebuild `.venv` via `maturin develop --release`, and verify `14` Rust tests + `115` pytest/unittest tests pass on `main`.
-- [ ] **`R0.2` Pause new Jules feature tasks until `R0`–`R2` finish & clean stale insights**
-  * Keep focus on stabilization; audit `jules insights list -w fd003580-c895-41e9-82af-e5f111ff8959` (`12 ACTIVE` stale backlog) and avoid launching new optimization PRs until CI covers everything.
-- [ ] **`R0.3` Fix `pyproject.toml` so bare `.venv/bin/pytest` works without `PYTHONPATH=.`**
-  * Files: `pyproject.toml`.
-  * Action: Add `[tool.pytest.ini_options]` with `pythonpath = ["."]` and `testpaths = ["tests"]`.
-  * Verify: `.venv/bin/pytest -q` runs all `115` tests cleanly with zero collection errors.
-- [ ] **`R0.4` Make GitHub Actions CI run Rust tests + all 16 Python test files**
-  * Files: `.github/workflows/code-health.yml`.
-  * Action: Run `RUSTFLAGS="-D warnings" cargo test --manifest-path rust/focusos_kernel/Cargo.toml` and `.venv/bin/pytest -q` (full suite) instead of only 5 test files. Also confirm `git` working tree cleanliness / parity tests pass.
-  * Verify: Workflow YAML is valid and every local command matches CI 1:1.
-- [ ] **`R0.5` Fix `start.sh` so fresh/branch-switched local runs build `focusos_kernel`**
-  * Files: `start.sh`, `install.sh` (verify parity).
-  * Action: Ensure `start.sh` checks/builds `rust/focusos_kernel` (`maturin develop --release` when `cargo`+`maturin` exist or warns clearly if using pure-Python fallback) rather than silently running mismatched `.so` binaries.
-  * Verify: Clean syntax check (`bash -n start.sh`) and smoke run `--profile-overhead`.
+- [x] **`R0.1` Merge green PR #15 cleanly into `main`**
+  * Verified CI (`2 successful`), merged PR #15 (`445c73c`), deleted remote/local Stitch branch, rebuilt `.venv` (`maturin develop --release`, `0` warnings), verified `14` Rust tests + `115` pytest + `115` unittest on `main`.
+- [x] **`R0.2` Pause new Jules feature tasks until `R0`–`R2` finish & clean stale insights**
+  * Inspected `jules insights list -w fd003580-c895-41e9-82af-e5f111ff8959` (`90d5820e`, `ad170135`, `e2b3a434`, `9a116314`, `ff0c7d25`, `7e9978c0`), folded real runtime stability items recursively into `R1.5`–`R1.7`, and paused launching net-new Jules feature tasks until stabilization finishes.
+- [x] **`R0.3` Fix `pyproject.toml` so bare `.venv/bin/pytest` works without `PYTHONPATH=.`**
+  * Added `[tool.pytest.ini_options]` (`pythonpath = ["."]`, `testpaths = ["tests"]`); verified bare `.venv/bin/pytest -q` (`115 passed` cleanly).
+- [x] **`R0.4` Make GitHub Actions CI run Rust tests + all 16 Python test files**
+  * Updated `.github/workflows/code-health.yml` to execute `RUSTFLAGS="-D warnings" cargo test` and full `.venv/bin/pytest -v` (plus `--profile-overhead` and pruned-package check).
+- [x] **`R0.5` Fix `start.sh` so fresh/branch-switched local runs build `focusos_kernel`**
+  * Updated `start.sh` to detect missing/stale `focusos_kernel` `.so` vs `rust/focusos_kernel/{src,Cargo.toml,Cargo.lock}` and auto-build via `maturin develop --release` when `cargo`+`maturin` exist (warning cleanly on pure-Python fallback); verified `bash -n start.sh` and `./start.sh --profile-overhead`.
 
 ### Phase R1 — Host Safety, Scheduling Guards & ML/Calibration Correctness
 - [ ] **`R1.1` Prevent unprivileged one-way `nice` depression in FocusOS**
@@ -61,20 +55,32 @@
   * Files: `focusos/optimisation.py`, `focusos/process_state.py`, `rust/focusos_kernel/src/actuation.rs`, `tests/test_rust_parity_and_insights.py`, `tests/test_rust_actuation_rollback.py`.
   * Action: Gate background `nice` depression on `_has_cap_sys_nice()` (or `euid == 0`) **whenever `bg_nice > 0` or rollback would require privilege**, OR apply only reversible scheduling actions when unprivileged (leaving `nice` untouched if `AccessDenied` would block restoring it). Ensure `process_state_registry` cleans stale entries cleanly when policy disables irreversible depression.
   * Verify: Unit tests covering unprivileged (`euid != 0`, no `CAP_SYS_NICE`) `BROWSING` policy and confirming zero un-restorable processes get throttled.
-- [ ] **`R1.2` Stop `FocusOS conf: 0.0` starvation so `os_doctor.db` calibration actually works**
-  * Problem observed live: `cognios_as_daemon.py` sets `_current_doctor_workload["confidence"] = 0.0` whenever FocusOS is not `CONFIRMED`/`OPTIMIZED`/`IDLE` (and logs show `FocusOS conf: 0.0` even with valid rule scores / `ml_confidence=0.7035`), causing `i_forest_predict.py` (`conf_norm >= 0.65`) to skip `RollingIQRCalibrator.record_healthy_tick()` completely (`os_doctor.db` never created).
+- [ ] **`R1.2` Stop `FocusOS conf: 0.0` starvation & ensure OS Doctor host models persist/reload cleanly** *(recursively expanded with `ad170135`)*
+  * Problem observed live: `cognios_as_daemon.py` sets `_current_doctor_workload["confidence"] = 0.0` whenever FocusOS is not `CONFIRMED`/`OPTIMIZED`/`IDLE` (and logs show `FocusOS conf: 0.0` even with valid rule scores / `ml_confidence=0.7035`), causing `i_forest_predict.py` (`conf_norm >= 0.65`) to skip `RollingIQRCalibrator.record_healthy_tick()` completely (`os_doctor.db` never created); verify `load_available_models()` prefers `HOST_WORKLOADS` cleanly across restarts (`ad170135`).
   * Files: `cognios_as_daemon.py`, `os_doctor/i_forest_predict.py`, `tests/test_rust_calibrator_and_persistence.py`.
-  * Action: Pass effective FocusOS confidence (`state.get("score")` / `max(rule_score, ml_confidence)` when FocusOS is `CONFIRMED` or `OPTIMIZED`, instead of `ml_confidence` alone which can be `0.0` during rule-driven `CODING`) and verify healthy ticks persist to `OS_DOCTOR_DB_PATH` (`os_doctor.db`) reliably.
+  * Action: Pass effective FocusOS confidence (`state.get("score")` / `max(rule_score, ml_confidence)` when FocusOS is `CONFIRMED` or `OPTIMIZED`, instead of `ml_confidence` alone which can be `0.0` during rule-driven `CODING`), confirm `HOST_WORKLOADS` persistence/reload across restarts, and verify healthy ticks persist to `OS_DOCTOR_DB_PATH`.
   * Verify: Multi-tick test through daemon wiring verifying `os_doctor_host_reservoir` and `os_doctor_calibrator_state` get populated.
 - [ ] **`R1.3` Reconcile `config.OS_DOCTOR_DB_PATH` location and add missing `os_doctor` check**
   * Problem observed live: `config.py` puts `os_doctor.db` at repo root while `ALERTS_DB_PATH` is at `os_doctor/alerts.db` (`data_provider` / human confusion over `os_doctor/os_doctor.db` vs `./os_doctor.db`).
   * Files: `config.py`, `os_doctor/os_doctor_db.py`, `.gitignore`, `HANDOFF.md`.
   * Action: Confirm single canonical path (`os_doctor/os_doctor.db` or clearly documented root `./os_doctor.db` checked consistently everywhere including health/UI diagnostics) with zero split-path ambiguity.
-- [ ] **`R1.4` Gate noisy XGBoost `GAMING`/`VIDEO_CALL` overrides when process evidence is zero**
-  * Problem observed live: `logs/focusos.log` classified coding/idle host ticks (`11.5–24.3%` CPU) as `GAMING` (`0.86`, `CPU Attr: 0%`, `RAM Attr: 0%`) and `VIDEO_CALL` (`0.87–0.92`, `CPU Attr: 1%`), misrouting OS Doctor anomaly baseline selection.
-  * Files: `focusos/state_manager.py`, `focusos/rules/rule_engine.py`, `tests/test_rule_engine.py`, `tests/test_focusos_7class_rust.py`.
+- [ ] **`R1.4` Gate noisy XGBoost `GAMING`/`VIDEO_CALL` overrides & fix missing-PSI/network feature shortcuts** *(recursively expanded with `7e9978c0`)*
+  * Problem observed live: `logs/focusos.log` classified coding/idle host ticks (`11.5–24.3%` CPU) as `GAMING` (`0.86`, `CPU Attr: 0%`, `RAM Attr: 0%`) and `VIDEO_CALL` (`0.87–0.92`, `CPU Attr: 1%`), misrouting OS Doctor anomaly baseline selection. Also inspect `7e9978c0` (`network_symmetry` threshold when idle + missing PSI defaults).
+  * Files: `focusos/state_manager.py`, `focusos/rules/rule_engine.py`, `focusos/feature_engineer.py`, `tests/test_rule_engine.py`, `tests/test_focusos_7class_rust.py`.
   * Action: Tighten `WorkloadStateManager.update()` so ML cannot promote `GAMING` (without gaming process / high GPU/CPU load) or `VIDEO_CALL` (without active browser/video-call process signals or high UDP/symmetric traffic) over deterministic process evidence, keeping 7-class parity tests green.
   * Verify: Replay captured trace windows from typical coding/browsing loads and assert zero false `GAMING` promotions.
+- [ ] **`R1.5` Clean daemon shutdown & thread-safe state sharing (`e2b3a434`)** *(discovered via `R0.2` audit)*
+  * Files: `cognios_as_daemon.py`, `os_doctor/llm_layer.py`, `blackbox/heartbeat.py`.
+  * Action: Pass `stop_event` cleanly to `run_llm_daemon(stop_event=...)` so daemon stops cleanly without hanging threads; guard shared `_current_doctor_workload` with a `threading.Lock`; ensure `full_crash_check()` does not misclassify empty/unavailable `journalctl` output as a crash after a clean shutdown.
+  * Verify: Unit tests covering clean `run_llm_daemon` exit via `stop_event` and empty `journalctl` output on clean shutdown.
+- [ ] **`R1.6` Make saved dashboard config overrides apply cleanly at runtime (`9a116314`)** *(discovered via `R0.2` audit)*
+  * Files: `config.py`, `notifier.py`, `dashboard/views/`.
+  * Action: Ensure `reload_config_overrides_if_changed()` / live threshold readers (`notifier.py`, Groq overrides vs env defaults) consistently reflect `config_overrides.json` without import-time freeze.
+  * Verify: Unit tests checking override reload propagates to `config` / `notifier` thresholds.
+- [ ] **`R1.7` Fix NL query false off-topic blocks & LLM alert payload guards (`ff0c7d25`)** *(discovered via `R0.2` audit)*
+  * Files: `blackbox/nl_query.py`, `os_doctor/llm_layer.py`.
+  * Action: Fix `nl_query.py` domain regex / history bounding and add defensive type validation / bounded cache eviction in `os_doctor/llm_layer.py`.
+  * Verify: Targeted tests in `tests/test_os_doctor_llm_layer.py` / `tests/test_blackbox_numpy_ttl_unification.py`.
 
 ### Phase R2 — Make Dashboard UI & BlackBox Telemetry Honest
 - [ ] **`R2.1` Fix stale `ai_postmortem` caching in BlackBox (`8` vs `6` incidents mismatch)**
@@ -154,4 +160,5 @@
 | Date / Time (IST) | Tool | Step | Commit / Branch | Summary & Exact Verification Results |
 | :--- | :--- | :--- | :--- | :--- |
 | `2026-12-09 15:54` | Antigravity | Pre-Plan (`PR #15`) | `cbd5044` (`stitch/...86534f1d`) | Hardened PR #15 (cleared `HANDOFF.md` conflict, fixed `"CODING"` live-`/proc` test mutation, cut real `/proc` actuation latency `7.358 -> 0.937 ms`, `0.115 ms` rollback). Verified `14` Rust tests, `115` pytest/unittest, CI `48280469974` `SUCCESS`, `MERGEABLE`. |
-| `2026-12-09 16:40` | Antigravity | Plan Created (`R0` Setup) | `main` (`c1cd95f` + plan) | Audited 10 blockers + live browser/DB behavior, created `RECOVERY_PLAN.md` and updated `AGENTS.md` with cross-tool Codex/Antigravity handoff loop (`PR #15` kept `CLEAN` awaiting user merge confirmation). |
+| `2026-12-09 16:40` | Antigravity | Plan Created (`R0` Setup) | `main` (`6b90e7e`) | Audited 10 blockers + live browser/DB behavior, created `RECOVERY_PLAN.md` and updated `AGENTS.md` with cross-tool Codex/Antigravity handoff loop. |
+| `2026-12-09 16:55` | Antigravity | Phase `R0` (`R0.1`–`R0.5`) | `main` (`445c73c` + R0) | Merged PR #15 (`445c73c`), paused Jules feature queue after auditing insights (`R1.5`–`R1.7` added recursively), fixed `pyproject.toml` pytest `pythonpath`, updated CI to run `cargo test` + all 115 pytest tests, and wired auto Rust build check in `start.sh`. Verified: `cargo test` `14 passed` (`0` warnings), bare `.venv/bin/pytest -q` `115 passed`, `./start.sh --profile-overhead` OK, `unittest` `Ran 115 tests` `OK`. |
