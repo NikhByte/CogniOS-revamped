@@ -476,6 +476,29 @@ print(json.dumps({"sqlite_calls": sqlite_calls, "fit_calls": fit_calls, "importe
             with self.assertRaisesRegex(SystemExit, r"desktop"):
                 main.main("desktop")
 
+    def test_08_dashboard_ro_sqlite_queries_and_no_ad_hoc_connects(self):
+        import sqlite3
+        from dashboard import data_provider as dp
+        from dashboard import sqlite_queries
+
+        dp_src = (REPO_ROOT / "dashboard" / "data_provider.py").read_text(encoding="utf-8")
+        self.assertNotIn("sqlite3.connect(", dp_src)
+        self.assertLess(len(dp_src.splitlines()), 2100)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ro_db = os.path.join(tmpdir, "sample.db")
+            rw = sqlite3.connect(ro_db)
+            rw.execute("PRAGMA journal_mode=WAL;")
+            rw.execute("CREATE TABLE t (x INTEGER)")
+            rw.execute("INSERT INTO t VALUES (42)")
+            rw.commit()
+            rw.close()
+
+            with sqlite_queries.open_ro_sqlite(ro_db) as conn:
+                self.assertEqual(conn.execute("SELECT x FROM t").fetchone()[0], 42)
+                with self.assertRaises(sqlite3.OperationalError):
+                    conn.execute("INSERT INTO t VALUES (99)")
+
 
 if __name__ == "__main__":
     unittest.main()
