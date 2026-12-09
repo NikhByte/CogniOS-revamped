@@ -12,6 +12,12 @@ DISK_STD_FLOOR = 0.5
 MEM_STD_FLOOR = 0.2
 SWAP_STD_FLOOR = 0.2
 
+WARMUP_MIN_SAMPLES = 120
+CPU_WARMUP_STD_FLOOR = 5.0
+DISK_WARMUP_STD_FLOOR = 2.0
+MEM_WARMUP_STD_FLOOR = 2.5
+SWAP_WARMUP_STD_FLOOR = 2.0
+
 _replay_tls = threading.local()
 
 
@@ -24,17 +30,31 @@ def _extract_float_array(rows: list[dict], key: str) -> np.ndarray:
     )
 
 
-def _compute_baseline(raw: np.ndarray, n_base: int, std_floor: float, fill_with_mean: bool = False) -> tuple[float, float, np.ndarray]:
-    """Computes initial-window baseline (mean, floored std) and NaN-filled values array."""
+def _compute_baseline(
+    raw: np.ndarray,
+    n_base: int,
+    std_floor: float,
+    fill_with_mean: bool = False,
+    warmup_floor: float | None = None,
+) -> tuple[float, float, np.ndarray]:
+    """Computes initial-window baseline (mean, floored std) with cold-start smoothing for n < 120."""
+    is_warmup = raw.size < WARMUP_MIN_SAMPLES and warmup_floor is not None
+    eff_floor = max(std_floor, float(warmup_floor)) if is_warmup else std_floor
+
     base_slice = raw[:n_base]
     valid_base = base_slice[~np.isnan(base_slice)]
+    valid_all = raw[~np.isnan(raw)]
     if valid_base.size > 0:
         mean = float(np.mean(valid_base))
-        std = max(float(np.std(valid_base)), std_floor)
+        base_std = float(np.std(valid_base))
     else:
-        valid_all = raw[~np.isnan(raw)]
         mean = float(np.mean(valid_all)) if valid_all.size > 0 else 0.0
-        std = std_floor
+        base_std = 0.0
+
+    if is_warmup and valid_all.size >= 2:
+        std = max(base_std, float(np.std(valid_all)), eff_floor)
+    else:
+        std = max(base_std, eff_floor)
 
     fill_val = mean if fill_with_mean else 0.0
     vals = np.where(np.isnan(raw), fill_val, raw)
@@ -318,10 +338,10 @@ def analyze_window_numpy(rows: list[dict], series_limit: int = 60) -> dict:
     raw_temp = _extract_float_array(rows, "avg_temp")
 
     n_base = min(n, max(10, n // 5))
-    cpu_mean, cpu_std, cpu_vals = _compute_baseline(raw_cpu, n_base, CPU_STD_FLOOR, fill_with_mean=True)
-    mem_mean, mem_std, mem_vals = _compute_baseline(raw_mem, n_base, MEM_STD_FLOOR, fill_with_mean=True)
-    disk_mean, disk_std, disk_vals = _compute_baseline(raw_disk, n_base, DISK_STD_FLOOR, fill_with_mean=False)
-    swap_mean, swap_std, swap_vals = _compute_baseline(raw_swap, n_base, SWAP_STD_FLOOR, fill_with_mean=False)
+    cpu_mean, cpu_std, cpu_vals = _compute_baseline(raw_cpu, n_base, CPU_STD_FLOOR, fill_with_mean=True, warmup_floor=CPU_WARMUP_STD_FLOOR)
+    mem_mean, mem_std, mem_vals = _compute_baseline(raw_mem, n_base, MEM_STD_FLOOR, fill_with_mean=True, warmup_floor=MEM_WARMUP_STD_FLOOR)
+    disk_mean, disk_std, disk_vals = _compute_baseline(raw_disk, n_base, DISK_STD_FLOOR, fill_with_mean=False, warmup_floor=DISK_WARMUP_STD_FLOOR)
+    swap_mean, swap_std, swap_vals = _compute_baseline(raw_swap, n_base, SWAP_STD_FLOOR, fill_with_mean=False, warmup_floor=SWAP_WARMUP_STD_FLOOR)
 
     cpu_z = (cpu_vals - cpu_mean) / cpu_std
     mem_z = (mem_vals - mem_mean) / mem_std

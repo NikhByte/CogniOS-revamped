@@ -2167,6 +2167,8 @@ def format_ai_response_to_html(md_text: str) -> str:
 def get_ai_post_mortem(user_query=None, scrub_minutes=0):
     """Generates real-time AI post-mortem report using Groq / LLM query engine,
     reusing the shared cached BlackBox replay snapshot without a second replay() call."""
+    if hasattr(config, "reload_config_overrides_if_changed"):
+        config.reload_config_overrides_if_changed()
     try:
         snap = _get_blackbox_snapshot(scrub_minutes)
         rep = snap.get("replay")

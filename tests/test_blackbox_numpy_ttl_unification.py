@@ -681,6 +681,48 @@ class TestBlackBoxNumpyTTLUnification(unittest.TestCase):
             self.assertLess(avg_bb_tick_ms, 20.0)
             self.assertLess(avg_focus_tick_ms, 30.0)
 
+    def test_10_blackbox_ai_postmortem_tracks_incident_count_and_scrub_changes(self):
+        """ai_postmortem refreshes automatically when incident_count or scrub_val changes, while keeping same-window custom Q&A."""
+        from dashboard.views.blackbox_view import sync_ai_postmortem_state
+
+        session_state: dict = {}
+        calls = []
+
+        def fake_fetcher(scrub_minutes=0):
+            idx = len(calls)
+            cnt = 8 if idx == 0 else (6 if scrub_minutes == 0 else 2)
+            calls.append((scrub_minutes, cnt))
+            return f"Incident scan detected {cnt} significant event(s) in the 30-minute window."
+
+        # Tick 1: 8 incidents
+        sig_8 = (0, 100, "100s", 8, "12:00:00", 8)
+        out1 = sync_ai_postmortem_state(session_state, fake_fetcher, scrub_val=0, signature=sig_8)
+        self.assertIn("8 significant event(s)", out1)
+
+        # Tick 2: same signature uses cached postmortem without redundant refetch
+        out_same = sync_ai_postmortem_state(session_state, fake_fetcher, scrub_val=0, signature=sig_8)
+        self.assertEqual(out_same, out1)
+        self.assertEqual(len(calls), 1)
+
+        # Tick 3: Replay & Baselines updates 8 -> 6 incidents -> summary updates in lockstep
+        sig_6 = (0, 105, "105s", 6, "12:00:05", 6)
+        out2 = sync_ai_postmortem_state(session_state, fake_fetcher, scrub_val=0, signature=sig_6)
+        self.assertIn("6 significant event(s)", out2)
+        self.assertEqual(len(calls), 2)
+
+        # Custom Q&A answer at scrub=0 stays visible across sample ticks on scrub=0
+        session_state["ai_postmortem"] = "Custom answer for T-0m"
+        session_state["ai_postmortem_is_custom"] = True
+        session_state["ai_postmortem_query"] = "Why did CPU spike?"
+        session_state["ai_postmortem_query_scrub"] = 0
+        out_custom = sync_ai_postmortem_state(session_state, fake_fetcher, scrub_val=0, signature=(0, 110, "110s", 6, "12:00:10", 6))
+        self.assertEqual(out_custom, "Custom answer for T-0m")
+
+        # Moving scrub slider to T-10m clears custom Q&A and refreshes summary for T-10m
+        out_scrub = sync_ai_postmortem_state(session_state, fake_fetcher, scrub_val=10, signature=(10, 110, "110s", 2, "12:00:10", 2))
+        self.assertIn("2 significant event(s)", out_scrub)
+        self.assertFalse(session_state["ai_postmortem_is_custom"])
+
 
 if __name__ == "__main__":
     unittest.main()
