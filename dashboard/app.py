@@ -1302,6 +1302,14 @@ _DASHBOARD_CSS = """
 """
 
 
+def render_sidebar_daemon_badge(daemon_status: dict | None) -> str:
+    """Return HTML snippet for the sidebar daemon status pill."""
+    is_running = bool((daemon_status or {}).get("is_running"))
+    if is_running:
+        return '<span class="pulse-green"></span> DAEMON ONLINE'
+    return '<span class="pulse-green" style="background-color:#f59e0b; box-shadow:none;"></span> DAEMON IDLE'
+
+
 def main():
     if hasattr(config, "reload_config_overrides_if_changed"):
         config.reload_config_overrides_if_changed()
@@ -1326,7 +1334,8 @@ def main():
 
     # --- Sidebar Navigation ---
     with st.sidebar:
-        st.html("""
+        daemon_badge_html = render_sidebar_daemon_badge(daemon_status)
+        st.html(f"""
             <div class="sidebar-brand-card">
                 <div class="sidebar-logo-box">
                     <i class="fa-solid fa-terminal"></i>
@@ -1334,7 +1343,7 @@ def main():
                 <div>
                     <div class="sidebar-brand-title">CogniOS</div>
                     <div class="sidebar-brand-sub">
-                        <span class="pulse-green"></span> DAEMON ONLINE
+                        {daemon_badge_html}
                     </div>
                 </div>
             </div>

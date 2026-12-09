@@ -1124,10 +1124,37 @@ def get_extended_processes_list(limit: int = 20) -> list[dict]:
 # SECTION 3: OS DOCTOR AI ANOMALY DIAGNOSTICS (OS DOCTOR AI)
 # =====================================================================
 
+def _count_host_adapted_models() -> int:
+    host_table = getattr(config, "HOST_WORKLOADS", None) or {}
+    count = 0
+    for entry in host_table.values():
+        if (
+            isinstance(entry, dict)
+            and entry.get("model_path")
+            and entry.get("scaler_path")
+            and os.path.exists(entry["model_path"])
+            and os.path.exists(entry["scaler_path"])
+        ):
+            count += 1
+    return count
+
+
 @_ttl_cache(ttl=2.0)
-def _cached_os_doctor_anomaly_score(alerts_db_path: str, _sim_key: str) -> dict:
-    score = 12
-    status = "LOW RISK"
+def _cached_os_doctor_anomaly_score(
+    alerts_db_path: str,
+    telem_db_path: str,
+    os_doctor_db_path: str,
+    _sim_key: str,
+) -> dict:
+    score = 0
+    has_alert = False
+    status = "NOMINAL"
+    host_adapted_count = _count_host_adapted_models()
+    cal_info = _cached_os_doctor_calibration_status(os_doctor_db_path)
+    min_sys_rows = int(getattr(config, "OS_DOCTOR_L1_WINDOW", 120))
+    min_proc_rows = int(getattr(config, "OS_DOCTOR_L2_WINDOW", 24))
+    l1_rows = 0
+    l2_rows = 0
 
     try:
         if os.path.exists(alerts_db_path):
@@ -1138,31 +1165,77 @@ def _cached_os_doctor_anomaly_score(alerts_db_path: str, _sim_key: str) -> dict:
                     row = cursor.execute("SELECT data FROM alerts ORDER BY id DESC LIMIT 1").fetchone()
                     if row and row[0]:
                         data_obj = json.loads(row[0])
-                        anom_score = data_obj.get("anomaly_score")
+                        anom_score = data_obj.get("anomaly_score") if isinstance(data_obj, dict) else None
                         if anom_score is not None:
-                            score = min(99, max(15, int(abs(anom_score) * 450)))
+                            score = min(99, max(15, int(abs(float(anom_score)) * 450)))
+                            has_alert = True
 
-        if score == 12:
-            metrics = get_live_system_metrics()
-            cpu = metrics.get('cpu_pct', 0)
-            mem = metrics.get('memory_pct', 0)
-            score = min(99, max(8, int((cpu * 0.55) + (mem * 0.45))))
+        if os.path.exists(telem_db_path):
+            with contextlib.closing(sqlite3.connect(telem_db_path, timeout=2.0)) as conn:
+                cur = conn.cursor()
+                tables = {
+                    r[0]
+                    for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                if "layer1_sys" in tables:
+                    r1 = cur.execute("SELECT COUNT(*) FROM layer1_sys").fetchone()
+                    l1_rows = int(r1[0] or 0) if r1 else 0
+                if "layer2_proc" in tables:
+                    r2 = cur.execute("SELECT COUNT(*) FROM layer2_proc").fetchone()
+                    l2_rows = int(r2[0] or 0) if r2 else 0
+    except Exception:
+        pass
 
+    warming_up = (
+        not has_alert
+        and cal_info["calibrated_ticks"] == 0
+        and host_adapted_count == 0
+        and (l1_rows < min_sys_rows or l2_rows < min_proc_rows)
+    )
+
+    if has_alert:
         if score > 75:
             status = "HIGH RISK"
         elif score > 45:
             status = "ELEVATED RISK"
         else:
             status = "LOW RISK"
-    except Exception:
-        pass
+    elif warming_up:
+        status = "WARMING UP"
+    else:
+        status = "NOMINAL"
 
-    return {"score": score, "status": status}
+    if host_adapted_count > 0:
+        baseline_mode = "Host-Adapted"
+        model_label = f"MODEL: i-Forest (Host-Adapted {host_adapted_count}/4)"
+    elif warming_up:
+        baseline_mode = "Warming Up"
+        model_label = "MODEL: i-Forest (Warming Up)"
+    else:
+        baseline_mode = "Shipped Baseline"
+        model_label = "MODEL: i-Forest (Shipped Baseline)"
+
+    return {
+        "score": score,
+        "status": status,
+        "model_label": model_label,
+        "baseline_mode": baseline_mode,
+        "host_adapted_count": host_adapted_count,
+        "calibrated_ticks": cal_info["calibrated_ticks"],
+        "warming_up": warming_up,
+    }
 
 
 def get_os_doctor_anomaly_score():
-    """Calculates dynamic Isolation Forest anomaly score (0-100) from alerts.db & live telemetry."""
-    return _cached_os_doctor_anomaly_score(_resolve_alerts_db_path(), _get_sim_cache_key())
+    """Calculates genuine Isolation Forest anomaly score (0-100) and warmup/baseline status."""
+    return dict(
+        _cached_os_doctor_anomaly_score(
+            _resolve_alerts_db_path(),
+            _resolve_db_path(),
+            _resolve_os_doctor_db_path(),
+            _get_sim_cache_key(),
+        )
+    )
 
 
 def get_resource_hogs_heatmap():

@@ -668,6 +668,55 @@ class TestOSDoctorBaselines(unittest.TestCase):
             loaded = load_available_models(workloads_cfg=custom_cfg)
             self.assertEqual(loaded, {})
 
+    def test_13_ui_status_states_and_cpu_time_split(self):
+        """Dashboard sidebar badge, OS Doctor warmup/host-adapted states, and CPU User/Sys bar use real telemetry."""
+        import db
+        from dashboard import app as dash_app
+        from dashboard import data_provider as dp
+        from dashboard.views import os_doctor_view
+
+        self.assertIn("DAEMON ONLINE", dash_app.render_sidebar_daemon_badge({"is_running": True}))
+        self.assertIn("DAEMON IDLE", dash_app.render_sidebar_daemon_badge({"is_running": False}))
+        self.assertEqual(os_doctor_view.compute_cpu_time_split(8.0, 2.0), (80.0, 20.0))
+        self.assertEqual(os_doctor_view.compute_cpu_time_split("N/A", "N/A"), (0.0, 0.0))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_alerts = os.path.join(tmpdir, "alerts.db")
+            temp_telem = os.path.join(tmpdir, "telemetry.db")
+            temp_osd = os.path.join(tmpdir, "os_doctor.db")
+            conn = db.create_connection(temp_telem)
+            db.init_layer2_db(conn)
+            conn.close()
+
+            with patch.object(config, "ALERTS_DB_PATH", temp_alerts), \
+                 patch.object(config, "DB_PATH", temp_telem), \
+                 patch.object(config, "OS_DOCTOR_DB_PATH", temp_osd), \
+                 patch.object(config, "HOST_WORKLOADS", {}):
+                dp.clear_dashboard_caches()
+                warmup_info = dp.get_os_doctor_anomaly_score()
+                self.assertEqual(warmup_info["score"], 0)
+                self.assertEqual(warmup_info["status"], "WARMING UP")
+                self.assertEqual(warmup_info["model_label"], "MODEL: i-Forest (Warming Up)")
+
+                host_dir = os.path.join(tmpdir, "host_models")
+                os.makedirs(host_dir, exist_ok=True)
+                hm = os.path.join(host_dir, "iso_forest_idle.joblib")
+                hs = os.path.join(host_dir, "scaler_idle.json")
+                with open(hm, "wb") as f1, open(hs, "w", encoding="utf-8") as f2:
+                    f1.write(b"stub")
+                    f2.write("{}")
+                with patch.object(
+                    config,
+                    "HOST_WORKLOADS",
+                    {0: {"name": "idle", "table": "os_doctor_train_i", "model_path": hm, "scaler_path": hs}},
+                ):
+                    dp.clear_dashboard_caches()
+                    adapted_info = dp.get_os_doctor_anomaly_score()
+                    self.assertEqual(adapted_info["score"], 0)
+                    self.assertEqual(adapted_info["status"], "NOMINAL")
+                    self.assertEqual(adapted_info["model_label"], "MODEL: i-Forest (Host-Adapted 1/4)")
+            dp.clear_dashboard_caches()
+
 
 if __name__ == "__main__":
     unittest.main()
