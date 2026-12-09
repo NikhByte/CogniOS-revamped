@@ -1,23 +1,10 @@
-"""Data provider for CogniOS Streamlit Dashboard.
-Connects real telemetry DBs, ML inference engines, and live OS metrics.
-Organized by functional subsystem:
-  - Section 1: Daemon Lifecycle & Process Management
-  - Section 2: System Telemetry & Process Observability (System Overview)
-  - Section 3: OS Doctor AI Anomaly Diagnostics (OS Doctor AI)
-  - Section 4: FocusOS Engine & Workload Attribution (FocusOS)
-  - Section 5: BlackBox Flight Recorder & AI Forensics (BlackBox)
-"""
+"""Facade connecting dashboard views to telemetry and inference providers."""
 
-import contextlib
 import json
 import logging
-import math
 import os
-import random
 import re
-import signal
 import socket
-import subprocess
 import sys
 import time
 from datetime import datetime
@@ -25,7 +12,7 @@ from urllib.parse import urlparse
 import pandas as pd
 import psutil
 
-from dashboard import sqlite_queries
+from dashboard import daemon_control, sqlite_queries, telemetry_helpers, ui_helpers
 
 try:
     import streamlit as st
@@ -59,6 +46,7 @@ _INIT_ALERTS_DB_PATH = ALERTS_DB_PATH
 _INIT_OS_DOCTOR_DB_PATH = OS_DOCTOR_DB_PATH
 
 SIMULATION_STATE_PATH = os.path.join(BASE_DIR, "simulation_state.json")
+_simulation_feed = ui_helpers.SimulationFeed(SIMULATION_STATE_PATH)
 
 # Subsystem Imports with Safe Fallbacks
 from blackbox.recorder import get_blackbox_conn, get_window_rows
@@ -228,9 +216,6 @@ _last_io_counters = {
     "net_out": 0
 }
 
-_sim_last_state_hash = None
-_sim_dynamic_history = []
-_last_sim_live_cpu = 20.0
 _telemetry_history_buffer = []
 
 # Persistent FocusOS fallback WorkloadStateManager & throttled Layer 1 metrics cache
@@ -249,134 +234,25 @@ _fallback_layer1_cache = {
 
 def get_daemon_status():
     """Checks if background cognios_as_daemon process is running and retrieves live metrics."""
-    daemon_pid = None
-    is_running = False
-    start_time = None
-    bb_db_path = _resolve_blackbox_db_path()
-    telem_db_path = _resolve_db_path()
-
-    # 1. Check .cognios_daemon.pid file
-    pid_file = os.path.join(BASE_DIR, ".cognios_daemon.pid")
-    if os.path.exists(pid_file):
-        try:
-            with open(pid_file, "r") as f:
-                pdata = json.load(f)
-                target_pid = pdata.get("pid")
-                if target_pid and psutil.pid_exists(target_pid):
-                    daemon_pid = target_pid
-                    is_running = True
-                    start_time = pdata.get("start_time")
-        except Exception:
-            pass
-
-    # 2. Process table inspection if not found via pid file
-    if not is_running:
-        for proc in psutil.process_iter(['pid', 'name', 'cmdline', 'create_time']):
-            try:
-                name = proc.info.get('name') or ''
-                cmdline = proc.info.get('cmdline') or []
-                cmd_str = " ".join(cmdline)
-                if "cognios_as_daemon.py" in cmd_str or name == "cognios-daemon":
-                    daemon_pid = proc.info['pid']
-                    is_running = True
-                    start_time = proc.info.get('create_time')
-                    break
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                pass
-
-    # 3. Fallback: check if BlackBox heartbeat was updated within the last 8 seconds
-    if not is_running:
-        last_beat = sqlite_queries.probe_blackbox_heartbeat(bb_db_path)
-        if last_beat and (time.time() - last_beat) < 8.0:
-            is_running = True
-            if not start_time:
-                start_time = last_beat
-
-    wal_mode = False
-    latency_ms = 0
-    db_to_check = telem_db_path if os.path.exists(telem_db_path) else (bb_db_path if os.path.exists(bb_db_path) else None)
-    probe = sqlite_queries.probe_sqlite_wal_latency(db_to_check)
-    if probe is not None:
-        latency_ms, mode_str = probe
-        wal_mode = mode_str == "WAL"
-
-    uptime_str = "Stopped"
-    if is_running:
-        if start_time:
-            uptime_seconds = max(0, time.time() - start_time)
-            hours, rem = divmod(uptime_seconds, 3600)
-            minutes, seconds = divmod(rem, 60)
-            days, hours = divmod(hours, 24)
-            if days > 0:
-                uptime_str = f"{int(days)}d {int(hours)}h {int(minutes)}m"
-            elif hours > 0:
-                uptime_str = f"{int(hours)}h {int(minutes)}m {int(seconds)}s"
-            elif minutes > 0:
-                uptime_str = f"{int(minutes)}m {int(seconds)}s"
-            else:
-                uptime_str = f"{int(seconds)}s"
-        else:
-            uptime_str = "Active"
-
-    osd_db_path = _resolve_os_doctor_db_path()
-    return {
-        "is_running": is_running,
-        "pid": daemon_pid,
-        "db_mode": "WAL" if wal_mode else "DELETE",
-        "uptime_str": uptime_str,
-        "latency_ms": latency_ms if is_running else 0,
-        "os_doctor_db_path": osd_db_path,
-        "os_doctor_db_exists": os.path.exists(osd_db_path),
-    }
+    return daemon_control.status(
+        BASE_DIR,
+        _resolve_db_path(),
+        _resolve_blackbox_db_path(),
+        _resolve_os_doctor_db_path(),
+        time.time(),
+    )
 
 
 def start_daemon_process():
     """Starts cognios_as_daemon in the background."""
     if get_daemon_status()["is_running"]:
         return True, "Daemon is already running."
-    try:
-        script = os.path.join(BASE_DIR, "cognios_as_daemon.py")
-        log_path = os.path.join(BASE_DIR, "telemetry_daemon.log")
-        log_file = open(log_path, "a")
-        proc = subprocess.Popen(
-            [sys.executable, script],
-            stdout=log_file,
-            stderr=log_file,
-            cwd=BASE_DIR,
-            start_new_session=True,
-        )
-        time.sleep(0.5)
-        return True, f"Daemon started (PID {proc.pid})."
-    except Exception as e:
-        return False, str(e)
+    return daemon_control.start(BASE_DIR, sys.executable)
 
 
 def stop_daemon_process():
     """Stops cognios_as_daemon process."""
-    killed = 0
-    pid_file = os.path.join(BASE_DIR, ".cognios_daemon.pid")
-    if os.path.exists(pid_file):
-        try:
-            with open(pid_file, "r") as f:
-                d = json.load(f)
-                p = d.get("pid")
-                if p and psutil.pid_exists(p):
-                    os.kill(p, signal.SIGTERM)
-                    killed += 1
-            os.remove(pid_file)
-        except Exception:
-            pass
-
-    for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
-        try:
-            cmd = " ".join(proc.info.get('cmdline') or [])
-            name = proc.info.get('name') or ''
-            if "cognios_as_daemon.py" in cmd or name == "cognios-daemon":
-                proc.terminate()
-                killed += 1
-        except Exception:
-            pass
-    return True, f"Stopped {killed} daemon process(es)."
+    return daemon_control.stop(BASE_DIR)
 
 
 # =====================================================================
@@ -385,64 +261,7 @@ def stop_daemon_process():
 
 def get_active_simulation():
     """Returns active simulation payload if enabled, otherwise None."""
-    if os.path.exists(SIMULATION_STATE_PATH):
-        try:
-            with open(SIMULATION_STATE_PATH, "r") as f:
-                data = json.load(f)
-                if data.get("active", False):
-                    return data
-        except Exception:
-            pass
-    return None
-
-
-def _get_sim_cache_key() -> str:
-    sim = get_active_simulation()
-    if not sim:
-        return ""
-    try:
-        return json.dumps(sim, sort_keys=True)
-    except Exception:
-        return str(sim)
-
-
-def _calculate_tick_fluctuation(workload, base_cpu, base_ram, base_read, base_write, t_sec):
-    wl = str(workload).lower()
-    if "browse" in wl:
-        cycle = math.sin(t_sec * 0.9) * 2.0 + random.gauss(0, 0.7)
-        spike = random.choices([0.0, random.uniform(3.0, 5.5)], weights=[0.82, 0.18])[0]
-        cpu = round(base_cpu + cycle + spike, 1)
-        ram = round(base_ram + math.sin(t_sec * 0.05) * 0.8 + random.gauss(0, 0.2), 1)
-        d_r = round(max(0.0, base_read + random.choices([0.0, random.uniform(0.5, 2.5)], weights=[0.85, 0.15])[0]), 1)
-        d_w = round(max(0.0, base_write + random.choices([0.0, random.uniform(0.2, 1.2)], weights=[0.9, 0.1])[0]), 1)
-        cpu = max(2.0, min(20.0, cpu))
-        ram = max(15.0, min(36.0, ram))
-    elif "video" in wl:
-        cycle = math.sin(t_sec * 1.5) * 1.1 + random.gauss(0, 0.35)
-        cpu = round(base_cpu + cycle, 1)
-        ram = round(base_ram + math.sin(t_sec * 0.02) * 0.4 + random.gauss(0, 0.1), 1)
-        d_r = round(max(0.0, base_read + random.gauss(0, 0.04)), 1)
-        d_w = round(max(0.0, base_write + random.gauss(0, 0.08)), 1)
-        cpu = max(6.0, min(25.0, cpu))
-        ram = max(15.0, min(32.0, ram))
-    elif "idle" in wl:
-        cpu = round(base_cpu + random.gauss(0, 0.2), 1)
-        ram = round(base_ram + random.gauss(0, 0.08), 1)
-        d_r = 0.0
-        d_w = round(max(0.0, random.choices([0.0, 0.1], weights=[0.95, 0.05])[0]), 1)
-        cpu = max(0.2, min(5.0, cpu))
-        ram = max(10.5, min(17.0, ram))
-    else:  # Coding
-        cycle = math.sin(t_sec * 0.4) * 2.5 + random.gauss(0, 0.8)
-        spike = random.choices([0.0, random.uniform(4.0, 8.5)], weights=[0.86, 0.14])[0]
-        cpu = round(base_cpu + cycle + spike, 1)
-        ram = round(base_ram + math.sin(t_sec * 0.08) * 1.2 + random.gauss(0, 0.3), 1)
-        d_r = round(max(0.0, base_read + random.choices([0.0, random.uniform(1.0, 3.5)], weights=[0.85, 0.15])[0]), 1)
-        d_w = round(max(0.0, base_write + random.choices([0.0, random.uniform(2.0, 5.5)], weights=[0.85, 0.15])[0]), 1)
-        cpu = max(7.0, min(65.0, cpu))
-        ram = max(15.0, min(48.0, ram))
-
-    return cpu, ram, d_r, d_w
+    return _simulation_feed.get_active()
 
 
 def _get_cached_active_interface() -> str:
@@ -461,245 +280,26 @@ def _get_cached_active_interface() -> str:
 
 
 def _read_fresh_sqlite_layer1(db_path: str, max_age_sec: float = 15.0):
-    """
-    Reads the most recent fresh layer1_sys row (and optional predecessor for delta rates)
-    from SQLite without running any /proc or psutil sweeps.
-    Returns (metrics_dict, meta_dict) or None when DB is absent, empty, or stale.
-    """
-    pair = sqlite_queries.fetch_latest_layer1_pair(db_path)
-    if pair is None:
-        return None
-    latest, prev = pair
-
-    ts_latest = to_utc_epoch(latest.get("timestamp"))
-    if ts_latest is None or (time.time() - ts_latest) > max_age_sec:
-        return None
-
-    cpu_pct = float(latest.get("cpu_usage_percent") or 0.0)
-    iowait_pct = float(latest.get("cpu_iowait_percent") or 0.0)
-    user_pct = 0.0
-    sys_pct = 0.0
-    idle_pct = round(max(0.0, min(100.0, 100.0 - cpu_pct)), 2)
-    sample_interval = 1.0
-    net_in_mbps = None
-    net_out_mbps = None
-
-    if prev is not None:
-        ts_prev = to_utc_epoch(prev.get("timestamp"))
-        dt = (ts_latest - ts_prev) if (ts_prev is not None and ts_latest > ts_prev) else 0.0
-        if 0.0 < dt <= 10.0:
-            sample_interval = round(dt, 3)
-            u0, u1 = prev.get("cpu_user_time"), latest.get("cpu_user_time")
-            s0, s1 = prev.get("cpu_system_time"), latest.get("cpu_system_time")
-            i0, i1 = prev.get("cpu_idle_time"), latest.get("cpu_idle_time")
-            io0, io1 = prev.get("cpu_iowait_time"), latest.get("cpu_iowait_time")
-            if None not in (u0, u1, s0, s1, i0, i1):
-                du = max(0.0, float(u1) - float(u0))
-                ds = max(0.0, float(s1) - float(s0))
-                di = max(0.0, float(i1) - float(i0))
-                dio = max(0.0, float(io1) - float(io0)) if (io0 is not None and io1 is not None) else 0.0
-                dtot = du + ds + di + dio
-                if dtot > 0.0:
-                    user_pct = round(max(0.0, min(100.0, (du / dtot) * 100.0)), 2)
-                    sys_pct = round(max(0.0, min(100.0, (ds / dtot) * 100.0)), 2)
-
-            r0, r1 = prev.get("net_bytes_recv"), latest.get("net_bytes_recv")
-            tx0, tx1 = prev.get("net_bytes_sent"), latest.get("net_bytes_sent")
-            if None not in (r0, r1, tx0, tx1):
-                net_in_mbps = max(0.0, round(((float(r1) - float(r0)) * 8.0) / (1_000_000.0 * dt), 2))
-                net_out_mbps = max(0.0, round(((float(tx1) - float(tx0)) * 8.0) / (1_000_000.0 * dt), 2))
-
-    mem_used = latest.get("memory_used")
-    mem_avail = latest.get("memory_available")
-    mem_total = (
-        int(mem_used) + int(mem_avail)
-        if (mem_used is not None and mem_avail is not None)
-        else None
-    )
-
-    metrics = {
-        "timestamp": latest.get("timestamp"),
-        "cpu_usage_percent": cpu_pct,
-        "cpu_sample_valid": True,
-        "cpu_sample_interval": sample_interval,
-        "cpu_iowait_percent": iowait_pct,
-        "memory_percent": float(latest.get("memory_percent") or 0.0),
-        "memory_used": int(mem_used or 0),
-        "memory_available": int(mem_avail or 0),
-        "load_avg1": float(latest.get("load_avg_1") or 0.0),
-        "load_avg5": float(latest.get("load_avg_5") or 0.0),
-        "load_avg15": float(latest.get("load_avg_15") or 0.0),
-        "disk_read": float(latest.get("disk_read_mb_s") or 0.0),
-        "disk_write": float(latest.get("disk_write_mb_s") or 0.0),
-        "net_rate_mb_s": latest.get("net_rate_mb_s"),
-        "total_processes": int(latest.get("total_processes") or 0),
-        "running_processes": int(latest.get("running_processes") or 0),
-    }
-    meta = {
-        "memory_total": mem_total,
-        "user_percent": user_pct,
-        "system_percent": sys_pct,
-        "idle_percent": idle_pct,
-        "net_in_mbps": net_in_mbps,
-        "net_out_mbps": net_out_mbps,
-    }
-    return metrics, meta
+    return telemetry_helpers.read_fresh_layer1(db_path, time.time(), max_age_sec)
 
 
 def _build_live_system_metrics_from_layer1(metrics: dict, meta: dict) -> dict:
     global _telemetry_history_buffer
-
-    cpu_pct = float(metrics.get("cpu_usage_percent") or 0.0)
-    mem_pct = float(metrics.get("memory_percent") or 0.0)
-    mem_used = float(metrics.get("memory_used") or 0.0)
-    mem_avail = float(metrics.get("memory_available") or 0.0)
-    mem_total = meta.get("memory_total")
-    if not mem_total:
-        mem_total = mem_used + mem_avail
-
-    mem_used_gb = round(mem_used / (1024**3), 2)
-    mem_total_gb = round(float(mem_total) / (1024**3), 1) if mem_total else 0.0
-
-    disk_read_mb = round(max(0.0, float(metrics.get("disk_read") or 0.0)), 1)
-    disk_write_mb = round(max(0.0, float(metrics.get("disk_write") or 0.0)), 1)
-
-    net_in_mb = meta.get("net_in_mbps")
-    net_out_mb = meta.get("net_out_mbps")
-    if net_in_mb is None or net_out_mb is None:
-        net_rate_mb_s = float(metrics.get("net_rate_mb_s") or 0.0)
-        total_mbps = max(0.0, round(net_rate_mb_s * 8.0 * (1024 * 1024 / 1_000_000.0), 2))
-        net_in_mb = round(total_mbps * 0.5, 2) if net_in_mb is None else float(net_in_mb)
-        net_out_mb = round(total_mbps * 0.5, 2) if net_out_mb is None else float(net_out_mb)
-
-    total_procs = int(metrics.get("total_processes") or 0)
-    running_procs = int(metrics.get("running_processes") or total_procs)
-
-    now_str = _parse_timestamp(metrics.get("timestamp"))
-    _telemetry_history_buffer.append({
-        "timestamp": now_str,
-        "cpu": cpu_pct,
-        "ram": mem_pct,
-        "disk_read": disk_read_mb,
-        "disk_write": disk_write_mb,
-    })
-    if len(_telemetry_history_buffer) > 120:
-        _telemetry_history_buffer.pop(0)
-
-    iowait_pct = metrics.get("cpu_iowait_percent")
-    idle_pct = meta.get("idle_percent")
-    if idle_pct is None:
-        idle_pct = round(max(0.0, min(100.0, 100.0 - cpu_pct)), 2)
-
-    return {
-        "timestamp": now_str,
-        "cpu_pct": cpu_pct,
-        "cpu_sample_valid": bool(metrics.get("cpu_sample_valid", True)),
-        "cpu_sample_interval": float(metrics.get("cpu_sample_interval") or 0.0),
-        "cpu_user_pct": float(meta.get("user_percent") or 0.0),
-        "cpu_sys_pct": float(meta.get("system_percent") or 0.0),
-        "cpu_idle_pct": float(idle_pct),
-        "cpu_iowait_pct": round(float(iowait_pct), 2) if iowait_pct is not None else 0.0,
-        "memory_pct": mem_pct,
-        "memory_used_gb": mem_used_gb,
-        "memory_total_gb": mem_total_gb,
-        "load_avg1": round(float(metrics.get("load_avg1") or 0.0), 2),
-        "load_avg5": round(float(metrics.get("load_avg5") or 0.0), 2),
-        "load_avg15": round(float(metrics.get("load_avg15") or 0.0), 2),
-        "disk_read_mb": disk_read_mb,
-        "disk_write_mb": disk_write_mb,
-        "net_in_mb": float(net_in_mb),
-        "net_out_mb": float(net_out_mb),
-        "total_procs": total_procs,
-        "running_procs": running_procs,
-        "net_interface": _get_cached_active_interface(),
-    }
+    live, history_row = telemetry_helpers.build_live_metrics(
+        metrics, meta, _parse_timestamp, _get_cached_active_interface()
+    )
+    _telemetry_history_buffer.append(history_row)
+    _telemetry_history_buffer = _telemetry_history_buffer[-120:]
+    return live
 
 
 @_ttl_cache(ttl=1.0)
-def _cached_live_system_metrics(_sim_key: str, db_path: str) -> dict:
-    global _last_io_counters, _telemetry_history_buffer, _sim_last_state_hash, _sim_dynamic_history, _last_sim_live_cpu
+def _cached_live_system_metrics(db_path: str) -> dict:
+    global _last_io_counters, _telemetry_history_buffer
 
-    # Check if active simulation is broadcasting
     sim = get_active_simulation()
     if sim:
-        workload = sim.get("workload", "CODING")
-        base_cpu = float(sim.get("cpu_pct", 20.0))
-        base_ram = float(sim.get("memory_pct", 30.0))
-        base_net_in = float(sim.get("net_in_mb", 0.05))
-        base_net_out = float(sim.get("net_out_mb", 0.05))
-        base_read = float(sim.get("disk_read_mb", 0.2))
-        base_write = float(sim.get("disk_write_mb", 0.5))
-
-        current_hash = f"{workload}_{base_cpu}_{base_ram}_{base_net_in}"
-        now = time.time()
-
-        if _sim_last_state_hash != current_hash:
-            _sim_last_state_hash = current_hash
-            _sim_dynamic_history = []
-            for i in range(60, 0, -1):
-                t_past = now - i
-                t_str = time.strftime("%H:%M:%S", time.localtime(t_past))
-                c_p, r_p, dr_p, dw_p = _calculate_tick_fluctuation(workload, base_cpu, base_ram, base_read, base_write, t_past)
-                _sim_dynamic_history.append({
-                    "timestamp": t_str,
-                    "cpu": c_p,
-                    "ram": r_p,
-                    "disk_read": dr_p,
-                    "disk_write": dw_p
-                })
-
-        live_cpu, live_ram, live_read, live_write = _calculate_tick_fluctuation(workload, base_cpu, base_ram, base_read, base_write, now)
-        _last_sim_live_cpu = live_cpu
-
-        wl_lower = workload.lower()
-        if "browse" in wl_lower:
-            burst = random.choices([1.0, random.uniform(2.5, 6.0)], weights=[0.75, 0.25])[0]
-            n_in = max(0.01, round(base_net_in * burst + random.gauss(0, 0.005), 3))
-            n_out = max(0.002, round(base_net_out * (burst * 0.3) + random.gauss(0, 0.002), 3))
-        elif "video" in wl_lower:
-            flutter = 1.0 + math.sin(now * 2.0) * 0.08 + random.gauss(0, 0.03)
-            n_in = max(0.02, round(base_net_in * flutter, 3))
-            n_out = max(0.02, round(base_net_out * flutter, 3))
-        elif "idle" in wl_lower:
-            n_in = max(0.0001, round(base_net_in + random.gauss(0, 0.0002), 4))
-            n_out = max(0.0001, round(base_net_out + random.gauss(0, 0.0002), 4))
-        else:  # Coding
-            burst = random.choices([1.0, random.uniform(1.8, 3.5)], weights=[0.88, 0.12])[0]
-            n_in = max(0.001, round(base_net_in * burst, 3))
-            n_out = max(0.001, round(base_net_out * burst, 3))
-
-        now_str = time.strftime("%H:%M:%S", time.localtime(now))
-        _sim_dynamic_history.append({
-            "timestamp": now_str,
-            "cpu": live_cpu,
-            "ram": live_ram,
-            "disk_read": live_read,
-            "disk_write": live_write
-        })
-        if len(_sim_dynamic_history) > 120:
-            _sim_dynamic_history.pop(0)
-
-        total_gb = round(psutil.virtual_memory().total / (1024**3), 1)
-        used_gb = round(total_gb * (live_ram / 100.0), 2)
-        load1 = round(live_cpu / 10.0, 2)
-
-        return {
-            "timestamp": now_str,
-            "cpu_pct": live_cpu,
-            "memory_pct": live_ram,
-            "memory_used_gb": used_gb,
-            "memory_total_gb": total_gb,
-            "load_avg1": load1,
-            "load_avg5": round(load1 * 0.95, 2),
-            "load_avg15": round(load1 * 0.90, 2),
-            "disk_read_mb": live_read,
-            "disk_write_mb": live_write,
-            "net_in_mb": n_in,
-            "net_out_mb": n_out,
-            "total_procs": 420 + random.randint(-3, 3),
-            "running_procs": len(sim.get("processes", [])) or 4,
-            "net_interface": "eth0 (simulated stream)"
-        }
+        return _simulation_feed.live_metrics(sim, psutil.virtual_memory().total, time.time())
 
     # Prefer atomic cached Layer 1 snapshot or fresh SQLite layer1_sys row (zero /proc + psutil sweeps)
     cached_l1 = get_cached_layer1_snapshot(max_age_sec=5.0, include_meta=True)
@@ -808,14 +408,14 @@ def _cached_live_system_metrics(_sim_key: str, db_path: str) -> dict:
 
 def get_live_system_metrics():
     """Fetches real-time system metrics (CPU, RAM, Disk I/O, Network)."""
-    return _cached_live_system_metrics(_get_sim_cache_key(), _resolve_db_path())
+    return _cached_live_system_metrics(_resolve_db_path())
 
 
 @_ttl_cache(ttl=1.0)
-def _cached_telemetry_history(limit: int, db_path: str, _sim_key: str) -> pd.DataFrame:
+def _cached_telemetry_history(limit: int, db_path: str) -> pd.DataFrame:
     sim = get_active_simulation()
-    if sim and _sim_dynamic_history:
-        return pd.DataFrame(_sim_dynamic_history[-limit:])
+    if sim and _simulation_feed.history:
+        return pd.DataFrame(_simulation_feed.history[-limit:])
 
     df = sqlite_queries.fetch_telemetry_history_df(db_path, limit)
     if df is not None and not df.empty:
@@ -847,132 +447,14 @@ def _cached_telemetry_history(limit: int, db_path: str, _sim_key: str) -> pd.Dat
 
 
 def _read_fresh_sqlite_processes(max_age_sec: float = 15.0):
-    """
-    Reads the most recent Layer 2 process snapshot from SQLite if fresh (<= max_age_sec).
-    Returns a deduplicated list of process dicts without running any /proc sweep, or None
-    when the database is absent, empty, or stale (daemon offline).
-    """
-    row_dict = sqlite_queries.fetch_latest_layer2_row(_resolve_db_path())
-    if not row_dict:
-        return None
-
-    ts_epoch = to_utc_epoch(row_dict.get("timestamp"))
-    if ts_epoch is None or (time.time() - ts_epoch) > max_age_sec:
-        return None
-
-    by_pid = {}
-    for idx in range(1, 6):
-        pid = row_dict.get(f"cpu_{idx}_pid")
-        name = row_dict.get(f"cpu_{idx}_name") or ""
-        if pid is None or (int(pid) <= 0 and not name):
-            continue
-        pid_int = int(pid)
-        entry = by_pid.setdefault(
-            pid_int,
-            {
-                "pid": pid_int,
-                "ppid": row_dict.get(f"cpu_{idx}_ppid") or 0,
-                "name": str(name or f"proc_{pid_int}"),
-                "status": str(row_dict.get(f"cpu_{idx}_status") or "running"),
-                "cpu_peak": 0.0,
-                "ram_peak": None,
-                "open_fds": 0,
-            },
-        )
-        entry["cpu_peak"] = max(entry["cpu_peak"], float(row_dict.get(f"cpu_{idx}_cpu_peak") or 0.0))
-
-    for idx in range(1, 6):
-        pid = row_dict.get(f"ram_{idx}_pid")
-        name = row_dict.get(f"ram_{idx}_name") or ""
-        if pid is None or (int(pid) <= 0 and not name):
-            continue
-        pid_int = int(pid)
-        ram_val = float(row_dict.get(f"ram_{idx}_peak") or 0.0)
-        fds_val = int(float(row_dict.get(f"ram_{idx}_open_fds") or 0))
-        entry = by_pid.get(pid_int)
-        if entry is None:
-            by_pid[pid_int] = {
-                "pid": pid_int,
-                "ppid": row_dict.get(f"ram_{idx}_ppid") or 0,
-                "name": str(name or f"proc_{pid_int}"),
-                "status": str(row_dict.get(f"ram_{idx}_status") or "running"),
-                "cpu_peak": 0.0,
-                "ram_peak": ram_val,
-                "open_fds": fds_val,
-            }
-        else:
-            entry["ram_peak"] = ram_val
-            entry["open_fds"] = fds_val
-            if not entry.get("name") and name:
-                entry["name"] = str(name)
-
-    if not by_pid:
-        return None
-
-    try:
-        total_ram = psutil.virtual_memory().total or 1
-    except Exception:
-        total_ram = 1
-    num_cores = psutil.cpu_count() or 1
-    default_affinity = list(range(num_cores))
-
-    results = []
-    for pid_int, item in by_pid.items():
-        rss_mb = item["ram_peak"]
-        nice = 0
-        num_threads = 1
-
-        # Enrich single-PID scheduling/RSS metadata if the same process is alive locally (zero /proc sweep)
-        try:
-            p_obj = psutil.Process(pid_int)
-            with p_obj.oneshot():
-                if p_obj.name() == item["name"]:
-                    if rss_mb is None:
-                        rss_mb = round(p_obj.memory_info().rss / (1024.0 * 1024.0), 2)
-                    try:
-                        nice = p_obj.nice()
-                    except (psutil.AccessDenied, AttributeError):
-                        nice = 0
-                    try:
-                        num_threads = p_obj.num_threads()
-                    except (psutil.AccessDenied, AttributeError):
-                        num_threads = 1
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
-            pass
-
-        rss_mb_val = round(float(rss_mb or 0.0), 2)
-        rss_bytes = int(round(rss_mb_val * 1024.0 * 1024.0))
-        ram_pct = round((rss_bytes / total_ram) * 100.0, 2)
-        cpu_pct = round(float(item["cpu_peak"] or 0.0), 1)
-        cpu_norm = round(cpu_pct / max(1, num_cores), 2)
-
-        results.append({
-            "pid": pid_int,
-            "ppid": item["ppid"],
-            "name": item["name"],
-            "cpu": cpu_pct,
-            "cpu_percent": cpu_pct,
-            "cpu_normalized": cpu_norm,
-            "ram": ram_pct,
-            "memory_percent": ram_pct,
-            "rss_bytes": rss_bytes,
-            "rss_mb": rss_mb_val,
-            "memory_rss_mb": rss_mb_val,
-            "rss_human": _format_bytes_human(rss_bytes),
-            "status": item["status"],
-            "nice": nice,
-            "affinity": list(default_affinity),
-            "num_threads": num_threads,
-            "open_fds": item["open_fds"],
-            "is_valid": True,
-        })
-
-    return results
+    return telemetry_helpers.read_fresh_processes(
+        _resolve_db_path(), time.time(), _format_bytes_human, max_age_sec
+    )
 
 
 def get_telemetry_history(limit=60):
     """Retrieves history of CPU & RAM metrics from DB or live ring-buffer."""
-    return _cached_telemetry_history(int(limit), _resolve_db_path(), _get_sim_cache_key())
+    return _cached_telemetry_history(int(limit), _resolve_db_path())
 
 
 @_ttl_cache(ttl=1.0)
@@ -985,17 +467,7 @@ def get_top_processes_list(limit=10):
     """Retrieves live active process list (PID, Name, CPU%, RAM%)."""
     sim = get_active_simulation()
     if sim and sim.get("processes"):
-        base_cpu = float(sim.get("cpu_pct", 25.0))
-        live_cpu = _last_sim_live_cpu if _last_sim_live_cpu > 0 else base_cpu
-        ratio = (live_cpu / base_cpu) if base_cpu > 0 else 1.0
-
-        dynamic_procs = []
-        for p in sim["processes"]:
-            p_copy = dict(p)
-            p_copy["cpu"] = round(max(0.1, p["cpu"] * ratio + random.gauss(0, 0.2)), 1)
-            dynamic_procs.append(p_copy)
-        dynamic_procs = sorted(dynamic_procs, key=lambda x: x["cpu"], reverse=True)
-        return dynamic_procs[:limit]
+        return _simulation_feed.process_rows(sim, limit)
 
     db_procs = _read_fresh_sqlite_processes()
     if db_procs:
@@ -1009,7 +481,7 @@ def get_top_processes_list(limit=10):
 
 
 @_ttl_cache(ttl=2.0)
-def _cached_extended_processes_list(limit: int, _sim_key: str) -> list[dict]:
+def _cached_extended_processes_list(limit: int) -> list[dict]:
     sim = get_active_simulation()
     if sim and sim.get("processes"):
         return get_top_processes_list(limit=limit)
@@ -1033,7 +505,7 @@ def _cached_extended_processes_list(limit: int, _sim_key: str) -> list[dict]:
 
 def get_extended_processes_list(limit: int = 20) -> list[dict]:
     """Return extended active process snapshot (up to `limit` rows) with TTL caching."""
-    return [dict(p) for p in _cached_extended_processes_list(int(limit), _get_sim_cache_key())]
+    return [dict(p) for p in _cached_extended_processes_list(int(limit))]
 
 
 # =====================================================================
@@ -1060,7 +532,6 @@ def _cached_os_doctor_anomaly_score(
     alerts_db_path: str,
     telem_db_path: str,
     os_doctor_db_path: str,
-    _sim_key: str,
 ) -> dict:
     host_adapted_count = _count_host_adapted_models()
     cal_info = _cached_os_doctor_calibration_status(os_doctor_db_path)
@@ -1118,7 +589,6 @@ def get_os_doctor_anomaly_score():
             _resolve_alerts_db_path(),
             _resolve_db_path(),
             _resolve_os_doctor_db_path(),
-            _get_sim_cache_key(),
         )
     )
 
@@ -1412,47 +882,7 @@ def get_latest_focusos_state():
 
     sim = get_active_simulation()
     if sim:
-        sim_cpu = float(_last_sim_live_cpu if _last_sim_live_cpu > 0 else (sim.get("cpu_pct") or sim.get("cpu") or 25.0))
-        sim_ram = float(sim.get("memory_pct") or sim.get("ram") or 30.0)
-        wl = sim.get("workload", "CODING").upper()
-        top_p = sim.get("top_process")
-        if not top_p or top_p == "system":
-            if "COD" in wl: top_p = "code"
-            elif "BROW" in wl: top_p = "chrome"
-            elif "VIDEO" in wl: top_p = "zoom"
-            elif "COMPIL" in wl: top_p = "gcc"
-            else: top_p = "systemd"
-
-        intensity = str(sim.get("intensity", "Medium")).lower()
-        if "heavy" in intensity:
-            default_cpu_attr, default_ram_attr = 0.88, 0.82
-        elif "light" in intensity:
-            default_cpu_attr, default_ram_attr = 0.62, 0.58
-        else:
-            default_cpu_attr, default_ram_attr = 0.78, 0.72
-
-        ev = sim.get("evidence")
-        if not ev:
-            ev = [
-                {"process": top_p, "signal": f"{top_p} active workload threads ({sim_cpu:.1f}% CPU)"},
-                {"signal": f"Calibrated synthetic simulation ({sim.get('intensity', 'Medium')} {wl})"}
-            ]
-
-        conf = sim.get("confidence", 95.0)
-        score_val = (float(conf) / 100.0) if float(conf) > 1.0 else float(conf)
-
-        return {
-            "workload": wl,
-            "state": sim.get("state", "CONFIRMED"),
-            "cpu_attribution": float(sim.get("cpu_attribution") or default_cpu_attr),
-            "ram_attribution": float(sim.get("ram_attribution") or default_ram_attr),
-            "score": score_val,
-            "system_cpu": sim_cpu,
-            "system_memory": sim_ram * 240.0,
-            "top_process": top_p,
-            "evidence": ev,
-            "consecutive_cycles": int(sim.get("consecutive_cycles", 10)),
-        }
+        return _simulation_feed.focusos_state(sim)
 
     telem_db_path = _resolve_db_path()
     row_dict = sqlite_queries.fetch_latest_workload_event_row(telem_db_path)
@@ -1546,7 +976,7 @@ def get_latest_focusos_state():
 
 
 @_ttl_cache(ttl=1.0)
-def _cached_processor_affinity_matrix(_sim_key: str) -> dict:
+def _cached_processor_affinity_matrix() -> dict:
     try:
         from collectors.cpu_topology import get_topology
         topo = get_topology()
@@ -1572,20 +1002,7 @@ def _cached_processor_affinity_matrix(_sim_key: str) -> dict:
 
     sim = get_active_simulation()
     if sim:
-        workload = sim.get("workload", "CODING").lower()
-        live_cpu = _last_sim_live_cpu if _last_sim_live_cpu > 0 else float(sim.get("cpu_pct", 20.0))
-        per_core = []
-        for i in range(total_cpus):
-            is_p = (i in p_cores)
-            if "coding" in workload:
-                core_load = (live_cpu * random.uniform(1.1, 1.5)) if is_p else (live_cpu * random.uniform(0.2, 0.5))
-            elif "video" in workload:
-                core_load = (live_cpu * 2.0) if i in p_cores[:3] else (live_cpu * 0.3)
-            elif "browse" in workload:
-                core_load = (live_cpu * 1.8) if i in p_cores[:2] else (live_cpu * 0.4)
-            else:  # Idle
-                core_load = random.uniform(0.2, 2.0)
-            per_core.append(round(max(0.2, min(100.0, core_load + random.gauss(0, 0.4))), 1))
+        per_core = _simulation_feed.per_core_loads(sim, total_cpus, p_cores)
     else:
         monitor = get_cpu_monitor()
         last_measurement = monitor.get_last_measurement()
@@ -1612,7 +1029,7 @@ def _cached_processor_affinity_matrix(_sim_key: str) -> dict:
 
 def get_processor_affinity_matrix():
     """Generates core allocation matrix and live utilization for Performance and Efficiency cores."""
-    return _cached_processor_affinity_matrix(_get_sim_cache_key())
+    return _cached_processor_affinity_matrix()
 
 
 @_ttl_cache(ttl=1.0)
@@ -1898,73 +1315,8 @@ def get_forensic_event_chain(scrub_minutes=0):
 
 
 def format_ai_response_to_html(md_text: str) -> str:
-    """Converts LLM markdown output into beautifully structured HTML for the terminal container."""
-    if not md_text:
-        return "<p style='color:#64748b;'>No AI analysis available.</p>"
-
-    text = md_text.strip()
-    text = re.sub(r"\*\*(.*?)\*\*", r"<strong>\1</strong>", text)
-
-    lines = text.split("\n")
-    formatted_chunks = []
-    in_list = False
-    list_type = "ul"
-
-    for line in lines:
-        stripped = line.strip()
-        if not stripped:
-            if in_list:
-                formatted_chunks.append(f"</{list_type}>")
-                in_list = False
-            continue
-
-        is_header = False
-        header_title = ""
-
-        if stripped.startswith("###"):
-            header_title = stripped.lstrip("#").strip()
-            is_header = True
-        else:
-            for kw in ["Executive Summary", "Key Observations", "Root Cause & Mitigation", "Recommendations", "Issue Overview", "Key Findings", "System Analysis", "Event Chain Reconstructed", "Diagnostic Recommendation"]:
-                if kw in stripped and (stripped.startswith(kw) or ":" in stripped or len(stripped) < 45):
-                    header_title = kw
-                    is_header = True
-                    break
-
-        if is_header:
-            if in_list:
-                formatted_chunks.append(f"</{list_type}>")
-                in_list = False
-            clean_title = re.sub(r"^(⚡|🔍|🎯|💡|⚠️|📌|\*|:)*\s*", "", header_title).strip()
-            formatted_chunks.append(f"<h4 style='color:#00f5c4; font-size:13px; font-weight:800; font-family:\"JetBrains Mono\", monospace; text-transform:uppercase; letter-spacing:1px; margin-top:14px; margin-bottom:6px; border-bottom:1px solid rgba(0, 245, 196, 0.15); padding-bottom:4px;'>{clean_title}</h4>")
-            continue
-
-        if stripped.startswith("- ") or stripped.startswith("* "):
-            if not in_list:
-                list_type = "ul"
-                formatted_chunks.append("<ul style='margin:4px 0 10px 0; padding-left:18px;'>")
-                in_list = True
-            content = stripped[2:]
-            formatted_chunks.append(f"<li style='margin-bottom:4px; color:#e2e8f0;'>{content}</li>")
-        elif re.match(r"^\d+\.\s", stripped):
-            if not in_list:
-                list_type = "ol"
-                formatted_chunks.append("<ol style='margin:4px 0 10px 0; padding-left:18px;'>")
-                in_list = True
-            content = re.sub(r"^\d+\.\s*", "", stripped)
-            formatted_chunks.append(f"<li style='margin-bottom:4px; color:#e2e8f0;'>{content}</li>")
-        else:
-            if in_list:
-                formatted_chunks.append(f"</{list_type}>")
-                in_list = False
-            clean_p = re.sub(r"^(⚡|🔍|🎯|💡|⚠️|📌)\s*", "", stripped)
-            if clean_p:
-                formatted_chunks.append(f"<p style='margin-bottom:8px; line-height:1.6;'>{clean_p}</p>")
-
-    if in_list:
-        formatted_chunks.append(f"</{list_type}>")
-
-    return "".join(formatted_chunks)
+    """Compatibility export for dashboard views and extensions."""
+    return ui_helpers.format_ai_response_to_html(md_text)
 
 
 def get_ai_post_mortem(user_query=None, scrub_minutes=0):

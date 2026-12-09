@@ -499,6 +499,27 @@ print(json.dumps({"sqlite_calls": sqlite_calls, "fit_calls": fit_calls, "importe
                 with self.assertRaises(sqlite3.OperationalError):
                     conn.execute("INSERT INTO t VALUES (99)")
 
+    def test_09_dashboard_ui_glue_is_split_from_data_provider(self):
+        import inspect
+        from dashboard import data_provider as dp
+        from dashboard import ui_helpers
+
+        dp_src = (REPO_ROOT / "dashboard" / "data_provider.py").read_text(encoding="utf-8")
+        self.assertLessEqual(len(dp_src.splitlines()), 1400)
+        self.assertNotIn("_sim_key", inspect.signature(dp._cached_live_system_metrics).parameters)
+        self.assertNotIn("_sim_key", inspect.signature(dp._cached_telemetry_history).parameters)
+        self.assertNotIn("_sim_key", inspect.signature(dp._cached_processor_affinity_matrix).parameters)
+
+        markdown = "### Executive Summary\n- **CPU** remained stable"
+        self.assertEqual(dp.format_ai_response_to_html(markdown), ui_helpers.format_ai_response_to_html(markdown))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "simulation.json")
+            feed = ui_helpers.SimulationFeed(state_path)
+            self.assertIsNone(feed.get_active())
+            Path(state_path).write_text(json.dumps({"active": True, "workload": "IDLE"}), encoding="utf-8")
+            self.assertEqual(feed.get_active()["workload"], "IDLE")
+
 
 if __name__ == "__main__":
     unittest.main()
