@@ -1311,7 +1311,7 @@ def flag_anomaly(
 
     target_db_path = db_path or DB_PATH
     wl_table = workloads_cfg if workloads_cfg is not None else WORKLOADS
-    models = load_available_models(workloads_cfg=wl_table)
+    models = load_available_models(workloads_cfg=workloads_cfg)
 
     if not models:
         msg = "[predict] DEGRADED STATE: No trained models found. Cannot start ML prediction."

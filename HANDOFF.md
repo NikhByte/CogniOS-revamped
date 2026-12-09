@@ -2,12 +2,12 @@
 
 > **Handoff Rule:** Read this file **first** at the start of every run on `CogniOS-revamped`, verify live state (`git status --short`, `gh pr list`, `jules tasks list`), and update every section below before finishing the run. Only record directly observed commits, file paths, PR/task states, and post-edit test/benchmark results.
 >
-> **Last Updated:** `2026-12-09 17:05 IST` (completed `R1.1`: prevented unprivileged one-way `nice` depression in `actuation.rs` & `focusos/optimisation.py`; moving to `R1.2`)
+> **Last Updated:** `2026-12-09 17:10 IST` (completed `R1.2`: fixed FocusOS-to-Doctor confidence sync & `HOST_WORKLOADS` reload across daemon restarts; moving to `R1.3`)
 
 ## 1. Project Overview
 * **Goal:** Stabilize, simplify, and maintain **CogniOS** (`NikhByte/CogniOS-revamped`) following [RECOVERY_PLAN.md](RECOVERY_PLAN.md) cleanly across **Codex** and **Antigravity** sessions, keeping PR #1–#15 Rust migrations (`rust/focusos_kernel`) green while fixing host safety, calibration, and UI truthfulness before picking up parked ambitious items.
 * **Tech Stack:** Python `>=3.11` (runtime venv `.venv` on Python 3.14), Rust + PyO3 (`maturin`, `abi3-py310` crate `rust/focusos_kernel`), SQLite (WAL mode), NumPy, Pandas, `scikit-learn==1.9.1`, `xgboost==3.4.1`, `joblib==1.6.0`, Streamlit, Plotly, PySide6, Groq (`groq`) & Gemini (`google-genai`), `/proc` + `/sys` + PSI Linux telemetry.
-* **Current Phase:** Executing [RECOVERY_PLAN.md](RECOVERY_PLAN.md) (`Phase R0` & `R1.1` **done**; next **`R1.2`** — FocusOS confidence starvation & OS Doctor `HOST_WORKLOADS` reload).
+* **Current Phase:** Executing [RECOVERY_PLAN.md](RECOVERY_PLAN.md) (`Phase R0`, `R1.1`, `R1.2` **done**; next **`R1.3`** — canonical `OS_DOCTOR_DB_PATH` & calibration health diagnostics).
 
 ## 2. Completed Work (Done)
 * **PRs #1, #3–#11 & Direct Rust Migrations (`d8500c3`..`8c08d4d`, `aabe057`):**
@@ -35,6 +35,8 @@
   * Audited `jules insights list` (paused net-new Jules tasks and added `R1.5`–`R1.7` recursively to `RECOVERY_PLAN.md`), added `[tool.pytest.ini_options] pythonpath = ["."]` to `pyproject.toml`, expanded `.github/workflows/code-health.yml` to run `RUSTFLAGS="-D warnings" cargo test` + full `.venv/bin/pytest -v`, and added Rust freshness build check to `start.sh`.
 * **Completed `R1.1` (`allow_bg_depress` Unprivileged Gate on `main`):**
   * Fixed `rust/focusos_kernel/src/actuation.rs` and `focusos/optimisation.py` so `allow_bg_depress` requires `has_cap_sys_nice` OR (`target_nice < 0` with non-empty `target_candidates`), preventing unprivileged `BROWSING` (`target_nice=0, bg_nice=2`) from depressing non-restorable host processes; added parity tests in `tests/test_rust_actuation_rollback.py`.
+* **Completed `R1.2` (`FocusOS conf` Sync & `HOST_WORKLOADS` Reload on `main`):**
+  * Added `sync_doctor_workload_from_state()` (`_doctor_workload_lock`) in `cognios_as_daemon.py` (`max(score, ml_confidence)` when `CONFIRMED`/`OPTIMIZED`, `>= 0.70` when `IDLE`), fixed `flag_anomaly()` in `os_doctor/i_forest_predict.py` to pass `workloads_cfg` to `load_available_models()`, updated `os_doctor/rule_diagnosis.py` and `os_doctor/llm_layer.py` to prefer/hot-reload verified `HOST_WORKLOADS` scalers, and added `test_07` in `tests/test_rust_calibrator_and_persistence.py`.
 * **Audited Remaining `P2 | impact=MEDIUM` Candidates on `main`:**
   * `9636c8c5` (BlackBox Rust/TTL caching) and `443e6326` (JSON vocab/Rust scoring/`inplace_predict`) are largely already implemented.
   * `e064841f` / `32e73be3` (in-memory daemon ring buffers serving live FocusOS `predict_live_workload()` and OS Doctor `flag_anomaly()` windows in `cognios_as_daemon.py` without steady-state SQLite `SELECT`s) remain as the follow-up `P2` target once `86534f1d` merges.
@@ -44,14 +46,14 @@
   * Prior to merging any Stitch PR, review full diff + test locally; comment in natural language as `@NikhByte` if ambiguous, fix minor issues directly, and always explain changes to the user before merging.
 
 ## 3. Current State & Blockers
-* **Working (`main` @ `70f7411` + `R1.1`, `.venv` rebuilt):**
+* **Working (`main` @ `ea0550e` + `R1.2`, `.venv` rebuilt):**
   * `RUSTFLAGS="-D warnings" cargo test --manifest-path rust/focusos_kernel/Cargo.toml`: **`14 passed; 0 failed`** (`0` warnings).
   * `maturin develop --release`: **`0` compiler warnings** (`focusos-kernel-0.1.0`).
-  * `.venv/bin/pytest -q`: **`115 passed, 1 warning in 27.23s`** (external `google/genai/types.py:42` `DeprecationWarning` only).
-  * `.venv/bin/python -W default::ResourceWarning -m unittest discover -s tests -q`: **`Ran 115 tests in 26.172s`, `OK`** (`2` `<sys>:0` interpreter-exit `ResourceWarning`s remain).
+  * `.venv/bin/pytest -q`: **`116 passed, 1 warning in 28.04s`** (external `google/genai/types.py:42` `DeprecationWarning` only).
+  * `.venv/bin/python -W default::ResourceWarning -m unittest discover -s tests -q`: **`Ran 115 tests in 26.172s`, `OK`** (`R1.1`; full pytest `116 passed` after `R1.2`).
   * `./start.sh --profile-overhead`: exited cleanly with `0` warnings (`models_loaded: 4`).
 * **Active / In-Progress:**
-  * `0` open GitHub PRs; executing `RECOVERY_PLAN.md` sequentially (`R0` & `R1.1` done; moving to **`R1.2`**).
+  * `0` open GitHub PRs; executing `RECOVERY_PLAN.md` sequentially (`R0`, `R1.1`, `R1.2` done; moving to **`R1.3`**).
 * **Constraints / Gotchas:**
   * `tests/test_code_health.py` forbids SQLite connections, network calls, and `sklearn.fit()` at module import time in non-test `.py` files, and requires all non-test `.py` modules to remain reachable from the 6 `ENTRYPOINTS` (`main.py`, `cognios_as_daemon.py`, `dashboard/app.py`, `os_doctor/os_doctor_db.py`, `os_doctor/i_forest_train.py`, `focusos/models/classifier.py`).
   * Pruned heavy packages (`sqlalchemy`, `matplotlib`, `seaborn`, `umap`) must remain absent (enforced in `.github/workflows/code-health.yml`).

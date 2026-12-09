@@ -18,10 +18,12 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
+import cognios_as_daemon
 import config
 from config import OS_DOCTOR_MODELS_DIR, WORKLOADS
 from focusos.kernel import force_python_fallback, is_rust_kernel_active
-from os_doctor import alerts_db, llm_layer
+from focusos.state_manager import WorkloadState
+from os_doctor import alerts_db, i_forest_predict, llm_layer, rule_diagnosis
 from os_doctor.featuring import (
     HOST_CALIBRATED_FEATURES,
     ML_FEATURES,
@@ -34,6 +36,7 @@ from os_doctor.i_forest_predict import (
     JsonIsolationForest,
     RollingIQRCalibrator,
     evaluate_anomaly_tick,
+    flag_anomaly,
     load_available_models,
     verify_forest_manifest_entry,
 )
@@ -540,6 +543,112 @@ class TestRustCalibratorAndPersistence(unittest.TestCase):
             persisted = load_calibrator_state(osd_db)
             self.assertEqual(persisted[2]["total_confirmed_ticks"], 16)
             self.assertEqual(persisted[2]["sample_count"], 16)
+
+    def test_07_daemon_sync_populates_calibrator_and_reloads_host_models(self):
+        """FocusOS daemon state sync unblocks calibrator ticks and flag_anomaly/rule_diagnosis reload HOST_WORKLOADS."""
+        df_coding, ts_coding = generate_linux_workload_dataframe(2, n_rows=260, seed=91)
+        df_coding["memory_percent"] = 27.5
+        mem_idx = ML_FEATURES.index("memory_percent")
+
+        prev_id, prev_conf = cognios_as_daemon._get_workload_for_doctor()
+        prev_rule_bases = llm_layer._rule_baselines
+        prev_rule_sig = llm_layer._rule_baselines_sig
+        try:
+            # 1. IDLE & rule-confirmed workloads yield >= 0.65 confidence; OBSERVING resets conf to 0.0
+            self.assertEqual(
+                cognios_as_daemon.sync_doctor_workload_from_state(
+                    {"state": WorkloadState.IDLE, "workload": "IDLE", "score": 0.0, "ml_confidence": 0.0}
+                ),
+                (0, 0.70),
+            )
+            self.assertEqual(
+                cognios_as_daemon.sync_doctor_workload_from_state(
+                    {"state": WorkloadState.CONFIRMED, "workload": "CODING", "score": 0.84, "ml_confidence": 0.0}
+                ),
+                (2, 0.84),
+            )
+            self.assertEqual(
+                cognios_as_daemon.sync_doctor_workload_from_state(
+                    {"state": WorkloadState.OBSERVING, "workload": "GAMING", "score": 0.60, "ml_confidence": 0.0}
+                ),
+                (2, 0.0),
+            )
+            self.assertEqual(
+                cognios_as_daemon.sync_doctor_workload_from_state(
+                    {"state": WorkloadState.OPTIMIZED, "workload": "CODING", "score": 0.84, "ml_confidence": 0.0}
+                ),
+                (2, 0.84),
+            )
+            self.assertEqual(cognios_as_daemon._get_workload_for_doctor(), (2, 0.84))
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                host_dir = os.path.join(tmpdir, "host_models")
+                os.makedirs(host_dir, exist_ok=True)
+                custom_host_cfg = {}
+                for wid, entry in WORKLOADS.items():
+                    df_w, _ = generate_linux_workload_dataframe(wid, n_rows=260, seed=91 + wid)
+                    if wid == 2:
+                        df_w["memory_percent"] = 27.5
+                    m_path = os.path.join(host_dir, os.path.basename(entry["model_path"]))
+                    s_path = os.path.join(host_dir, os.path.basename(entry["scaler_path"]))
+                    fit_and_export_from_dataframe(wid, df_w, model_path=m_path, scaler_path=s_path)
+                    custom_host_cfg[wid] = {
+                        "name": entry["name"],
+                        "table": entry["table"],
+                        "model_path": m_path,
+                        "scaler_path": s_path,
+                    }
+
+                osd_db = os.path.join(tmpdir, "os_doctor.db")
+                temp_db = os.path.join(tmpdir, "telemetry.db")
+                healthy_row = df_coding.median(numeric_only=True).to_dict()
+                raw_df = pd.DataFrame([healthy_row], columns=ML_FEATURES)
+                loaded_snapshots = []
+                real_loader = i_forest_predict.load_available_models
+
+                def spy_loader(workloads_cfg=None):
+                    res = real_loader(workloads_cfg=workloads_cfg)
+                    loaded_snapshots.append((workloads_cfg, res))
+                    return res
+
+                recorded_alerts = []
+                with patch.object(config, "HOST_WORKLOADS", custom_host_cfg), \
+                     patch.object(i_forest_predict, "load_available_models", side_effect=spy_loader), \
+                     patch.object(
+                         i_forest_predict,
+                         "get_inference_payload_predict",
+                         return_value=(raw_df, np.zeros((1, len(ML_FEATURES))), {"sys_id": 1, "timestamp": ts_coding[0]}),
+                     ):
+                    flag_anomaly(
+                        get_workload_id=cognios_as_daemon._get_workload_for_doctor,
+                        max_ticks=1,
+                        poll_interval=0.0,
+                        db_path=temp_db,
+                        os_doctor_db_path=osd_db,
+                        alert_writer=lambda payload, meta: recorded_alerts.append((payload, meta)),
+                        enable_host_refit=False,
+                    )
+
+                self.assertEqual(len(loaded_snapshots), 1)
+                self.assertIsNone(loaded_snapshots[0][0])
+                self.assertAlmostEqual(float(loaded_snapshots[0][1][2]["scaler"].center_[mem_idx]), 27.5, places=1)
+                self.assertEqual(recorded_alerts, [])
+                self.assertEqual(get_host_reservoir_count(osd_db, 2), 1)
+
+                # 2. rule_diagnosis & llm_layer pick up host baselines and hot-reload when host scaler changes
+                with patch.object(config, "HOST_WORKLOADS", custom_host_cfg):
+                    llm_layer._rule_baselines = None
+                    llm_layer._rule_baselines_sig = None
+                    baselines = rule_diagnosis.load_all_baselines()
+                    self.assertAlmostEqual(baselines[2]["center"]["memory_percent"], 27.5, places=1)
+                    cached = llm_layer._get_rule_baselines()
+                    self.assertAlmostEqual(cached[2]["center"]["memory_percent"], 27.5, places=1)
+        finally:
+            with cognios_as_daemon._doctor_workload_lock:
+                cognios_as_daemon._current_doctor_workload["id"] = prev_id
+                cognios_as_daemon._current_doctor_workload["confidence"] = prev_conf
+            llm_layer._rule_baselines = prev_rule_bases
+            llm_layer._rule_baselines_sig = prev_rule_sig
 
 
 if __name__ == "__main__":

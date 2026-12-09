@@ -20,6 +20,7 @@ import os
 
 import numpy as np
 
+import config
 from config import WORKLOADS
 from os_doctor.featuring import ML_FEATURES, load_scaler
 
@@ -187,10 +188,30 @@ def load_all_baselines(workloads_cfg: dict | None = None) -> dict[int, dict]:
     Missing workloads are silently skipped.
     """
     wl_table = workloads_cfg if workloads_cfg is not None else WORKLOADS
+    host_table = getattr(config, "HOST_WORKLOADS", None) if workloads_cfg is None else None
     baselines: dict[int, dict] = {}
     for wid, cfg in wl_table.items():
         scaler_path = cfg["scaler_path"]
+        host_entry = host_table.get(wid) if isinstance(host_table, dict) else None
+        if (
+            host_entry
+            and os.path.exists(host_entry["model_path"])
+            and os.path.exists(host_entry["scaler_path"])
+        ):
+            try:
+                from os_doctor.i_forest_predict import verify_forest_manifest_entry
 
+                verify_forest_manifest_entry(
+                    host_entry["model_path"],
+                    int(wid),
+                    str(host_entry.get("name", cfg["name"])),
+                )
+                scaler_path = host_entry["scaler_path"]
+            except Exception:
+                scaler_path = cfg["scaler_path"]
+
+        if not os.path.exists(scaler_path):
+            scaler_path = cfg["scaler_path"]
         if not os.path.exists(scaler_path):
             continue
 
