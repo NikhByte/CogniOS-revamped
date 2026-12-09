@@ -2,12 +2,12 @@
 
 > **Handoff Rule:** Read this file **first** at the start of every run on `CogniOS-revamped`, verify live state (`git status --short`, `gh pr list`, `jules tasks list`), and update every section below before finishing the run. Only record directly observed commits, file paths, PR/task states, and post-edit test/benchmark results.
 >
-> **Last Updated:** `2026-12-10 02:16 IST` (completed **`TD3` Truthful Linux Actuation Modes**; next: `TD4`)
+> **Last Updated:** `2026-12-10 02:22 IST` (completed **`TD4` Deterministic-First Optional LLM Client**; next: `TD5`)
 
 ## 1. Project Overview
 * **Goal:** Stabilize, simplify, and maintain **CogniOS** (`NikhByte/CogniOS-revamped`) following [RECOVERY_PLAN.md](RECOVERY_PLAN.md) cleanly across **Codex** and **Antigravity** sessions, keeping PR #1–#15 Rust migrations (`rust/focusos_kernel`) green while fixing host safety, calibration, and UI truthfulness before picking up parked ambitious items.
 * **Tech Stack:** Python `>=3.11` (runtime venv `.venv` on Python 3.14), Rust + PyO3 (`maturin`, `abi3-py310` crate `rust/focusos_kernel`), SQLite (WAL mode), NumPy, Pandas, `scikit-learn==1.9.1`, `xgboost==3.4.1`, Streamlit, Plotly, optional `PySide6` (`desktop` extra), Groq (`groq`) & Gemini (`google-genai`), `/proc` + `/sys` + PSI Linux telemetry.
-* **Current Phase:** [RECOVERY_PLAN.md](RECOVERY_PLAN.md) **`Phase R0`–`Phase R4` and `TD1`–`TD3` DONE**; `TD4` is the next ordered tech-debt item.
+* **Current Phase:** [RECOVERY_PLAN.md](RECOVERY_PLAN.md) **`Phase R0`–`Phase R4` and `TD1`–`TD4` DONE**; `TD5` is the next ordered tech-debt item.
 
 ## 2. Completed Work (Done)
 * **PRs #1, #3–#11 & Direct Rust Migrations (`d8500c3`..`8c08d4d`, `aabe057`):**
@@ -75,6 +75,10 @@
   * Added explicit `CAP_SYS_NICE`, user-cgroup-v2, and `ADVISORY_ONLY` detection. Unprivileged live sessions no longer make irreversible positive-nice changes; they return non-success advisory records instead.
   * Rust actuation and restoration now expose `applied`, `verified`, and `status`, with readback checks for nice, CPU affinity, and I/O priority. Python persists only fully applied + verified kernel changes and keeps partial/no-op/dry-run/advisory outcomes out of `optimization_events`.
   * Added neutral systemd user slices for future transient scopes, `NoNewPrivileges=true`, no ambient capability grants, install/uninstall lifecycle coverage, and focused truth/installer tests.
+* **Completed `TD4` (Deterministic-First Optional LLM Client):**
+  * Added import-safe `utils/llm_client.py` as the single owner of lazy Groq/Gemini/opt-in Ollama selection, runtime settings, timeouts, retries, and deterministic fallback behavior.
+  * OS Doctor now builds a complete rule diagnosis first and allows an optional provider to polish only cause/action wording; issue, severity, confidence, and offline output remain deterministic.
+  * BlackBox now answers offline from replay evidence, optionally summarizes that evidence, preserves topic/security guards and bounded history, and keeps the public `ask_groq()` wrapper for compatibility without duplicated provider setup.
 * **Audited Remaining `P2 | impact=MEDIUM` Candidates on `main`:**
   * `9636c8c5` (BlackBox Rust/TTL caching) and `443e6326` (JSON vocab/Rust scoring/`inplace_predict`) are largely already implemented.
   * `e064841f` / `32e73be3` (in-memory daemon ring buffers serving live FocusOS `predict_live_workload()` and OS Doctor `flag_anomaly()` windows in `cognios_as_daemon.py` without steady-state SQLite `SELECT`s) remain as the follow-up `P2` target once `86534f1d` merges.
@@ -84,24 +88,24 @@
   * Prior to merging any Stitch PR, review full diff + test locally; comment in natural language as `@NikhByte` if ambiguous, fix minor issues directly, and always explain changes to the user before merging.
 
 ## 3. Current State & Blockers
-* **Working (`main` @ `d1e9175` + `TD3`, `.venv` rebuilt):**
+* **Working (`main` @ `b713c7a` + `TD4`, `.venv` rebuilt):**
   * `RUSTFLAGS="-D warnings" cargo test --manifest-path rust/focusos_kernel/Cargo.toml`: **`18 passed; 0 failed`** (`0` warnings).
   * `maturin develop --release`: **`0` compiler warnings** (`focusos-kernel-0.1.0`).
-  * `.venv/bin/pytest -q`: **`145 passed, 10 subtests passed, 1 warning in 21.34s`** (external `google/genai/types.py:42` `DeprecationWarning` only).
-  * `.venv/bin/python -W error::ResourceWarning -m unittest discover -s tests -q`: **`Ran 145 tests in 19.569s`, `OK`** (`0` ResourceWarnings).
+  * `.venv/bin/pytest -q`: **`161 passed, 10 subtests passed in 20.20s`** (`0` warnings; provider SDKs no longer import eagerly).
+  * `.venv/bin/python -W error::ResourceWarning -m unittest discover -s tests -q`: **`Ran 161 tests in 19.124s`, `OK`** (`0` ResourceWarnings).
   * `bash -n install.sh uninstall.sh` + `systemd-analyze verify packaging/systemd/user/*.slice`: **clean**.
-  * `.venv/bin/python overhead.py --ticks 40 --hotspots`: FocusOS tick mean `0.87 ms`, in-memory ring snapshot `0.0256 ms`; Rust combined `0.095 ms`, `0.173 ms` 50k-SQLite.
+  * `.venv/bin/python overhead.py --ticks 40 --hotspots`: OS Doctor `0.45 ms`, FocusOS tick mean `0.97 ms`, in-memory ring snapshot `0.0260 ms`; Rust combined `0.094 ms`, `0.174 ms` 50k-SQLite.
   * GitHub Actions CI: `4834239` (`perf(r3.5)...`) **`SUCCESS`**.
   * Live daemon (`cognios_as_daemon.py`) + Streamlit (`http://127.0.0.1:8501`): verified across all 4 views + Config/Help dialogs (`0` UI exceptions, `0` log errors, clean `SIGTERM` shutdown `exit 0`, `graceful_shutdown=1`, `process_state_registry=0`, `os_doctor.db` `6` calibration ticks).
 * **Active / In-Progress:**
-  * `0` open GitHub PRs; **`R0`–`R4` and `TD1`–`TD3` complete**. Next ordered item is `TD4` (single optional deterministic-first LLM client).
+  * `0` open GitHub PRs; **`R0`–`R4` and `TD1`–`TD4` complete**. Next ordered item is `TD5` (Rust/Python parity and workload-classifier decision).
 * **Constraints / Gotchas:**
   * `tests/test_code_health.py` forbids SQLite connections, network calls, and `sklearn.fit()` at module import time in non-test `.py` files, and requires all non-test `.py` modules to remain reachable from the 6 `ENTRYPOINTS` (`main.py`, `cognios_as_daemon.py`, `dashboard/app.py`, `os_doctor/os_doctor_db.py`, `os_doctor/i_forest_train.py`, `focusos/models/classifier.py`).
   * Pruned heavy packages (`sqlalchemy`, `matplotlib`, `seaborn`, `umap`) must remain absent (enforced in `.github/workflows/code-health.yml`).
   * Do **not** implement parked `A1`–`A5` items from `RECOVERY_PLAN.md` Section 5 while stabilizing `R1`–`R4`.
 
 ## 4. Next Steps (Immediate TODOs)
-1. **Execute `RECOVERY_PLAN.md` Section 7 in strict order:** next is `TD4` (consolidated optional LLM client), followed by `TD5`, one verified item per commit.
+1. **Execute `RECOVERY_PLAN.md` Section 7 in strict order:** next is `TD5` (Rust/Python parity and workload-classifier cleanup), one verified item per commit.
 2. **Checkpoint after every completed item:** Keep `RECOVERY_PLAN.md` and `HANDOFF.md` synced cleanly for seamless Codex <-> Antigravity continuation.
 
 ## 5. File Map (Important Files Only)
