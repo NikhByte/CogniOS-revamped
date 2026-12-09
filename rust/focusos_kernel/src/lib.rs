@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
+mod actuation;
 mod os_doctor_core;
 mod proc_scanner;
 mod telemetry;
@@ -137,7 +138,7 @@ pub(crate) fn round_places(val: f64, decimals: i32) -> f64 {
 }
 
 #[inline]
-fn match_bucket_internal(proc_name: &str) -> Option<&'static str> {
+pub(crate) fn match_bucket_internal(proc_name: &str) -> Option<&'static str> {
     if proc_name.is_empty() {
         return None;
     }
@@ -150,7 +151,7 @@ fn match_bucket_internal(proc_name: &str) -> Option<&'static str> {
 }
 
 #[inline]
-fn is_protected_internal(proc_name: &str) -> bool {
+pub(crate) fn is_protected_internal(proc_name: &str) -> bool {
     if proc_name.is_empty() {
         return true;
     }
@@ -1774,6 +1775,9 @@ fn focusos_kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(telemetry::get_cached_linux_layer1_rs, m)?)?;
     m.add_function(wrap_pyfunction!(telemetry::reset_linux_layer1_state_rs, m)?)?;
     m.add_function(wrap_pyfunction!(os_doctor_core::evaluate_kernel_guardrails_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(actuation::discover_policy_candidates_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(actuation::apply_policy_batch_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(actuation::restore_batch_rs, m)?)?;
     m.add_class::<RustIsolationForest>()?;
     m.add_class::<proc_scanner::RustProcScanner>()?;
     m.add_class::<telemetry::RustLayer1Collector>()?;

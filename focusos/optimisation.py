@@ -10,8 +10,10 @@ import psutil
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from config import DB_PATH, RULE_SYSTEM_CPU_CONTENTION
+from focusos.kernel import get_rust_kernel
 from focusos.rules.process_vocab import is_protected_process, match_process_to_bucket
 from focusos.process_state import (
+    _ensure_loaded,
     _registry,
     save_original,
     save_originals_batch,
@@ -22,6 +24,13 @@ from focusos.process_state import (
 import db
 
 _SELF_UID = os.geteuid() if hasattr(os, "geteuid") else None
+try:
+    _CLK_TCK = float(os.sysconf("SC_CLK_TCK"))
+except (AttributeError, ValueError, OSError):
+    _CLK_TCK = 100.0
+
+_ORIG_MATCH_PROCESS_TO_BUCKET = match_process_to_bucket
+_ORIG_SAVE_ORIGINAL = save_original
 
 
 def _has_cap_sys_nice() -> bool:
@@ -73,6 +82,31 @@ def is_protected(proc: psutil.Process) -> bool:
         return False
     except (psutil.NoSuchProcess, psutil.ZombieProcess):
         return True
+
+
+_ORIG_IS_PROTECTED = is_protected
+
+
+def _can_use_rust_actuation() -> bool:
+    """Return True when the Linux Rust batch actuation fast path should be used."""
+    if sys.platform != "linux":
+        return False
+    kernel = get_rust_kernel()
+    if kernel is None or not hasattr(kernel, "apply_policy_batch_rs"):
+        return False
+    piter = getattr(psutil, "process_iter", None)
+    if (
+        getattr(piter, "__module__", None) != "psutil"
+        or getattr(piter, "__name__", None) != "process_iter"
+    ):
+        return False
+    if is_protected is not _ORIG_IS_PROTECTED:
+        return False
+    if match_process_to_bucket is not _ORIG_MATCH_PROCESS_TO_BUCKET:
+        return False
+    if save_original is not _ORIG_SAVE_ORIGINAL:
+        return False
+    return True
 
 
 def get_cores():
@@ -142,6 +176,64 @@ def apply_policy(policy_dict: dict, state: dict, conn=None) -> list[dict]:
     else:
         fg_cores = []
         bg_cores = []
+
+    if _can_use_rust_actuation():
+        kernel = get_rust_kernel()
+        target_db = _ensure_loaded()
+        tracked_pids = [int(p) for p in _registry.keys()]
+        io_priority_high = policy_dict.get("io_priority") == "high"
+        actions_log, newly_saved_entries = kernel.apply_policy_batch_rs(
+            str(workload),
+            int(target_nice),
+            int(bg_nice),
+            bool(affinity_pin),
+            [int(c) for c in fg_cores],
+            [int(c) for c in bg_cores],
+            bool(io_priority_high),
+            [int(p) for p in target_pids],
+            tracked_pids,
+            bool(_has_cap_sys_nice()),
+            _CLK_TCK,
+        )
+        entries_to_persist = []
+        for entry in newly_saved_entries:
+            pid = int(entry["pid"])
+            if pid not in _registry:
+                state_entry = {
+                    "pid": pid,
+                    "name": entry.get("name", ""),
+                    "create_time": float(entry.get("create_time", 0.0)),
+                    "starttime_ticks": entry.get("starttime_ticks"),
+                    "original_nice": int(entry.get("original_nice", 0)),
+                    "original_affinity": list(entry.get("original_affinity") or []),
+                    "original_ionice": entry.get("original_ionice"),
+                    "policy": workload,
+                    "timestamp": now,
+                }
+                _registry[pid] = state_entry
+                entries_to_persist.append(state_entry)
+
+        if entries_to_persist:
+            save_originals_batch(entries_to_persist, db_path=target_db)
+
+        if conn is not None and actions_log:
+            for rec in actions_log:
+                if rec.get("success"):
+                    db_events.append((
+                        now,
+                        int(rec["pid"]),
+                        rec["process_name"],
+                        workload,
+                        "nice",
+                        rec["old_value"],
+                        rec["new_value"],
+                        rec["reason"],
+                        1,
+                    ))
+            if db_events:
+                db.write_optimization_events_batch(conn, db_events)
+
+        return actions_log
 
     target_candidates = []
     bg_candidates = []

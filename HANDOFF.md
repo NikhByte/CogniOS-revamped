@@ -2,12 +2,12 @@
 
 > **Handoff Rule:** Read this file **first** at the start of every run on `CogniOS-revamped`, verify live state (`git status --short`, `gh pr list`, `jules tasks list`), and update every section below before finishing the run. Only record directly observed commits, file paths, PR/task states, and post-edit test/benchmark results.
 >
-> **Last Updated:** `2026-12-09 11:12 IST` (merged PR #14 @ `d4260b8`, fixed SQLite connection leaks on `main`, launched Jules task `86534f1d-da84-49f1-be1b-3c29f8b2bd9b`)
+> **Last Updated:** `2026-12-09 15:52 IST` (reviewed, conflict-resolved, optimized & verified PR #15 / Jules task `86534f1d-da84-49f1-be1b-3c29f8b2bd9b` on branch `stitch/rust-batch-actuation-rollback-jm0-86534f1d-da84-49f1-be1b-3c29f8b2bd9b`, awaiting user merge approval)
 
 ## 1. Project Overview
 * **Goal:** Build and continuously optimize **CogniOS** (`NikhByte/CogniOS-revamped`), a user-space Linux OS observability, workload classification/scheduling (**FocusOS**), anomaly detection (**OS Doctor**), and 30-minute forensic replay (**BlackBox**) platform, migrating hot telemetry/ML paths to GIL-free **Rust (PyO3)** while closing `google-labs-stitch[bot]` PRs from Jules v2 insights (`impact=HIGH` and `P1`/`P2` priorities first).
 * **Tech Stack:** Python `>=3.11` (runtime venv `.venv` on Python 3.14), Rust + PyO3 (`maturin`, `abi3-py310` crate `rust/focusos_kernel`), SQLite (WAL mode), NumPy, Pandas, `scikit-learn==1.9.1`, `xgboost==3.4.1`, `joblib==1.6.0`, Streamlit, Plotly, PySide6, Groq (`groq`) & Gemini (`google-genai`), `/proc` + `/sys` + PSI Linux telemetry.
-* **Current Phase:** Continuous Rust migration & PR loop (`P1` insights + PR #14 merged & hardened on `main` @ `d4260b8`; **`P2 | impact=MEDIUM` Rust batch actuation task `86534f1d-da84-49f1-be1b-3c29f8b2bd9b` is `ACTIVE` in Jules**).
+* **Current Phase:** Reviewing & hardening PR #15 (`stitch/rust-batch-actuation-rollback-jm0-86534f1d-da84-49f1-be1b-3c29f8b2bd9b`, Jules task `86534f1d-da84-49f1-be1b-3c29f8b2bd9b`) prior to user merge approval.
 
 ## 2. Completed Work (Done)
 * **PRs #1, #3–#11 & Direct Rust Migrations (`d8500c3`..`8c08d4d`, `aabe057`):**
@@ -24,11 +24,14 @@
     2. Added `persist_host_tick_and_calibrator_state(...)` in `os_doctor/os_doctor_db.py` + `_persist_lock` / `_snapshot_calibrator_payload` in `RollingIQRCalibrator` so reservoir append + calibrator upsert commit in one serialized WAL transaction.
     3. Wrapped `flag_anomaly()` polling loop in `finally: refitter.wait_for_pending(timeout=10.0)` and added `test_06_host_models_dir_override_and_serialized_tick_persistence`.
 * **PR #14 Merged & Hardened on `main` (`d4260b8`, Jules task `246134e6-28ef-4de8-a298-2aa79d7b9300`):**
-  * Merged [PR #14](https://github.com/NikhByte/CogniOS-revamped/pull/14) (`state: MERGED`, `0` open PRs; CI runs `48146822579` & `48146811516` `SUCCESS`): added `RustProcScanner` in `rust/focusos_kernel/src/proc_scanner.rs`, registered it in `rust/focusos_kernel/src/lib.rs`, wired `ProcessSnapshotPublisher` and `ProcessMonitor` in `collectors/process_monitor.py` (with `_can_use_rust_proc_scanner()` guarding `force_python_fallback()`, non-Linux hosts, and monkeypatched `psutil.process_iter` / exclusion hooks), and added `tests/test_rust_proc_scanner.py`.
-  * Hardened PR #14 in commit `f039971` before merge: stack `[u8; 4096]` `read_proc_into`, reusable `PathBuf`, byte-slice `/proc/<pid>/status` parser (`parse_pid_status_bytes`) with early exit when `need_invol=false`, `(pid, starttime_ticks, raw_comm)` name caching (skipping `cmdline` for `pid==2 || ppid==2` with `rss_pages==0`), `std::thread::scope` 2/4-worker chunking (`>=160` / `>=320` PIDs), `ProcessSnapshotPublisher.start()` stale `_rust_scanner.reset()`, and `test_cached_cmdline_invalidation_and_chunked_scan` — reducing 649-PID live `/proc` scan latency from `24.26–25.90 ms` -> **`5.507 ms`** median (vs. `74.908 ms` Python fallback = **`13.60x` speedup**).
-* **SQLite Connection Leak Fixes & Next `P2 | impact=MEDIUM` Jules Task (`86534f1d-da84-49f1-be1b-3c29f8b2bd9b`):**
-  * Wrapped all unguarded `sqlite3.connect` calls in `dashboard/data_provider.py` (including `get_latest_focusos_state`, `get_daemon_status`, `get_telemetry_history`, `get_os_doctor_*`, `get_focusos_events`, `get_blackbox_*`, and `layer1_sys` Z-score fallback) and `dashboard/views/focusos_view.py` with `contextlib.closing(...)`, eliminating all 40 `cProfile`/`data_provider` `ResourceWarning`s during test discovery.
-  * Launched Jules task **`86534f1d-da84-49f1-be1b-3c29f8b2bd9b`** (`ACTIVE`, Assessment `950cad01-82d4-5f05-9be7-e8d7e1935213`, Insight `3c6a3d75-ec81-4943-a5d0-a622ef9b3e8f`) to offload per-PID `psutil` actuation/rollback (`apply_policy_batch_rs`, `restore_batch_rs`, `/proc` candidate discovery + UID protection without per-PID `proc.username()`) into `rust/focusos_kernel` under `py.allow_threads`.
+  * Merged [PR #14](https://github.com/NikhByte/CogniOS-revamped/pull/14) (`state: MERGED`; CI runs `48146822579` & `48146811516` `SUCCESS`): added `RustProcScanner` in `rust/focusos_kernel/src/proc_scanner.rs`, wired `ProcessSnapshotPublisher`/`ProcessMonitor`, and hardened `f039971` down to **`5.507 ms`** median on 649 live PIDs (`13.60x` speedup).
+* **SQLite Connection Leak Fixes on `main` (`c1cd95f`):**
+  * Wrapped all unguarded `sqlite3.connect` calls in `dashboard/data_provider.py` and `dashboard/views/focusos_view.py` with `contextlib.closing(...)`, eliminating all 40 `cProfile`/`data_provider` `ResourceWarning`s during test discovery.
+* **Live Browser + Multi-Agent Verification on `main` (`c1cd95f`):**
+  * Verified `cognios_as_daemon.py` + `streamlit run dashboard/app.py` (`http://127.0.0.1:8501`) end-to-end across all 4 pages and both modals via browser & verification subagents (zero UI exceptions/console errors, WAL active across telemetry DBs; noted unprivileged `BROWSING` `nice 0 -> +2` non-restorability, `FocusOS conf: 0.0` calibration starvation, and `ai_postmortem` fragment caching bugs for follow-up).
+* **Reviewed, Hardened & Optimized PR #15 (`950cad01`, Jules task `86534f1d-da84-49f1-be1b-3c29f8b2bd9b`, `OPEN` & awaiting merge approval):**
+  * Added `rust/focusos_kernel/src/actuation.rs` (using locked `libc 0.2.191`) and exported `discover_policy_candidates_rs`, `apply_policy_batch_rs`, and `restore_batch_rs` (all GIL-released via `py.allow_threads`) in `rust/focusos_kernel/src/lib.rs`, wired `focusos/optimisation.py` (`_can_use_rust_actuation()`) and `focusos/process_state.py` (`_can_use_rust_rollback()`), and added `tests/test_rust_actuation_rollback.py`.
+  * **Local Review Findings & Fixes on PR #15 branch:** Merged `main` (`c1cd95f`) to clear the `HANDOFF.md` conflict; eliminated a live-`/proc` `"CODING"` mutation bug in `tests/test_rust_actuation_rollback.py` (`test_02`, `test_05`) using isolated `"TEST_TARGET"` workload on target child PIDs; added `#[cfg(all(test, target_os = "linux"))]` guard on `read_pid_stat` in `actuation.rs`; added end-to-end `optimisation.apply_policy()` + double-call baseline preservation + `restore_workload_state()`, non-root `AccessDenied` rollback, truncated `comm >= 15` cmdline resolution (`jetbrains-pycha`), `bg_nice` skip parity, and concurrent GIL-release thread tests; and optimized Linux `/proc` candidate discovery from **`7.358 ms`** (original bot code on real 416-PID host) -> **`0.937 ms`** median actuation (`0.115 ms` rollback) using `opendir`/`dirfd` + `fstatat`/`openat` stack buffers, borrowed `stat` parsing, skipping redundant `/proc/<pid>/status` reads when `st_uid != 0`, `need_bg` filtering, `LIVE_PROC_META_CACHE` (`RwLock`), and a warm `RealProcPool`.
 * **Audited Remaining `P2 | impact=MEDIUM` Candidates on `main`:**
   * `9636c8c5` (BlackBox Rust/TTL caching) and `443e6326` (JSON vocab/Rust scoring/`inplace_predict`) are largely already implemented.
   * `e064841f` / `32e73be3` (in-memory daemon ring buffers serving live FocusOS `predict_live_workload()` and OS Doctor `flag_anomaly()` windows in `cognios_as_daemon.py` without steady-state SQLite `SELECT`s) remain as the follow-up `P2` target once `86534f1d` merges.
@@ -38,25 +41,26 @@
   * Prior to merging any Stitch PR, review full diff + test locally; comment in natural language as `@NikhByte` if ambiguous, fix minor issues directly, and always explain changes to the user before merging.
 
 ## 3. Current State & Blockers
-* **Working (`main` @ `d4260b8` + SQLite `closing` fix, `.venv` rebuilt for `main`):**
-  * `RUSTFLAGS="-D warnings" cargo test --manifest-path rust/focusos_kernel/Cargo.toml`: **`11 passed; 0 failed`** (`0.02s`, `0` warnings).
+* **Working (PR #15 branch `stitch/rust-batch-actuation-rollback-jm0-86534f1d-da84-49f1-be1b-3c29f8b2bd9b` merged with `main` @ `c1cd95f`, `.venv` rebuilt):**
+  * `RUSTFLAGS="-D warnings" cargo test --manifest-path rust/focusos_kernel/Cargo.toml`: **`14 passed; 0 failed`** (`0.02s`, `0` warnings).
   * `maturin develop --release`: **`0` compiler warnings** (`focusos-kernel-0.1.0`).
-  * `PYTHONPATH=. .venv/bin/pytest -q`: **`110 passed, 1 warning in 27.91s`** (external `google/genai/types.py:42` `DeprecationWarning` only).
-  * `PYTHONPATH=. .venv/bin/python -W default::ResourceWarning -m unittest discover -s tests -q`: **`Ran 110 tests in 26.592s`, `OK`** (`0` test-loop `data_provider` leaks; only 1 `<sys>:0` interpreter-exit `ResourceWarning` remains).
-  * `PYTHONPATH=. .venv/bin/python overhead.py --ticks 40 --hotspots`: `os_doctor` mean `0.525 ms` (P95 `0.767 ms`, max `0.829 ms`), `focusos` mean `1.009 ms` (P95 `0.926 ms`), `blackbox` mean `0.040 ms` (P95 `0.049 ms`), `[focusos-overhead]` `rust_active=True | 47.5x speedup` (`0.097 ms`).
+  * `PYTHONPATH=. .venv/bin/pytest -q`: **`115 passed, 1 warning in 27.09s`** (external `google/genai/types.py:42` `DeprecationWarning` only).
+  * `PYTHONPATH=. .venv/bin/python -W default::ResourceWarning -m unittest discover -s tests -q`: **`Ran 115 tests in 25.608s`, `OK`** (`2` `<sys>:0` interpreter-exit `ResourceWarning`s remain).
+  * `PYTHONPATH=. .venv/bin/python overhead.py --ticks 40 --hotspots`: `os_doctor` mean `0.438 ms` (`p95 0.537 ms`, `max 0.602 ms`), `focusos` mean `0.772 ms` (`p95 0.655 ms`, `max 12.821 ms`), `blackbox` mean `0.028 ms` (`p95 0.041 ms`, `max 0.052 ms`), `[focusos-overhead]` `rust_active=True | 47.0x speedup` (`0.092 ms`, `50k-SQLite e2e=0.170 ms`).
+  * Live 12-child `/proc` benchmark: `apply_policy_batch_rs` median **`0.937 ms`**, `restore_batch_rs` median **`0.115 ms`**.
 * **Active / In-Progress:**
-  * `0` open GitHub PRs currently; Jules task **`86534f1d-da84-49f1-be1b-3c29f8b2bd9b`** (`ACTIVE`) is generating the batch Rust actuation/rollback PR from `950cad01`.
+  * **1 open GitHub PR:** [PR #15](https://github.com/NikhByte/CogniOS-revamped/pull/15) (hardened & conflict-resolved; awaiting user approval to merge into `main`). Jules task `86534f1d-da84-49f1-be1b-3c29f8b2bd9b` is `COMPLETED`.
 * **Constraints / Gotchas:**
   * `tests/test_code_health.py` forbids SQLite connections, network calls, and `sklearn.fit()` at module import time in non-test `.py` files, and requires all non-test `.py` modules to remain reachable from the 6 `ENTRYPOINTS` (`main.py`, `cognios_as_daemon.py`, `dashboard/app.py`, `os_doctor/os_doctor_db.py`, `os_doctor/i_forest_train.py`, `focusos/models/classifier.py`).
   * `.venv` `.so` (`focusos_kernel`) must be rebuilt with `PATH="$HOME/.cargo/bin:$PATH" VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release --manifest-path rust/focusos_kernel/Cargo.toml` after any Rust changes or branch switches.
   * Pruned heavy packages (`sqlalchemy`, `matplotlib`, `seaborn`, `umap`) must remain absent (enforced in `.github/workflows/code-health.yml`).
   * `jules tasks create` rejects a `"solution"` JSON field (`400 VALIDATION_FAILED`); include implementation context inside `"description"`, targeting workspace `fd003580-c895-41e9-82af-e5f111ff8959` and Goal `CaI3DGnZRLs`.
-  * Legacy note: 1 `<sys>:0: ResourceWarning` still appears at Python interpreter shutdown under `unittest -W default::ResourceWarning` (likely a test-created thread-local SQLite handle).
+  * Known follow-up bugs identified during audit/live browser check: `.github/workflows/code-health.yml` only runs 5 of 16 test files and skips `cargo test`; `pyproject.toml` lacks pytest `pythonpath = ["."]`; unprivileged FocusOS `BROWSING` (`bg_nice=2`) depresses processes it cannot restore; `FocusOS conf: 0.0` outside `CONFIRMED` starves `RollingIQRCalibrator`; `blackbox_view.py` caches `ai_postmortem` across fragment ticks.
 
 ## 4. Next Steps (Immediate TODOs)
-1. **Monitor Jules task `86534f1d-da84-49f1-be1b-3c29f8b2bd9b` & open PR:** Check `jules tasks list -w fd003580-c895-41e9-82af-e5f111ff8959` and `gh pr list --repo NikhByte/CogniOS-revamped --state open`. Once its PR opens, inspect full diff, build/test locally (`cargo test`, `maturin develop --release`, `pytest`, `unittest`, `overhead.py`), fix minor issues or comment as `@NikhByte`, and **explain to the user before merging**.
-2. **Verify CI on `main` push:** Confirm GitHub Actions `Code Health & Baseline Tests` passes on the latest `main` commit (`d4260b8` + SQLite closing fix + `HANDOFF.md`).
-3. **Launch next `P2 | impact=MEDIUM` ring-buffer task once `86534f1d` merges:** Launch `e064841f` / `32e73be3` (`FocusWindowRingBuffer` in `rust/focusos_kernel` + zero-SQLite-`SELECT` daemon window ticks in `cognios_as_daemon.py`) via `jules tasks create -w fd003580-c895-41e9-82af-e5f111ff8959`, and update `HANDOFF.md` before ending every run.
+1. **Merge PR #15 into `main` (on user go-ahead):** Confirm CI passes on the updated PR #15 commit, merge PR #15 into `main`, delete the remote/local Stitch branch, pull `main`, and verify `.venv` stays synced on `main`.
+2. **Launch next `P2 | impact=MEDIUM` ring-buffer task once PR #15 merges:** Launch `e064841f` / `32e73be3` (`FocusWindowRingBuffer` in `rust/focusos_kernel` + zero-SQLite-`SELECT` daemon window ticks in `cognios_as_daemon.py`) via `jules tasks create -w fd003580-c895-41e9-82af-e5f111ff8959`, and address the highest-impact CI/runtime bugs (`code-health.yml` + `pyproject.toml` + `FocusOS` unprivileged `nice` guard / `ai_postmortem` staleness).
+3. **Maintain `HANDOFF.md`:** Keep updating `HANDOFF.md` after every verified change or PR merge.
 
 ## 5. File Map (Important Files Only)
 * `HANDOFF.md` - Live project handoff, status, blockers, verified test metrics, and next TODOs (check first & update every run).
@@ -68,6 +72,7 @@
 * `rust/focusos_kernel/Cargo.toml` & `rust/focusos_kernel/src/lib.rs` - Unified PyO3 Rust kernel entry point exporting FocusOS, OS Doctor, BlackBox, and Layer 1 symbols.
 * `rust/focusos_kernel/src/telemetry.rs` - Pure-Rust Linux `/proc` & `/sys` parser, `Mutex` monotonic deltas, and atomic Layer 1 snapshot cache.
 * `rust/focusos_kernel/src/proc_scanner.rs` - Single-pass GIL-released `RustProcScanner` (`/proc/<pid>/stat`, `/proc/<pid>/status`, `(pid, starttime)` peaks, top-5 RAM FD count, chunked worker scan).
+* `rust/focusos_kernel/src/actuation.rs` - GIL-released Linux `/proc` batch process candidate discovery (`discover_policy_candidates_rs`, `RealProcPool`, `RwLock` metadata cache), batch actuation (`apply_policy_batch_rs`), and `starttime_ticks`/create_time-guarded rollback (`restore_batch_rs`).
 * `rust/focusos_kernel/src/os_doctor_core.rs` - Rust `RustRollingIQRCalibrator`, `evaluate_kernel_guardrails_rs`, and `RustKernelGuardrailEvaluator` with PyO3 bindings and unit tests.
 * `collectors/layer1_system.py`, `collectors/layer2_process.py`, `collectors/process_monitor.py` - System & process collectors, shared `UnifiedProcessPublisher`/`ProcessMonitor`, and Python fallback paths.
 * `focusos/kernel.py`, `focusos/feature_engineer.py`, `focusos/models/classifier.py`, `focusos/rules/rule_engine.py`, `focusos/rules/process_vocab.json`, `focusos/optimisation.py` - FocusOS Rust bridge (`force_python_fallback()`), 7-class XGBoost + rule attribution, shared vocabulary, and priority scheduling.
@@ -76,6 +81,6 @@
 * `blackbox/recorder.py`, `blackbox/replay.py`, `blackbox/heartbeat.py`, `blackbox/nl_query.py` - 30-minute circular flight recorder, Z-score/event-chain replay, heartbeat, and forensic queries.
 * `dashboard/app.py` & `dashboard/data_provider.py` - Unified Streamlit dashboard & TTL-cached DB/snapshot data provider (`dashboard/views/*.py`).
 * `overhead.py` - Unified latency & `cProfile` benchmark harness (`os_doctor`, `focusos`, `blackbox`, `[focusos-overhead]`).
-* `tests/test_rust_proc_scanner.py`, `tests/test_rust_calibrator_and_persistence.py` & `tests/test_code_health.py` - Rust `/proc` scanner parity/latency tests, Rust calibrator/guardrail/persistence tests, and import/reachability code-health gate.
+* `tests/test_rust_proc_scanner.py`, `tests/test_rust_actuation_rollback.py`, `tests/test_rust_calibrator_and_persistence.py` & `tests/test_code_health.py` - Rust `/proc` scanner, batch actuation/rollback, calibrator/persistence, and import/reachability code-health suites.
 * `install.sh` & `.github/workflows/code-health.yml` - Setup script (builds `rust/focusos_kernel` via `maturin`) and CI test/health gate.
 * `.env.example` & `pyproject.toml` & `requirements.txt` - Environment configuration template (`GROQ_API_KEY`, etc.) and Python dependency definitions.
