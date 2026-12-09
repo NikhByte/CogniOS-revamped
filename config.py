@@ -131,7 +131,10 @@ BLACKBOX_SWAP_CRITICAL = 80.0 # critical swap usage threshold
 TRAINING_DATA_PATH = os.path.join(BASE_DIR, "blackbox", "training_vectors.jsonl")
 COLLECT_INTERVAL_SEC = 30
 ROWS_PER_VECTOR = 120  # ~2 min of telemetry per feature vector
-ANOMALY_CHECK_INTERVAL_SEC = 120  # Isolation Forest check cadence
+ANOMALY_CHECK_INTERVAL_SEC = 120  # Isolation Forest steady-state check cadence
+ANOMALY_WARMUP_POLL_SEC = 10      # Faster poll cadence while OS Doctor is warming up
+OS_DOCTOR_L1_WINDOW = 30          # ~30s contiguous L1 rows required to leave cold start
+OS_DOCTOR_L2_WINDOW = 6           # ~30s contiguous L2 (5s) rows required to leave cold start
 
 # User-editable configuration overrides from dashboard UI
 CONFIG_OVERRIDES_PATH = os.path.join(BASE_DIR, "config_overrides.json")

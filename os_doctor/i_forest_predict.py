@@ -1384,11 +1384,14 @@ def flag_anomaly(
             if stop_event is not None and stop_event.is_set():
                 break
 
+            in_warmup = False
             try:
                 workload_id, focusos_confidence = _parse_workload_input(get_workload_id())
                 raw_df, _, metadata = get_inference_payload_predict(target_db_path)
 
-                if raw_df is not None and metadata is not None:
+                if raw_df is None or metadata is None:
+                    in_warmup = True
+                else:
                     raw_sys_id = metadata.get("sys_id")
                     sys_id = None
                     if raw_sys_id is not None:
@@ -1438,11 +1441,16 @@ def flag_anomaly(
                 break
 
             if poll_interval > 0:
+                effective_wait = (
+                    min(float(poll_interval), float(getattr(config, "ANOMALY_WARMUP_POLL_SEC", 10.0)))
+                    if in_warmup
+                    else float(poll_interval)
+                )
                 if stop_event is not None:
-                    if stop_event.wait(timeout=poll_interval):
+                    if stop_event.wait(timeout=effective_wait):
                         break
                 else:
-                    time.sleep(poll_interval)
+                    time.sleep(effective_wait)
 
     except KeyboardInterrupt:
         print("\n[predict] Anomaly detection stopped.")

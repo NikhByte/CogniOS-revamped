@@ -723,6 +723,37 @@ class TestOSDoctorBaselines(unittest.TestCase):
                     self.assertEqual(adapted_info["model_label"], "MODEL: i-Forest (Host-Adapted 1/4)")
             dp.clear_dashboard_caches()
 
+    def test_14_os_doctor_30s_warmup_scores_without_2min_wait(self):
+        """OS Doctor begins scoring once 30 contiguous L1 ticks and 6 L2 rows exist instead of waiting 2 full minutes."""
+        from os_doctor.featuring import get_inference_payload_predict
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            telem_db = os.path.join(tmpdir, "warmup30.db")
+            conn = db.create_connection(telem_db)
+            db.init_layer2_db(conn)
+            base_dt = datetime.now(timezone.utc) - timedelta(seconds=35)
+            for i in range(30):
+                ts_iso = (base_dt + timedelta(seconds=i)).isoformat()
+                db.write_layer1(
+                    conn, ts_iso, 15.0, 2400.0, 100.0 + i, 20.0, 800.0, 1.0, 120.0 + i,
+                    1000, 35.0, 4e9, 4e9, 1e9, 2e8, 0.0, 0, 0, 25.0, 0.1, 0.1, 1.0, 1.0,
+                    0.4, 0.3, 0.2, 120, 2, 118, 0, 50.0, 55.0, 80.0, 0.1, 100, 100, 10, 10, 0, 0, "[]", 10,
+                )
+            for j in range(6):
+                ep = (base_dt + timedelta(seconds=j * 5 + 2)).timestamp()
+                conn.execute(
+                    "INSERT INTO layer2_proc (timestamp, cpu_1_pid, cpu_1_name, cpu_1_cpu_peak, ram_1_pid, ram_1_name) "
+                    "VALUES (?, 1234, 'code', 18.0, 1234, 'code')",
+                    (ep,),
+                )
+            conn.commit()
+            conn.close()
+
+            raw_df, _, meta = get_inference_payload_predict(telem_db, now=base_dt + timedelta(seconds=31))
+            self.assertIsNotNone(raw_df)
+            self.assertIsNotNone(meta)
+            self.assertEqual(meta["cpu_1_name"], "code")
+
 
 if __name__ == "__main__":
     unittest.main()

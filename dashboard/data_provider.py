@@ -1064,8 +1064,8 @@ def _cached_os_doctor_anomaly_score(
 ) -> dict:
     host_adapted_count = _count_host_adapted_models()
     cal_info = _cached_os_doctor_calibration_status(os_doctor_db_path)
-    min_sys_rows = int(getattr(config, "OS_DOCTOR_L1_WINDOW", 120))
-    min_proc_rows = int(getattr(config, "OS_DOCTOR_L2_WINDOW", 24))
+    min_sys_rows = int(getattr(config, "OS_DOCTOR_L1_WINDOW", 30))
+    min_proc_rows = int(getattr(config, "OS_DOCTOR_L2_WINDOW", 6))
     score, has_alert, l1_rows, l2_rows = sqlite_queries.fetch_os_doctor_anomaly_inputs(
         alerts_db_path,
         telem_db_path,
