@@ -18,8 +18,7 @@ def _on_scrub_preset(offset_minutes: int):
     st.session_state["bb_scrub_val"] = offset_minutes
 
 
-@st.fragment(run_every=2)
-def render():
+def _render_fragment():
     # Enhanced CSS for better UI
     st.markdown("""
         <style>
@@ -598,3 +597,8 @@ def render():
                 '<span style="color:#94a3b8; margin-left:6px;">No statistical anomalies, memory leaks, or I/O storms detected in this 30-minute window. System parameters operated within standard dynamic baseline bounds.</span>'
                 '</div>'
             )
+
+
+def render():
+    """Render BlackBox Recorder panel using dynamic AUTO_REFRESH cadence."""
+    dp.render_live_fragment(_render_fragment)

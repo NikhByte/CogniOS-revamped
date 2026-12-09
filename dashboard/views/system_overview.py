@@ -5,8 +5,7 @@ import plotly.graph_objects as go
 import dashboard.data_provider as dp
 import psutil
 
-@st.fragment(run_every=1)
-def render():
+def _render_fragment():
     metrics = dp.get_live_system_metrics()
     
     cpu_pct = float(metrics.get('cpu_pct', 0.0))
@@ -301,3 +300,8 @@ def render():
                 )
 
         st.html("</div>")
+
+
+def render():
+    """Render System Overview panel using dynamic AUTO_REFRESH cadence."""
+    dp.render_live_fragment(_render_fragment)

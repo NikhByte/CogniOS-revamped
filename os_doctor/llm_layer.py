@@ -419,6 +419,8 @@ def call_llm(user_prompt: str, retries: int = 2) -> Optional[str]:
     """
     Calls Groq API as primary engine, with fallback models and optional Gemini/Ollama.
     """
+    if hasattr(config, "reload_config_overrides_if_changed"):
+        config.reload_config_overrides_if_changed()
     # 1. Primary: Groq API
     effective_groq_key = (
         os.environ.get("GROQ_API_KEY")

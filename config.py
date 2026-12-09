@@ -146,6 +146,45 @@ def _normalize_override_value(key: str, val):
 _LAST_OVERRIDES_MTIME: float | None = None
 
 
+def _invalidate_dashboard_caches() -> None:
+    import sys
+
+    dp_mod = sys.modules.get("dashboard.data_provider")
+    if dp_mod is not None and hasattr(dp_mod, "clear_dashboard_caches"):
+        try:
+            dp_mod.clear_dashboard_caches()
+        except Exception:
+            pass
+
+
+def _apply_override_mapping(overrides: dict) -> dict:
+    """Normalize override entries, update module globals, sync env vars, and clear caches."""
+    import sys
+
+    cfg_mod = sys.modules.get(__name__)
+    normalized = {}
+    for k, v in overrides.items():
+        if k == "GROQ_MODEL":
+            v = _normalize_groq_model(v)
+        norm_val = _normalize_override_value(k, v)
+        normalized[k] = norm_val
+        globals()[k] = norm_val
+        if cfg_mod is not None and k != "__name__":
+            setattr(cfg_mod, k, norm_val)
+
+    if "GROQ_MODEL" in normalized:
+        model_val = str(normalized["GROQ_MODEL"]).strip()
+        if model_val:
+            os.environ["GROQ_MODEL"] = model_val
+    if "GROQ_API_KEY" in normalized:
+        key_val = str(normalized["GROQ_API_KEY"]).strip()
+        if key_val:
+            os.environ["GROQ_API_KEY"] = key_val
+
+    _invalidate_dashboard_caches()
+    return normalized
+
+
 def load_config_overrides():
     global _LAST_OVERRIDES_MTIME
     if os.path.exists(CONFIG_OVERRIDES_PATH):
@@ -154,10 +193,8 @@ def load_config_overrides():
             import json
             with open(CONFIG_OVERRIDES_PATH, "r") as f:
                 overrides = json.load(f)
-            for k, v in overrides.items():
-                if k == "GROQ_MODEL":
-                    v = _normalize_groq_model(v)
-                globals()[k] = _normalize_override_value(k, v)
+            if isinstance(overrides, dict):
+                _apply_override_mapping(overrides)
         except Exception:
             pass
 
@@ -175,10 +212,11 @@ def reload_config_overrides_if_changed() -> bool:
         pass
     return False
 
+
 def save_config_overrides(updates: dict):
     """Saves user config changes from UI to config_overrides.json and updates current module globals."""
+    global _LAST_OVERRIDES_MTIME
     import json
-    import sys
 
     updates = dict(updates)
     if "GROQ_MODEL" in updates:
@@ -195,24 +233,11 @@ def save_config_overrides(updates: dict):
     with open(CONFIG_OVERRIDES_PATH, "w") as f:
         json.dump(existing, f, indent=2)
 
-    # Update in-memory globals
-    import config
-    for k, v in normalized_updates.items():
-        setattr(config, k, v)
-        globals()[k] = v
-
-    if "GROQ_API_KEY" in normalized_updates:
-        os.environ["GROQ_API_KEY"] = str(normalized_updates["GROQ_API_KEY"])
-    if "GROQ_MODEL" in normalized_updates:
-        os.environ["GROQ_MODEL"] = str(normalized_updates["GROQ_MODEL"])
-
-    # Invalidate cached dashboard/BlackBox snapshots when thresholds or settings change
-    dp_mod = sys.modules.get("dashboard.data_provider")
-    if dp_mod is not None and hasattr(dp_mod, "clear_dashboard_caches"):
-        try:
-            dp_mod.clear_dashboard_caches()
-        except Exception:
-            pass
+    try:
+        _LAST_OVERRIDES_MTIME = os.path.getmtime(CONFIG_OVERRIDES_PATH)
+    except OSError:
+        pass
+    _apply_override_mapping(normalized_updates)
 
 # Load overrides on initial module import
 load_config_overrides()
