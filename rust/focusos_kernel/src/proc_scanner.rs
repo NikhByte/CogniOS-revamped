@@ -69,16 +69,16 @@ fn state_char_to_status(ch: char) -> &'static str {
 }
 
 #[derive(Clone, Debug)]
-struct ProcStatFields {
-    comm: String,
-    state_char: char,
-    ppid: i64,
-    utime: u64,
-    stime: u64,
-    nice: i64,
-    num_threads: u64,
-    starttime_ticks: u64,
-    rss_pages: u64,
+pub(crate) struct ProcStatFields {
+    pub(crate) comm: String,
+    pub(crate) state_char: char,
+    pub(crate) ppid: i64,
+    pub(crate) utime: u64,
+    pub(crate) stime: u64,
+    pub(crate) nice: i64,
+    pub(crate) num_threads: u64,
+    pub(crate) starttime_ticks: u64,
+    pub(crate) rss_pages: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -92,7 +92,7 @@ struct ProcStatusFields {
 
 /// Parses `/proc/<pid>/stat` safely by locating the first `(` and LAST `)` delimiter
 /// so process names containing spaces, parentheses, or newlines never corrupt field offsets.
-fn parse_pid_stat_str(content: &str) -> Option<ProcStatFields> {
+pub(crate) fn parse_pid_stat_str(content: &str) -> Option<ProcStatFields> {
     let open_paren = content.find('(')?;
     let close_paren = content.rfind(')')?;
     if close_paren <= open_paren {
@@ -135,7 +135,7 @@ fn parse_pid_stat_str(content: &str) -> Option<ProcStatFields> {
 }
 
 /// Reads a small `/proc` pseudo-file into a reusable scratch buffer without `fstat` or progressive reallocs.
-fn read_proc_into<'a>(path: &Path, buf: &'a mut Vec<u8>) -> Option<&'a [u8]> {
+pub(crate) fn read_proc_into<'a>(path: &Path, buf: &'a mut Vec<u8>) -> Option<&'a [u8]> {
     let mut file = File::open(path).ok()?;
     let mut stack_buf = [0u8; 4096];
     let n = loop {
@@ -154,7 +154,7 @@ fn read_proc_into<'a>(path: &Path, buf: &'a mut Vec<u8>) -> Option<&'a [u8]> {
 }
 
 #[inline]
-fn parse_u64_ascii(bytes: &[u8]) -> Option<u64> {
+pub(crate) fn parse_u64_ascii(bytes: &[u8]) -> Option<u64> {
     let mut i = 0;
     while i < bytes.len() && bytes[i].is_ascii_whitespace() {
         i += 1;
@@ -261,7 +261,7 @@ fn parse_pid_status_bytes(content: &[u8], need_invol: bool) -> ProcStatusFields 
 
 /// Resolves full process name when `/proc/<pid>/stat` comm is truncated at 15 chars,
 /// matching `psutil._pslinux.Process.name()`.
-fn resolve_proc_name_buf(
+pub(crate) fn resolve_proc_name_buf(
     cmdline_path: &Path,
     comm: &str,
     scratch: &mut Vec<u8>,
@@ -291,7 +291,7 @@ fn resolve_proc_name_buf(
     }
 }
 
-fn read_boot_time_sec(proc_root: &Path) -> f64 {
+pub(crate) fn read_boot_time_sec(proc_root: &Path) -> f64 {
     let Ok(content) = fs::read_to_string(proc_root.join("stat")) else {
         return 0.0;
     };
