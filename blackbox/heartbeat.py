@@ -87,11 +87,10 @@ def check_crash_on_startup(conn: sqlite3.Connection) -> tuple[bool, float]:
 
 
 def detect_crash_via_systemd() -> bool:
-    """Conservatively classify the end of the previous boot from journald.
+    """Inspect journald for explicit crash markers at the end of the previous boot.
 
-    The daemon must still start on machines without systemd or retained journal
-    history, so journalctl failures are converted into a suspicious result
-    instead of propagating an exception from startup.
+    Returns False cleanly when systemd/journalctl is unavailable, returns empty output,
+    or shows no explicit crash signal so clean daemon restarts never emit false alerts.
     """
     try:
         result = subprocess.run(
@@ -101,23 +100,14 @@ def detect_crash_via_systemd() -> bool:
             timeout=JOURNALCTL_TIMEOUT_SEC,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return True
-
-    output = result.stdout.lower()
-
-    # journalctl returns a non-zero status when no previous boot is available.
-    # With no usable journal evidence, preserve the existing fail-safe result.
-    if result.returncode != 0 and not output.strip():
-        return True
-
-    clean_signals = ["power-off", "shutdown", "reboot", "stopped target"]
-    crash_signals = ["kernel panic", "oom", "oom-killer", "out of memory", "segfault"]
-
-    if any(s in output for s in crash_signals):
-        return True
-    if any(s in output for s in clean_signals):
         return False
-    return True
+
+    output = (result.stdout or "").lower()
+    if result.returncode != 0 or not output.strip():
+        return False
+
+    crash_signals = ["kernel panic", "oom", "oom-killer", "out of memory", "segfault"]
+    return any(s in output for s in crash_signals)
 
 
 # Combined startup check
