@@ -5,10 +5,10 @@
 ---
 
 ## 1. Active Checkpoint (Read & Update Every Run)
-* **Current Branch / Baseline:** `main` @ `ba39ba8` + `R1.6` complete & verified
-* **Next Checklist Item (`[ ]`):** **`R1.7`** — Fix NL query false off-topic blocks & LLM alert payload guards (`blackbox/nl_query.py`, `os_doctor/llm_layer.py`)
-* **In-Progress Notes / Partial Work:** `R1.6 complete & verified; proceeding directly to R1.7`
-* **Last Verified By:** `Antigravity` on `2026-12-09 17:28 IST` (`120` pytest passed after `R1.6` runtime config override propagation)
+* **Current Branch / Baseline:** `main` @ `3389c03` + `R1.7` complete (full **Phase `R1` done**)
+* **Next Checklist Item (`[ ]`):** **`R2.1`** — Fix stale `ai_postmortem` caching in BlackBox (`8` vs `6` incidents mismatch)
+* **In-Progress Notes / Partial Work:** `Phase R1 (R1.1–R1.7) 100% complete & verified; starting Phase R2 UI truthfulness`
+* **Last Verified By:** `Antigravity` on `2026-12-09 17:32 IST` (`121` pytest passed after `R1.7` NL query & LLM payload guards)
 * **Rule for Switching Between Codex & Antigravity:** Never rely on chat memory across tools. Before stopping or switching, update this block, mark completed checkboxes `[x]` (or `[~]` if paused mid-step with notes), append a row to **Section 6**, update `HANDOFF.md` once PR #15 is merged, commit, and push `main`.
 
 ---
@@ -62,10 +62,8 @@
   * Passed `stop_event` to `run_llm_daemon(stop_event=...)` in `os_doctor/llm_layer.py` + `cognios_as_daemon.py` (`t5`/`t6` joined on exit; `run_layer1_loop` & `run_llm_daemon` close SQLite handles on error paths), updated `blackbox/heartbeat.py:detect_crash_via_systemd()` to return `False` on missing/empty/timed-out `journalctl` output, added per-connection locked `_last_prune_times` (preserving `_last_prune_time` test compatibility) in `blackbox/recorder.py`, and added `test_11` in `tests/test_time_parser_and_session_guards.py`. Verified: `.venv/bin/pytest -q` `119 passed`.
 - [x] **`R1.6` Make saved dashboard config overrides apply cleanly at runtime (`9a116314`)** *(discovered via `R0.2` audit)*
   * Unified `config.py` override application (`_apply_override_mapping()` shared between `load_config_overrides()` and `save_config_overrides()`, syncing `os.environ` `GROQ_MODEL`/`GROQ_API_KEY` and invalidating caches), updated `notifier.py` (`_get_notifier_thresholds()`) to reload live `BLACKBOX_*_CRITICAL` limits each tick, stopped `blackbox/nl_query.py` (`model: str | None = None`) & `os_doctor/llm_layer.py` from freezing import-time Groq settings, and added `dp.render_live_fragment()` across all 4 `dashboard/views/*.py` + `dashboard/app.py` honoring `AUTO_REFRESH`; added `test_09` in `tests/test_os_doctor_llm_layer.py`. Verified: `.venv/bin/pytest -q` `120 passed`.
-- [ ] **`R1.7` Fix NL query false off-topic blocks & LLM alert payload guards (`ff0c7d25`)** *(discovered via `R0.2` audit)*
-  * Files: `blackbox/nl_query.py`, `os_doctor/llm_layer.py`.
-  * Action: Fix `nl_query.py` domain regex / history bounding and add defensive type validation / bounded cache eviction in `os_doctor/llm_layer.py`.
-  * Verify: Targeted tests in `tests/test_os_doctor_llm_layer.py` / `tests/test_blackbox_numpy_ttl_unification.py`.
+- [x] **`R1.7` Fix NL query false off-topic blocks & LLM alert payload guards (`ff0c7d25`)** *(discovered via `R0.2` audit)*
+  * Fixed `blackbox/nl_query.py` (`_compile_on_topic_regex` supporting spaces/hyphens/dots, expanded domain keywords incl. `ram`, `pid/pids`, `workload`, `alerts`, unified `_GENERAL_QUESTION_RE` against `_ON_TOPIC_REGEX`, locked `_chat_history` storing concise Q/A turns instead of repeating raw telemetry dumps), hardened `os_doctor/llm_layer.py` (thread-safe LRU/expiry-pruned `_recent_calls`, `dict`/finite-`float` type validation across `parse_llm_response`, `get_top_system_metrics`, `compute_severity_and_confidence`, and `process_alert`), and added `test_10` in `tests/test_os_doctor_llm_layer.py`. Verified: `.venv/bin/pytest -q` `121 passed`.
 
 ### Phase R2 — Make Dashboard UI & BlackBox Telemetry Honest
 - [ ] **`R2.1` Fix stale `ai_postmortem` caching in BlackBox (`8` vs `6` incidents mismatch)**

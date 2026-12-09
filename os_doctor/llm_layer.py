@@ -4,6 +4,7 @@ import math
 import time
 import hashlib
 import sqlite3
+import threading
 from typing import Any, Dict, Optional
 
 try:
@@ -205,12 +206,16 @@ def get_top_system_metrics(raw_row: dict, scaled_row: dict, top_n: int = TOP_N_M
     Ranks by |scaled value| (comparable across differently-scaled metrics),
     returns the RAW value for readability.
     """
+    if not isinstance(raw_row, dict) or not isinstance(scaled_row, dict):
+        return []
     numeric_items = []
     for name, scaled_value in scaled_row.items():
         try:
             scaled_f = float(scaled_value)
             raw_f = float(raw_row.get(name))
         except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(scaled_f) and math.isfinite(raw_f)):
             continue
         numeric_items.append((name, raw_f, scaled_f))
 
@@ -318,25 +323,36 @@ def compute_severity_and_confidence(anomaly_score: Optional[float], top_process:
     which an LLM can't reliably guarantee. Tune these to your environment.
     """
     cpu_value = None
-    if top_process and top_process.get("kind") == "cpu":
+    if isinstance(top_process, dict) and top_process.get("kind") == "cpu":
         try:
-            cpu_value = float(top_process.get("metric_value"))
+            cand = float(top_process.get("metric_value"))
+            if math.isfinite(cand):
+                cpu_value = cand
         except (TypeError, ValueError):
             cpu_value = None
+
+    score_val: Optional[float] = None
+    if anomaly_score is not None:
+        try:
+            cand_score = float(anomaly_score)
+            if math.isfinite(cand_score):
+                score_val = cand_score
+        except (TypeError, ValueError):
+            score_val = None
 
     if cpu_value is not None and cpu_value >= 85:
         severity = "High"
     elif cpu_value is not None and cpu_value >= 60:
         severity = "Medium"
-    elif anomaly_score is not None and anomaly_score <= -0.15:
+    elif score_val is not None and score_val <= -0.15:
         severity = "High"
-    elif anomaly_score is not None and anomaly_score <= -0.05:
+    elif score_val is not None and score_val <= -0.05:
         severity = "Medium"
     else:
         severity = "Low"
 
-    if anomaly_score is not None:
-        confidence = round(min(99.0, max(50.0, abs(anomaly_score) * 400)), 1)
+    if score_val is not None:
+        confidence = round(min(99.0, max(50.0, abs(score_val) * 400)), 1)
     else:
         confidence = 60.0
 
@@ -351,30 +367,54 @@ def compute_severity_and_confidence(anomaly_score: Optional[float], top_process:
 # the real cause/suggested_action from the last live call instead of
 # printing a misleading "no output" placeholder.
 _recent_calls: Dict[str, tuple] = {}
+_recent_calls_lock = threading.Lock()
+_MAX_RECENT_CALLS = 256
 
 
 def _fingerprint(top_process: Optional[dict], anomaly_score: Optional[float]) -> str:
     """Groups anomalies by offending process name + rounded score, so minor
     noise between ticks doesn't count as a brand-new anomaly."""
-    name = top_process.get("name") if top_process else "system"
-    rounded_score = round((anomaly_score or 0.0), 1)
+    name = top_process.get("name") if isinstance(top_process, dict) else "system"
+    try:
+        score_f = float(anomaly_score) if anomaly_score is not None else 0.0
+        if not math.isfinite(score_f):
+            score_f = 0.0
+    except (TypeError, ValueError):
+        score_f = 0.0
+    rounded_score = round(score_f, 1)
     raw = f"{name}:{rounded_score}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def _prune_expired_recent_calls_locked(now: float) -> None:
+    expired = [k for k, (ts, _fields) in _recent_calls.items() if now - ts > COOLDOWN_SECONDS]
+    for k in expired:
+        _recent_calls.pop(k, None)
+
+
 def _get_cached_explanation(fingerprint: str) -> Optional[dict]:
-    """Returns the cached llm_fields dict if still within cooldown, else None."""
-    entry = _recent_calls.get(fingerprint)
-    if entry is None:
-        return None
-    cached_at, llm_fields = entry
-    if time.time() - cached_at > COOLDOWN_SECONDS:
-        return None
-    return llm_fields
+    """Returns the cached llm_fields dict if still within cooldown, else prunes and returns None."""
+    now = time.time()
+    with _recent_calls_lock:
+        entry = _recent_calls.get(fingerprint)
+        if entry is None:
+            return None
+        cached_at, llm_fields = entry
+        if now - cached_at > COOLDOWN_SECONDS:
+            _recent_calls.pop(fingerprint, None)
+            _prune_expired_recent_calls_locked(now)
+            return None
+        return llm_fields
 
 
 def _store_explanation(fingerprint: str, llm_fields: dict) -> None:
-    _recent_calls[fingerprint] = (time.time(), llm_fields)
+    now = time.time()
+    with _recent_calls_lock:
+        _prune_expired_recent_calls_locked(now)
+        if fingerprint not in _recent_calls and len(_recent_calls) >= _MAX_RECENT_CALLS:
+            oldest_key = min(_recent_calls, key=lambda k: _recent_calls[k][0])
+            _recent_calls.pop(oldest_key, None)
+        _recent_calls[fingerprint] = (now, llm_fields)
 
 
 # ---------------------------------------------------------------------------
@@ -646,9 +686,15 @@ def parse_llm_response(raw_text: Optional[str]) -> dict:
 
     try:
         parsed = json.loads(cleaned)
-        parsed.setdefault("cause", "unknown")
-        parsed.setdefault("suggested_action", "")
-        return parsed
+        if not isinstance(parsed, dict):
+            return {"cause": cleaned[:500], "suggested_action": ""}
+        cause_val = parsed.get("cause")
+        action_val = parsed.get("suggested_action")
+        return {
+            **parsed,
+            "cause": str(cause_val) if cause_val is not None else "unknown",
+            "suggested_action": str(action_val) if action_val is not None else "",
+        }
     except json.JSONDecodeError:
         return {"cause": cleaned[:500], "suggested_action": ""}
 
@@ -748,9 +794,21 @@ def process_alert(conn, alert_id, metadata_json, data_json):
     try:
         metadata_row = json.loads(metadata_json)
         data_payload = json.loads(data_json)
+        if not isinstance(data_payload, dict):
+            raise TypeError(f"Expected JSON object for alert data, got {type(data_payload).__name__}")
         raw_row = data_payload["raw"]
         scaled_row = data_payload["scaled"]
-        anomaly_score = data_payload.get("anomaly_score")
+        if not isinstance(raw_row, dict) or not isinstance(scaled_row, dict):
+            raise TypeError("Expected JSON objects for alert 'raw' and 'scaled' fields")
+        if not isinstance(metadata_row, dict):
+            metadata_row = {}
+        raw_anom = data_payload.get("anomaly_score")
+        try:
+            anomaly_score = float(raw_anom) if raw_anom is not None else None
+            if anomaly_score is not None and not math.isfinite(anomaly_score):
+                anomaly_score = None
+        except (TypeError, ValueError):
+            anomaly_score = None
     except (json.JSONDecodeError, KeyError, TypeError) as e:
         print(f"[llm_layer] alert {alert_id}: malformed row, skipping ({e})")
         return
