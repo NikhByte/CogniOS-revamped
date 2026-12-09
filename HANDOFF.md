@@ -2,12 +2,12 @@
 
 > **Handoff Rule:** Read this file **first** at the start of every run on `CogniOS-revamped`, verify live state (`git status --short`, `gh pr list`, `jules tasks list`), and update every section below before finishing the run. Only record directly observed commits, file paths, PR/task states, and post-edit test/benchmark results.
 >
-> **Last Updated:** `2026-12-09 00:57 IST` (hardened PR #13 merge @ `4111979` + handoff/rules commit on `main`)
+> **Last Updated:** `2026-12-09 10:44 IST` (reviewed, optimized & verified open PR #14 @ `f039971` awaiting user merge approval; `main` verified @ `bd9dd85`)
 
 ## 1. Project Overview
 * **Goal:** Build and continuously optimize **CogniOS** (`NikhByte/CogniOS-revamped`), a user-space Linux OS observability, workload classification/scheduling (**FocusOS**), anomaly detection (**OS Doctor**), and 30-minute forensic replay (**BlackBox**) platform, migrating hot telemetry/ML paths to GIL-free **Rust (PyO3)** while closing `google-labs-stitch[bot]` PRs from Jules v2 insights (`impact=HIGH` and `P1`/`P2` priorities first).
 * **Tech Stack:** Python `>=3.11` (runtime venv `.venv` on Python 3.14), Rust + PyO3 (`maturin`, `abi3-py310` crate `rust/focusos_kernel`), SQLite (WAL mode), NumPy, Pandas, `scikit-learn==1.9.1`, `xgboost==3.4.1`, `joblib==1.6.0`, Streamlit, Plotly, PySide6, Groq (`groq`) & Gemini (`google-genai`), `/proc` + `/sys` + PSI Linux telemetry.
-* **Current Phase:** Continuous Rust migration & PR loop (`P1` insights all merged & hardened on `main` through PR #13 @ `4111979`; **`P2 | impact=MEDIUM` unified `/proc/<pid>` Rust scanner task `246134e6-28ef-4de8-a298-2aa79d7b9300` is `ACTIVE` in Jules**).
+* **Current Phase:** Continuous Rust migration & PR loop (`P1` insights all merged & hardened on `main` through PR #13 @ `4111979`; **Jules task `246134e6-28ef-4de8-a298-2aa79d7b9300` is `COMPLETED` and [PR #14](https://github.com/NikhByte/CogniOS-revamped/pull/14) @ `f039971` is `OPEN`, CI `SUCCESS`, locally verified, and awaiting user go-ahead to merge**).
 
 ## 2. Completed Work (Done)
 * **PRs #1, #3–#11 & Direct Rust Migrations (`d8500c3`..`8c08d4d`, `aabe057`):**
@@ -23,33 +23,39 @@
     1. Added `OS_DOCTOR_HOST_MODELS_DIR` / `HOST_WORKLOADS` (`os_doctor/host_models/`, gitignored in `.gitignore`) in `config.py` and `os_doctor/i_forest_predict.py` so default runtime refits never overwrite shipped git-tracked `os_doctor/models/*` files, while `load_available_models()` prefers valid host-adapted models and falls back cleanly.
     2. Added `persist_host_tick_and_calibrator_state(...)` in `os_doctor/os_doctor_db.py` + `_persist_lock` / `_snapshot_calibrator_payload` in `RollingIQRCalibrator` so reservoir append + calibrator upsert commit in one serialized WAL transaction.
     3. Wrapped `flag_anomaly()` polling loop in `finally: refitter.wait_for_pending(timeout=10.0)` and added `test_06_host_models_dir_override_and_serialized_tick_persistence`.
-* **Launched Next `P2 | impact=MEDIUM` Rust Task (`246134e6-28ef-4de8-a298-2aa79d7b9300`):**
-  * Assessment `effec72a-32ba-5d2d-9ed4-b130dd098796` / Insight `5221408b-2db9-49c0-b30f-28c364ba9973`: offload single-pass `/proc/<pid>/stat`, `/proc/<pid>/status`, and top-5 RAM `/proc/<pid>/fd` scanning + rolling 5-tick `(pid, starttime)` peak tracking into `rust/focusos_kernel` under `py.allow_threads`.
+* **Reviewed, Hardened & Verified PR #14 (`246134e6-28ef-4de8-a298-2aa79d7b9300`, commits `1cf0b36` -> `f039971`, OPEN & awaiting merge approval):**
+  * Jules task `246134e6-28ef-4de8-a298-2aa79d7b9300` (`COMPLETED`) opened [PR #14](https://github.com/NikhByte/CogniOS-revamped/pull/14) adding `RustProcScanner` in `rust/focusos_kernel/src/proc_scanner.rs`, registering it in `rust/focusos_kernel/src/lib.rs`, wiring `ProcessSnapshotPublisher` and `ProcessMonitor` in `collectors/process_monitor.py` (with `_can_use_rust_proc_scanner()` guarding `force_python_fallback()`, non-Linux hosts, and monkeypatched `psutil.process_iter` / exclusion hooks), and adding `tests/test_rust_proc_scanner.py`.
+  * **Local Review Finding & Optimization (`f039971` pushed to PR #14 branch):** Original commit `1cf0b36` ran at `3.14 ms` on 81 container PIDs in CI, but failed `test_04_live_scan_latency_under_10ms_and_1core_burner_accuracy` on the real ~650-PID Linux host (`24.26–25.90 ms` median vs `<10.0 ms` SLA) due to sequential per-PID `fs::read_to_string`, repeated `PathBuf` allocations, and uncached `/proc/<pid>/cmdline` reads on kernel threads and steady-state PIDs. Hardened `f039971` adds stack `[u8; 4096]` `read_proc_into`, reusable `PathBuf`, byte-slice `/proc/<pid>/status` parsing with early exit when `need_invol=false`, `(pid, starttime, raw_comm)` name caching (skipping `cmdline` for `pid==2 || ppid==2` with `rss_pages==0`), `std::thread::scope` 2/4-worker chunking (`>=160` / `>=320` PIDs), `ProcessSnapshotPublisher.start()` stale `_rust_scanner.reset()`, and Rust/Python tests (`test_cached_cmdline_invalidation_and_chunked_scan`).
+  * **Verified PR #14 (`f039971`) results:** `RUSTFLAGS="-D warnings" cargo test` (`11 passed; 0 failed`, `0` warnings), `maturin develop --release` (`0` warnings), `pytest -q` (`110 passed, 1 warning in 28.04s`), `unittest` (`Ran 110 tests in 27.096s, OK`), live 649-PID `/proc` scan (`5.507 ms` median vs `74.908 ms` Python fallback = **`13.60x` speedup**), `overhead.py --ticks 40 --hotspots` (`os_doctor` `0.487 ms`, `focusos` `0.952 ms`, `blackbox` `0.029 ms`, `[focusos-overhead]` `49.0x`), and GitHub CI runs `48146822579` & `48146811516` (`SUCCESS`).
+* **Audited Remaining `P2 | impact=MEDIUM` Candidates on `main`:**
+  * `9636c8c5` (BlackBox Rust/TTL caching) and `443e6326` (JSON vocab/Rust scoring/`inplace_predict`) are largely already implemented.
+  * `950cad01` (stateful Rust batch actuation replacing per-PID `psutil.process_iter` + `nice`/`ionice`/`cpu_affinity` in `focusos/optimisation.py:150-262` and `focusos/process_state.py`) and `32e73be3`/`e064841f` (in-memory ring buffers serving live FocusOS `predict_live_workload()` and OS Doctor `flag_anomaly()` windows in `cognios_as_daemon.py` without steady-state SQLite `SELECT`s) still have unimplemented gains.
+  * Pinpointed legacy `ResourceWarning: unclosed database` source: `dashboard/data_provider.py:1526-1532` (`get_latest_focusos_state`) calls `cur.execute("SELECT * FROM workload_events ...")` without `try...finally: conn.close()`, leaking handles whenever `workload_events` is missing (observed 20 leaks in `test_blackbox_numpy_ttl_unification.py:test_09`).
 * **Key Decisions Made:**
   * Always extend the single `rust/focusos_kernel` crate (never create duplicate crates) with `py.allow_threads` and pure-Python `1e-6` parity fallbacks (`force_python_fallback()`).
   * Always use Jules v2 CLI (`/home/nikhil/.local/bin/jules`, `-w fd003580-c895-41e9-82af-e5f111ff8959` for `Cognios_revamped`), NEVER legacy v1 `create_session`, and NEVER overwrite BeamShare's default workspace (`8fdf6848-6cd4-4aa1-9182-58024e5d82e4`).
   * Prior to merging any Stitch PR, review full diff + test locally; comment in natural language as `@NikhByte` if ambiguous, fix minor issues directly, and always explain changes to the user before merging.
 
 ## 3. Current State & Blockers
-* **Working (`main` @ `4111979`, plus committed `HANDOFF.md`/`AGENTS.md`):**
-  * `cargo test --manifest-path rust/focusos_kernel/Cargo.toml`: **`7 passed; 0 failed`** (`0.01s`, `0` warnings).
+* **Working (`main` @ `bd9dd85`, `.venv` rebuilt for `main`):**
+  * `RUSTFLAGS="-D warnings" cargo test --manifest-path rust/focusos_kernel/Cargo.toml`: **`7 passed; 0 failed`** (`0.01s`, `0` warnings).
   * `maturin develop --release`: **`0` compiler warnings** (`focusos-kernel-0.1.0`).
-  * `PYTHONPATH=. .venv/bin/pytest -q`: **`106 passed, 1 warning in 27.88s`** (external `google/genai/types.py:42` `DeprecationWarning` only).
-  * `PYTHONPATH=. .venv/bin/python -m unittest discover -s tests -q`: **`Ran 106 tests in 25.864s`, `OK`**.
-  * `PYTHONPATH=. .venv/bin/python overhead.py --ticks 40 --hotspots`: `os_doctor` mean `0.487 ms` (P95 `0.621 ms`, max `0.824 ms`), `focusos` mean `0.868 ms` (P95 `0.943 ms`), `blackbox` mean `0.028 ms` (P95 `0.037 ms`), `[focusos-overhead]` `rust_active=True | 49.2x speedup` (`0.096 ms`).
-* **Active / In-Progress:**
-  * `0` open GitHub PRs currently; Jules task **`246134e6-28ef-4de8-a298-2aa79d7b9300`** (`ACTIVE`) is generating the unified `/proc/<pid>` Rust scanner PR from `effec72a`.
+  * `PYTHONPATH=. .venv/bin/pytest -q`: **`106 passed, 1 warning in 29.15s`** (external `google/genai/types.py:42` `DeprecationWarning` only).
+  * `PYTHONPATH=. .venv/bin/python -m unittest discover -s tests -q`: **`Ran 106 tests in 26.327s`, `OK`**.
+  * `PYTHONPATH=. .venv/bin/python overhead.py --ticks 40 --hotspots`: `os_doctor` mean `0.478 ms` (P95 `0.556 ms`, max `0.627 ms`), `focusos` mean `0.848 ms` (P95 `0.773 ms`), `blackbox` mean `0.029 ms` (P95 `0.041 ms`), `[focusos-overhead]` `rust_active=True | 43.5x speedup` (`0.108 ms`).
+* **Active / Open PRs:**
+  * **1 open GitHub PR:** [PR #14](https://github.com/NikhByte/CogniOS-revamped/pull/14) (`stitch/rust-linux-proc-scanner-jm1-246134e6-28ef-4de8-a298-2aa79d7b9300` @ `f039971`, `MERGEABLE`, CI `Code Health & Baseline Tests` runs `48146822579` & `48146811516` `SUCCESS`), from `COMPLETED` Jules task **`246134e6-28ef-4de8-a298-2aa79d7b9300`**. Not yet merged per rule requiring explanation to user prior to merge.
 * **Constraints / Gotchas:**
   * `tests/test_code_health.py` forbids SQLite connections, network calls, and `sklearn.fit()` at module import time in non-test `.py` files, and requires all non-test `.py` modules to remain reachable from the 6 `ENTRYPOINTS` (`main.py`, `cognios_as_daemon.py`, `dashboard/app.py`, `os_doctor/os_doctor_db.py`, `os_doctor/i_forest_train.py`, `focusos/models/classifier.py`).
-  * `.venv` `.so` (`focusos_kernel`) must be rebuilt with `PATH="$HOME/.cargo/bin:$PATH" VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release --manifest-path rust/focusos_kernel/Cargo.toml` after any Rust changes or branch switches.
+  * `.venv` `.so` (`focusos_kernel`) must be rebuilt with `PATH="$HOME/.cargo/bin:$PATH" VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release --manifest-path rust/focusos_kernel/Cargo.toml` after any Rust changes or branch switches (already rebuilt for `main`; **must rebuild again on `main` right after merging PR #14**).
   * Pruned heavy packages (`sqlalchemy`, `matplotlib`, `seaborn`, `umap`) must remain absent (enforced in `.github/workflows/code-health.yml`).
   * `jules tasks create` rejects a `"solution"` JSON field (`400 VALIDATION_FAILED`); include implementation context inside `"description"`, targeting workspace `fd003580-c895-41e9-82af-e5f111ff8959` and Goal `CaI3DGnZRLs`.
-  * Legacy note: `ResourceWarning: unclosed database` still appears occasionally under `unittest` outside `test_rust_calibrator_and_persistence.py` (audit & close if encountered).
+  * Legacy `ResourceWarning: unclosed database` under `unittest` comes primarily from `dashboard/data_provider.py:1526-1532` (`get_latest_focusos_state`) missing `try/finally: conn.close()` when `workload_events` is absent (plus 2 warnings in `tests/test_rust_parity_and_insights.py`).
 
 ## 4. Next Steps (Immediate TODOs)
-1. **Monitor Jules task `246134e6-28ef-4de8-a298-2aa79d7b9300` & open PR:** Check `jules tasks list -w fd003580-c895-41e9-82af-e5f111ff8959` and `gh pr list --repo NikhByte/CogniOS-revamped --state open`. Once its PR opens, inspect full diff, build/test locally (`cargo test`, `maturin develop --release`, `pytest`, `unittest`, `overhead.py`), fix minor issues or comment as `@NikhByte`, and **explain to the user before merging**.
-2. **Verify CI on `4111979` + `HANDOFF.md` push:** Confirm GitHub Actions `Code Health & Baseline Tests` completes cleanly on `main`.
-3. **Evaluate next `P2 | impact=MEDIUM` Rust/perf candidates once `246134e6` merges:** Inspect whether remaining assessments (`950cad01` stateful Rust batch actuation / `bc59f055` cgroup v2 delegation / `443e6326` Rust fusion scoring / `9636c8c5` BlackBox edge gaps) still have unimplemented gains on `main`, and launch the next task via `jules tasks create`. Update `HANDOFF.md` before ending every run.
+1. **Merge PR #14 once user confirms:** After user approves our explanation of PR #14 (`1cf0b36` + `f039971`), run `gh pr merge 14 --repo NikhByte/CogniOS-revamped --merge` (or `--squash`), `git pull origin main`, rebuild `.venv` `.so` via `maturin develop --release`, and re-run `cargo test`, `pytest -q`, `unittest`, and `overhead.py` on `main`.
+2. **Fix `dashboard/data_provider.py:1526-1532` `ResourceWarning`:** Wrap `conn` in `get_latest_focusos_state` with `try...finally: conn.close()` (and audit `tests/test_rust_parity_and_insights.py`).
+3. **Launch next `P2 | impact=MEDIUM` Rust/perf task (`950cad01` or `32e73be3`):** Target either `950cad01` (stateful Rust batch process actuation in `focusos/optimisation.py` + `focusos/process_state.py`) or `32e73be3`/`e064841f` (in-memory daemon sliding-window ring buffers for FocusOS & OS Doctor) via `jules tasks create -w fd003580-c895-41e9-82af-e5f111ff8959`, and update `HANDOFF.md` before ending the run.
 
 ## 5. File Map (Important Files Only)
 * `HANDOFF.md` - Live project handoff, status, blockers, verified test metrics, and next TODOs (check first & update every run).
