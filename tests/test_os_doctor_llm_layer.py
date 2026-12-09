@@ -407,6 +407,73 @@ class TestOSDoctorLLMLayerAndDefaults(unittest.TestCase):
                 else:
                     os.environ[k] = val
 
+    def test_10_nl_query_on_topic_regex_and_llm_payload_type_guards(self):
+        """NL query accepts valid RAM/OS Doctor/page-fault queries while blocking off-topic prompts; llm_layer handles malformed payloads and expires cooldown cache."""
+        # Valid observability phrasing (previously false-rejected by literal dots or narrow lookahead)
+        for valid_q in (
+            "What is RAM usage right now?",
+            "Why is swap high and causing page fault spikes?",
+            "How is OS Doctor root cause computed?",
+            "Why are there zombie processes?",
+            "What is my load average?",
+        ):
+            blocked, reason = nl_query._is_off_topic(valid_q)
+            self.assertFalse(blocked, msg=f"Valid query falsely blocked ({reason}): {valid_q}")
+
+        for invalid_q in (
+            "What is the capital of France?",
+            "Write a poem about cats",
+            "How to cook pasta?",
+        ):
+            blocked, _ = nl_query._is_off_topic(invalid_q)
+            self.assertTrue(blocked, msg=f"Off-topic query was not blocked: {invalid_q}")
+
+        # _chat_history stays concise without duplicating full telemetry dumps across prior turns
+        nl_query._chat_history.clear()
+        try:
+            with patch.object(nl_query, "build_llm_context", return_value="T-60s TELEMETRY_DUMP_MARKER"), \
+                 patch.object(nl_query, "ask_groq", return_value="CPU load is normal at 12.0%."):
+                nl_query.query_telemetry("What is my RAM usage?", conn=MagicMock(), stream=False)
+                nl_query.query_telemetry("How is CPU load?", conn=MagicMock(), stream=False)
+            self.assertEqual(len(nl_query._chat_history), 4)
+            self.assertEqual(nl_query._chat_history[0]["content"], "What is my RAM usage?")
+            self.assertNotIn("TELEMETRY_DUMP_MARKER", nl_query._chat_history[0]["content"])
+        finally:
+            nl_query._chat_history.clear()
+
+        # Defensive payload & cache guards in os_doctor/llm_layer.py
+        parsed_list = llm_layer.parse_llm_response("[1, 2, 3]")
+        self.assertIsInstance(parsed_list, dict)
+        self.assertIn("cause", parsed_list)
+
+        sev, conf = llm_layer.compute_severity_and_confidence("not-a-float", {"kind": "cpu", "metric_value": "bad"})
+        self.assertEqual(sev, "Low")
+        self.assertEqual(conf, 60.0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_alerts = os.path.join(tmpdir, "alerts_malformed.db")
+            conn = llm_layer.create_connection(temp_alerts)
+            try:
+                llm_layer.init_alerts_db(conn)
+                llm_layer.init_diagnoses_table(conn)
+                llm_layer.process_alert(conn, 1, '"not-a-dict"', "[1, 2, 3]")
+                llm_layer.process_alert(conn, 2, "{}", '{"raw": [], "scaled": {}, "anomaly_score": "bad"}')
+                cnt = conn.execute("SELECT COUNT(*) FROM diagnoses").fetchone()[0]
+                self.assertEqual(cnt, 0)
+            finally:
+                conn.close()
+
+        # Expired cooldown cache entries get pruned cleanly
+        llm_layer._recent_calls.clear()
+        try:
+            with patch.object(llm_layer.time, "time", return_value=100.0):
+                llm_layer._store_explanation("old_fp", {"cause": "old", "suggested_action": "none"})
+            with patch.object(llm_layer.time, "time", return_value=100.0 + llm_layer.COOLDOWN_SECONDS + 5.0):
+                self.assertIsNone(llm_layer._get_cached_explanation("old_fp"))
+            self.assertNotIn("old_fp", llm_layer._recent_calls)
+        finally:
+            llm_layer._recent_calls.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

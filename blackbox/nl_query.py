@@ -4,6 +4,7 @@ import os
 import sys
 import re
 import sqlite3
+import threading
 from dotenv import load_dotenv
 from pathlib import Path
 
@@ -73,63 +74,74 @@ SYSTEM_PROMPT = GUARDRAIL_SYSTEM_PROMPT
 OFF_TOPIC_PATTERNS = [
     # General knowledge
     r'\b(weather|temperature outside|forecast|climate)\b',
-    r'\b(who is|what is|where is|when is|why is|how is)\b(?!.*\b(cpu|memory|process|disk|swap|thermal|zombie|systemd|kernel|blackbox|focusos|os.doctor|telemetry|metric|anomaly|crash|hang|oom|panic|slow|performance|speed|lag|bottleneck|system|server|load)\b)',
     r'\b(capital of|population of|distance to|time in)\b',
-    
+
     # Creative writing
     r'\b(write a|compose a|create a|generate a)\b(?!.*\b(query|script|command|config|report|summary|analysis)\b)',
     r'\b(poem|story|joke|lyrics|haiku|limerick)\b',
-    
+
     # Programming help (non-system)
     r'\b(how to.*(api|rest|graphql|react|vue|angular|django|flask|fastapi|spring|express|laravel))\b',
     r'\b(html|css|javascript|typescript|python\s+(web|django|flask|fastapi)|java\s+(spring|hibernate))\b',
     r'\b(dockerfile|kubernetes|k8s|helm|terraform|ansible)\b(?!.*\b(system|process|cpu|memory)\b)',
-    
+
     # Math/calculations
     r'\b(calculate|compute|solve|what is \d+[\+\-\*/]\d+)\b(?!.*\b(percent|percentage|ratio|rate|utilization)\b)',
-    
+
     # Personal/philosophical
     r'\b(should i|what do you think|opinion on|feel about|believe in|meaning of life)\b',
     r'\b(politics|religion|philosophy|ethics|morality)\b',
-    
+
     # Cooking/lifestyle
     r'\b(recipe|cook|bake|ingredients|meal|diet|workout|exercise|fitness)\b',
-    
+
     # Entertainment
-    r'\b(movie|film|series|show|game|play|watch|stream|netflix|youtube)\b(?!.*\b(process|cpu|gpu|memory|performance)\b)',
+    r'\b(movie|film|series|show|game|play|watch|stream|netflix|youtube)\b(?!.*\b(process|processes|cpu|gpu|memory|ram|performance|workload|gaming)\b)',
 ]
 
 # Compile patterns for efficiency
 _OFF_TOPIC_REGEX = [re.compile(p, re.IGNORECASE) for p in OFF_TOPIC_PATTERNS]
+_GENERAL_QUESTION_RE = re.compile(r'\b(who|what|where|when|why|how)\s+(is|are|was|were)\b', re.IGNORECASE)
 
 # Domain-specific keywords that indicate ON-topic queries
 ON_TOPIC_KEYWORDS = [
-    'cpu', 'memory', 'ram', 'disk', 'io', 'swap', 'thermal', 'temperature',
-    'process', 'thread', 'zombie', 'fork', 'exec', 'kill', 'signal',
+    'cpu', 'cpus', 'memory', 'ram', 'disk', 'io', 'swap', 'thermal', 'thermals',
+    'temp', 'temperature', 'gpu', 'vram', 'network', 'net',
+    'process', 'processes', 'proc', 'procs', 'pid', 'pids',
+    'thread', 'threads', 'zombie', 'zombies', 'fd', 'fds', 'file descriptor',
+    'fork', 'exec', 'kill', 'signal',
     'systemd', 'service', 'daemon', 'journal', 'unit', 'socket',
-    'kernel', 'syscall', 'interrupt', 'context.switch', 'scheduler',
+    'kernel', 'syscall', 'interrupt', 'context switch', 'scheduler',
     'cgroup', 'namespace', 'container', 'pod', 'kubernetes', 'k8s',
-    'blackbox', 'flight.recorder', 'telemetry', 'metric', 'heartbeat',
-    'crash', 'hang', 'freeze', 'oom', 'panic', 'reboot', 'shutdown',
-    'anomaly', 'baseline', 'deviation', 'isolation.forest', 'os.doctor',
-    'focusos', 'workload', 'compiler', 'browser', 'ide', 'game', 'call',
+    'blackbox', 'flight recorder', 'telemetry', 'metric', 'metrics', 'heartbeat',
+    'crash', 'crashes', 'crashed', 'hang', 'hangs', 'freeze', 'oom', 'panic', 'reboot', 'shutdown',
+    'anomaly', 'anomalies', 'baseline', 'baselines', 'deviation', 'z-score', 'zscore',
+    'isolation forest', 'os doctor', 'focusos', 'workload', 'workloads',
+    'compiler', 'browser', 'ide', 'gaming', 'video call',
     'optimization', 'priority', 'nice', 'ionice', 'cpuset', 'affinity',
-    'load.average', 'uptime', 'downtime', 'availability', 'reliability',
-    'throughput', 'latency', 'bandwidth', 'utilization', 'saturation',
-    'bottleneck', 'root.cause', 'post.mortem', 'forensic', 'timeline',
-    'event.chain', 'incident', 'alert', 'warning', 'critical',
-    'spike', 'leak', 'drift', 'growth', 'explosion', 'buildup',
+    'load average', 'load', 'uptime', 'downtime', 'availability', 'reliability',
+    'throughput', 'latency', 'bandwidth', 'utilization', 'usage', 'saturation',
+    'bottleneck', 'bottlenecks', 'root cause', 'post mortem', 'postmortem', 'forensic', 'timeline',
+    'event chain', 'incident', 'incidents', 'alert', 'alerts', 'warning', 'critical',
+    'spike', 'spikes', 'leak', 'leaks', 'drift', 'growth', 'explosion', 'buildup',
     'pressure', 'throttling', 'throttle', 'governor', 'frequency',
-    'core', 'socket', 'numa', 'cache', 'tlb', 'page.fault', 'major.fault',
-    'dirty.page', 'writeback', 'reclaim', 'kswapd', 'oom.killer',
-    'netstat', 'ss', 'iptables', 'firewall', 'connection', 'port',
-    'listen', 'established', 'time.wait', 'close.wait',
+    'core', 'cores', 'numa', 'cache', 'tlb', 'page fault', 'major fault',
+    'dirty page', 'writeback', 'reclaim', 'kswapd', 'oom killer',
+    'netstat', 'ss', 'iptables', 'firewall', 'connection', 'connections', 'port',
+    'listen', 'established', 'time wait', 'close wait',
     'inode', 'dentry', 'vfs', 'filesystem', 'ext4', 'xfs', 'btrfs', 'zfs',
     'mount', 'unmount', 'iscsi', 'nfs', 'smb', 'ceph', 'gluster',
-    'slow', 'performance', 'speed', 'lag', 'sluggish',
+    'slow', 'performance', 'speed', 'lag', 'sluggish', 'linux', 'system', 'host', 'server',
 ]
 
-_ON_TOPIC_REGEX = [re.compile(r'\b' + re.escape(kw) + r'\b', re.IGNORECASE) for kw in ON_TOPIC_KEYWORDS]
+
+def _compile_on_topic_regex(kw: str) -> re.Pattern:
+    parts = [re.escape(part) for part in kw.split()]
+    body = r'[ ._-]+'.join(parts)
+    return re.compile(rf'\b{body}\b', re.IGNORECASE)
+
+
+_ON_TOPIC_REGEX = [_compile_on_topic_regex(kw) for kw in ON_TOPIC_KEYWORDS]
 
 
 def _is_off_topic(query: str) -> tuple[bool, str]:
@@ -138,23 +150,26 @@ def _is_off_topic(query: str) -> tuple[bool, str]:
     Returns (is_off_topic, reason).
     """
     query_lower = query.lower().strip()
-    
-    # First check for explicit off-topic patterns
+
+    # First check for explicit off-topic patterns (creative, cooking, politics, etc.)
     for pattern in _OFF_TOPIC_REGEX:
         if pattern.search(query_lower):
             return True, f"Query matches off-topic pattern: {pattern.pattern}"
-    
-    # Then check if it contains ANY on-topic keywords
+
+    # Check if query contains CogniOS / Linux observability domain terminology
     has_on_topic = any(pattern.search(query_lower) for pattern in _ON_TOPIC_REGEX)
-    
+
+    if _GENERAL_QUESTION_RE.search(query_lower) and not has_on_topic:
+        return True, "General non-system question"
+
     # If query is very short and has no on-topic keywords, likely off-topic
     if len(query_lower.split()) <= 3 and not has_on_topic:
         return True, "Query too short and lacks domain keywords"
-    
+
     # If no on-topic keywords found in a substantial query, flag it
     if len(query_lower.split()) > 5 and not has_on_topic:
         return True, "Query lacks CogniOS/Linux system observability keywords"
-    
+
     return False, ""
 
 
@@ -229,7 +244,10 @@ def query_telemetry(
             f"User Question: {user_query}"
         )
         user_msg = {"role": "user", "content": full_user_content}
-        bounded_history = (_chat_history + [user_msg])[-MAX_CHAT_HISTORY:]
+        history_user_msg = {"role": "user", "content": user_query}
+        with _chat_history_lock:
+            prior_history = list(_chat_history)
+        bounded_history = (prior_history + [user_msg])[-MAX_CHAT_HISTORY:]
         response = ask_groq(
             user_content='',
             system_prompt=SYSTEM_PROMPT,
@@ -238,10 +256,11 @@ def query_telemetry(
             api_key=api_key,
             history=bounded_history
         )
-        _chat_history.append(user_msg)
-        _chat_history.append({"role": "assistant", "content": response})
-        if len(_chat_history) > MAX_CHAT_HISTORY:
-            del _chat_history[:-MAX_CHAT_HISTORY]
+        with _chat_history_lock:
+            _chat_history.append(history_user_msg)
+            _chat_history.append({"role": "assistant", "content": response})
+            if len(_chat_history) > MAX_CHAT_HISTORY:
+                del _chat_history[:-MAX_CHAT_HISTORY]
         
         # Output validation - check if response stayed on topic
         is_valid, validation_reason = _validate_response_on_topic(response)
@@ -328,7 +347,7 @@ def ask_groq(
         messages.append({"role": "system", "content": system_prompt})
     if history:
         messages += list(history)[-MAX_CHAT_HISTORY:]
-    elif user_content:
+    if user_content:
         messages.append({"role": "user", "content": user_content})
 
     if stream:
@@ -361,6 +380,7 @@ def ask_groq(
         return response_text
 
 
+_chat_history_lock = threading.Lock()
 _chat_history = []
 
 
