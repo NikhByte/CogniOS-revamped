@@ -5,6 +5,8 @@ say() { printf 'CogniOS: %s\n' "$*"; }
 warn() { printf 'CogniOS warning: %s\n' "$*" >&2; }
 die() { printf 'CogniOS error: %s\n' "$*" >&2; exit 1; }
 
+[[ "$(uname -s)" == "Linux" ]] || die "CogniOS supports Linux only; macOS and Windows are not supported."
+
 ask() {
     local answer
     [[ -r /dev/tty ]] || die "An interactive terminal is required to answer: $1"
@@ -100,17 +102,17 @@ if command -v dnf >/dev/null 2>&1; then
     install_packages dnf \
         python3 python3-pip libnotify rsync xcb-util-cursor mesa-libGL nss \
         libxkbcommon-x11 xcb-util-wm xcb-util-image xcb-util-keysyms xcb-util-renderutil \
-        curl tar
+        curl tar cargo rust
 elif command -v pacman >/dev/null 2>&1; then
     install_packages pacman \
         python python-pip libnotify rsync xcb-util-cursor mesa nss \
         libxkbcommon-x11 xcb-util-wm xcb-util-image xcb-util-keysyms xcb-util-renderutil \
-        curl tar
+        curl tar rust
 elif command -v apt-get >/dev/null 2>&1; then
     install_packages apt-get \
         python3 python3-venv python3-pip libnotify-bin rsync libxcb-cursor0 libgl1 libnss3 \
         libxkbcommon-x11-0 libxcb-xinerama0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
-        libxcb-render-util0 libxcb-shape0 libxcb-xkb1 curl tar
+        libxcb-render-util0 libxcb-shape0 libxcb-xkb1 curl tar cargo rustc
 else
     warn "No supported package manager (dnf/apt/pacman) found; continuing without installing system packages."
 fi
@@ -198,6 +200,13 @@ ensure_deps() {
     fi
 }
 
+verify_rust_kernel() {
+    if ! PYTHONPATH="$APP_DIR" "$VENV_PYTHON" -c 'import focusos_kernel; from focusos.kernel import is_rust_kernel_active; assert is_rust_kernel_active()' >/dev/null 2>&1; then
+        echo "CogniOS error: required focusos_kernel Rust extension is unavailable. Rerun: sudo bash /opt/cognios/install.sh --update" >&2
+        exit 1
+    fi
+}
+
 usage() {
     printf '%s\n' \
         'Usage: cognios [--ui desktop|browser | --profile-overhead]' \
@@ -206,22 +215,29 @@ usage() {
 case "${1:-}" in
     "")
         ensure_deps
+        verify_rust_kernel
         cd "$APP_DIR"
         exec "$VENV_PYTHON" main.py
         ;;
     --ui|--profile-overhead)
         ensure_deps
+        verify_rust_kernel
         cd "$APP_DIR"
         exec "$VENV_PYTHON" main.py "$@"
         ;;
     profile)
         shift
         ensure_deps
+        verify_rust_kernel
         cd "$APP_DIR"
         exec "$VENV_PYTHON" main.py --profile-overhead "$@"
         ;;
-    start|stop|restart|status)
+    start|restart)
         ensure_deps
+        verify_rust_kernel
+        exec systemctl --user "$1" cognios.service
+        ;;
+    stop|status)
         exec systemctl --user "$1" cognios.service
         ;;
     update|upgrade)
@@ -317,22 +333,19 @@ if ! verify_opt_venv; then
     warn "Pinned Python packages could not be verified offline; they will be synced on first run when internet is connected."
 fi
 
-if [[ -f /opt/cognios/rust/focusos_kernel/Cargo.toml ]]; then
-    if as_user bash -lc 'export PATH="$HOME/.cargo/bin:$PATH"; command -v cargo >/dev/null 2>&1 && command -v rustc >/dev/null 2>&1'; then
-        if as_user /opt/cognios/.venv/bin/python -m pip show maturin >/dev/null 2>&1 || as_user /opt/cognios/.venv/bin/python -m pip install --upgrade maturin >/dev/null 2>&1; then
-            if as_user env PATH="$TARGET_HOME/.cargo/bin:$PATH" VIRTUAL_ENV="/opt/cognios/.venv" PYO3_PYTHON="/opt/cognios/.venv/bin/python" \
-                /opt/cognios/.venv/bin/maturin develop --release --manifest-path /opt/cognios/rust/focusos_kernel/Cargo.toml; then
-                say "Built focusos_kernel Rust extension into /opt/cognios/.venv."
-            else
-                warn "Failed to build focusos_kernel Rust extension; falling back to pure Python."
-            fi
-        else
-            warn "maturin unavailable; skipping focusos_kernel Rust extension build and using Python fallback."
-        fi
-    else
-        warn "cargo/rustc not found; skipping focusos_kernel Rust extension build and using Python fallback."
-    fi
-fi
+[[ -f /opt/cognios/rust/focusos_kernel/Cargo.toml ]] ||
+    die "Required Rust crate is missing: /opt/cognios/rust/focusos_kernel/Cargo.toml"
+as_user bash -lc 'export PATH="$HOME/.cargo/bin:$PATH"; command -v cargo >/dev/null 2>&1 && command -v rustc >/dev/null 2>&1' ||
+    die "Rust cargo/rustc are required. Install the Rust toolchain and rerun the installer."
+as_user /opt/cognios/.venv/bin/python -m pip install --upgrade 'maturin>=1.7,<2' ||
+    die "Could not install the required maturin>=1.7,<2 build tool."
+as_user env PATH="$TARGET_HOME/.cargo/bin:$PATH" VIRTUAL_ENV="/opt/cognios/.venv" PYO3_PYTHON="/opt/cognios/.venv/bin/python" \
+    /opt/cognios/.venv/bin/maturin develop --locked --release --manifest-path /opt/cognios/rust/focusos_kernel/Cargo.toml ||
+    die "Failed to build the required focusos_kernel Rust extension."
+as_user env PYTHONPATH=/opt/cognios /opt/cognios/.venv/bin/python -c \
+    'import focusos_kernel; from focusos.kernel import is_rust_kernel_active; assert is_rust_kernel_active()' ||
+    die "focusos_kernel built but could not be imported as the active runtime kernel."
+say "Built and verified the required focusos_kernel Rust extension."
 
 mkdir -p /usr/share/applications /usr/share/icons/hicolor/256x256/apps
 if [[ -f /opt/cognios/assets/image.png ]]; then
@@ -363,7 +376,9 @@ Description=CogniOS telemetry daemon
 [Service]
 Type=simple
 WorkingDirectory=/opt/cognios
+Environment=PYTHONPATH=/opt/cognios
 ExecStartPre=/bin/sleep 5
+ExecStartPre=/opt/cognios/.venv/bin/python -c "import focusos_kernel; from focusos.kernel import is_rust_kernel_active; assert is_rust_kernel_active()"
 ExecStart=/opt/cognios/.venv/bin/python /opt/cognios/cognios_as_daemon.py
 Restart=on-failure
 RestartSec=3

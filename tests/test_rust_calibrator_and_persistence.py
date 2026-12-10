@@ -570,6 +570,12 @@ class TestRustCalibratorAndPersistence(unittest.TestCase):
             )
             self.assertEqual(
                 cognios_as_daemon.sync_doctor_workload_from_state(
+                    {"state": WorkloadState.CONFIRMED, "workload": "CODING", "score": 0.42, "ml_confidence": 0.99}
+                ),
+                (2, 0.42),
+            )
+            self.assertEqual(
+                cognios_as_daemon.sync_doctor_workload_from_state(
                     {"state": WorkloadState.OBSERVING, "workload": "GAMING", "score": 0.60, "ml_confidence": 0.0}
                 ),
                 (2, 0.0),

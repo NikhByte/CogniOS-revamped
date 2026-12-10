@@ -4,15 +4,53 @@ from __future__ import annotations
 
 import contextlib
 import os
+import sys
 
-try:
-    if os.environ.get("FOCUSOS_FORCE_PYTHON_FALLBACK") == "1":
-        raise ImportError("Pure-Python fallback forced via FOCUSOS_FORCE_PYTHON_FALLBACK=1")
-    import focusos_kernel as _rust_kernel  # type: ignore[import-not-found]
-    HAS_RUST_KERNEL: bool = True
-except ImportError:
+FOCUSOS_KERNEL_API_VERSION = 1
+_MANDATORY_RUST_SYMBOLS = (
+    "extract_features_packed_rs",
+    "RustLayer1Collector",
+    "RustProcScanner",
+    "apply_policy_batch_rs",
+    "restore_batch_rs",
+    "RustIsolationForest",
+    "RustKernelGuardrailEvaluator",
+    "blackbox_analyze_metrics_rs",
+)
+_FORCE_PYTHON_FALLBACK = os.environ.get("FOCUSOS_FORCE_PYTHON_FALLBACK") == "1"
+
+if _FORCE_PYTHON_FALLBACK:
     _rust_kernel = None
     HAS_RUST_KERNEL = False
+else:
+    try:
+        import focusos_kernel as _rust_kernel  # type: ignore[import-not-found]
+
+        actual_api_version = getattr(_rust_kernel, "FOCUSOS_KERNEL_API_VERSION", None)
+        if actual_api_version != FOCUSOS_KERNEL_API_VERSION:
+            raise ImportError(
+                "Incompatible focusos_kernel API version: "
+                f"expected {FOCUSOS_KERNEL_API_VERSION}, got {actual_api_version!r}"
+            )
+        missing_symbols = tuple(
+            name for name in _MANDATORY_RUST_SYMBOLS if not hasattr(_rust_kernel, name)
+        )
+        if missing_symbols:
+            raise ImportError(
+                "Incompatible focusos_kernel module; missing mandatory symbols: "
+                + ", ".join(missing_symbols)
+            )
+        HAS_RUST_KERNEL = True
+    except ImportError as exc:
+        if sys.platform.startswith("linux"):
+            raise RuntimeError(
+                "The focusos_kernel Rust extension is required on Linux but could not be imported "
+                "or is incompatible. "
+                "Reinstall CogniOS with its native extension, or set "
+                "FOCUSOS_FORCE_PYTHON_FALLBACK=1 only for explicit parity testing."
+            ) from exc
+        _rust_kernel = None
+        HAS_RUST_KERNEL = False
 
 _USE_RUST_KERNEL: bool = HAS_RUST_KERNEL
 

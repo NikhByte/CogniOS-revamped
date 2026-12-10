@@ -21,9 +21,10 @@ jobs:
       - name: Sync locked environment and build FocusOS Rust kernel
         run: |
           uv sync --frozen
-          uv pip install pytest maturin
+          uv pip install pytest 'maturin>=1.7,<2'
           RUSTFLAGS="-D warnings" cargo test --manifest-path rust/focusos_kernel/Cargo.toml
-          VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release --manifest-path rust/focusos_kernel/Cargo.toml
+          VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --locked --release --manifest-path rust/focusos_kernel/Cargo.toml
+          PYTHONPATH="$PWD" .venv/bin/python -c "import focusos_kernel; from focusos.kernel import is_rust_kernel_active; assert is_rust_kernel_active()"
 
       - name: Verify pruned dependencies are absent
         run: |
