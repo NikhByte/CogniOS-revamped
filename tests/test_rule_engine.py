@@ -244,7 +244,101 @@ class TestRuleEngine(unittest.TestCase):
         st_browse = sm_browse.update(quiet_browse_eval, {"cpu_usage_percent": 22.0, "net_rate_mb_s": 0.02, "udp_tcp_ratio": 0.10}, ml_inference=noisy_vc_ml)
         self.assertEqual(st_browse["workload"], "BROWSING")
 
+    def test_11_ml_is_strictly_advisory_for_all_deterministic_state(self):
+        """Adversarial ML telemetry cannot change persistence, state, scores, or target PIDs."""
+        cases = [
+            ("IDLE", {}, {"cpu_usage_percent": 4.0}),
+            ("UNKNOWN", {}, {"cpu_usage_percent": 80.0}),
+            (
+                "BROWSING",
+                {
+                    "BROWSING": {
+                        "cpu_attribution": 0.70,
+                        "ram_attribution": 0.20,
+                        "evidence_score": 1.5,
+                        "score": 0.70,
+                        "process_count": 1,
+                        "matched_processes": [
+                            {"pid": 701, "name": "chrome", "cpu_percent": 45.0, "memory_rss_mb": 500.0}
+                        ],
+                    }
+                },
+                {"cpu_usage_percent": 65.0, "net_rate_mb_s": 3.0, "udp_tcp_ratio": 2.0},
+            ),
+            (
+                "CODING",
+                {
+                    "CODING": {
+                        "cpu_attribution": 0.65,
+                        "ram_attribution": 0.15,
+                        "evidence_score": 1.5,
+                        "score": 0.65,
+                        "process_count": 1,
+                        "matched_processes": [
+                            {"pid": 702, "name": "code", "cpu_percent": 40.0, "memory_rss_mb": 400.0}
+                        ],
+                    }
+                },
+                {"cpu_usage_percent": 60.0},
+            ),
+        ]
+        decision_fields = (
+            "workload",
+            "state",
+            "consecutive_cycles",
+            "cpu_attribution",
+            "ram_attribution",
+            "persistence_ratio",
+            "score",
+            "score_source",
+            "target_pids",
+        )
+
+        for expected_workload, scores, metrics in cases:
+            with self.subTest(expected_workload=expected_workload):
+                baseline_manager = WorkloadStateManager(persistence_count=2)
+                advisory_manager = WorkloadStateManager(persistence_count=2)
+                baseline = baseline_manager.update(scores, metrics)
+                advisory = advisory_manager.update(
+                    scores,
+                    metrics,
+                    ml_inference={
+                        "is_valid": True,
+                        "workload": "VIDEO_CALL" if expected_workload != "VIDEO_CALL" else "GAMING",
+                        "confidence": 0.99,
+                        "probabilities": {"VIDEO_CALL": 0.99, "GAMING": 0.01},
+                    },
+                )
+
+                self.assertEqual(advisory["workload"], expected_workload)
+                self.assertEqual(
+                    {field: advisory[field] for field in decision_fields},
+                    {field: baseline[field] for field in decision_fields},
+                )
+                self.assertEqual(advisory_manager.get_persistence_ratios(), baseline_manager.get_persistence_ratios())
+                self.assertEqual(advisory["score_source"], "Rule Engine")
+                self.assertEqual(advisory["ml_confidence"], 0.99)
+                self.assertTrue(any("telemetry only; no scheduling effect" in item for item in advisory["evidence"]))
+
+        # A native call process remains deterministically classifiable without ML.
+        native_scores = evaluate(
+            [{"pid": 703, "name": "zoom", "cpu_percent": 45.0, "memory_rss_mb": 350.0}],
+            {"cpu_usage_percent": 60.0, "memory_used": 4096.0, "core_count": 1},
+        )
+        native_state = WorkloadStateManager(persistence_count=2).update(
+            native_scores,
+            {"cpu_usage_percent": 60.0},
+            ml_inference={
+                "is_valid": True,
+                "workload": "GAMING",
+                "confidence": 0.99,
+                "probabilities": {"GAMING": 0.99},
+            },
+        )
+        self.assertEqual(native_state["workload"], "VIDEO_CALL")
+        self.assertEqual(native_state["target_pids"], [703])
+        self.assertEqual(native_state["score_source"], "Rule Engine")
+
 
 if __name__ == "__main__":
     unittest.main()
-

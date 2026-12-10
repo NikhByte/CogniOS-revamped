@@ -50,8 +50,6 @@ def _render_fragment():
     top_proc          = str(state.get("top_process") or "system") if state else "system"
     evidence_list     = state.get("evidence", []) if state else []
     consecutive_cycles = int(state.get("consecutive_cycles") or 0) if state else 0
-    ml_confidence     = float(state.get("ml_confidence") or 0.0) if state else 0.0
-    ml_workload       = str(state.get("ml_workload") or "IDLE") if state else "IDLE"
     live_sys          = dp.get_live_system_metrics()
     sys_cpu           = float(live_sys.get("cpu_pct", 0.0))
     sys_mem_mb        = float(live_sys.get("memory_used_gb", 0.0) * 1024)
@@ -151,14 +149,13 @@ def _render_fragment():
                 )
                 continue
 
-            # Model telemetry: XGBoost
+            # Advisory model telemetry: never drives workload state or scheduling.
             if text.startswith("XGBoost"):
-                is_override = "overridden" in text.lower()
-                badge_color = "#f59e0b" if is_override else "#a78bfa"
-                badge_bg = "rgba(245,158,11,0.15)" if is_override else "rgba(167,139,250,0.15)"
-                badge_border = "rgba(245,158,11,0.3)" if is_override else "rgba(167,139,250,0.3)"
-                tag = "AI TELEMETRY" if is_override else "AI CLASSIFIER"
-                cleaned = text.replace('XGBoost Classifier: ', '').replace('XGBoost Network Signature: ', '')
+                badge_color = "#a78bfa"
+                badge_bg = "rgba(167,139,250,0.15)"
+                badge_border = "rgba(167,139,250,0.3)"
+                tag = "AI ADVISORY"
+                cleaned = text.replace('XGBoost Advisory: ', '')
                 evidence_html_items += (
                     f'<div style="display:flex; justify-content:space-between; align-items:center; padding:8px 12px; '
                     f'background:rgba(255,255,255,0.015); border:1px solid #162030; border-radius:6px; margin-bottom:6px; font-family:\'JetBrains Mono\';">'
@@ -282,7 +279,7 @@ def _render_fragment():
                         <span style="color:#a78bfa; font-size:12px;"><i class="fa-solid fa-brain"></i></span>
                     </div>
                     <div style="font-size:26px; font-weight:800; color:#a78bfa; font-family:'JetBrains Mono'; letter-spacing:-0.5px;">{score:.3f}</div>
-                    <div style="font-size:10px; color:#64748b; margin-top:2px; margin-bottom:8px;">{("XGBoost Confidence" if ml_confidence >= score and ml_confidence > 0 else "Rule Engine Score")}</div>
+                    <div style="font-size:10px; color:#64748b; margin-top:2px; margin-bottom:8px;">Rule Engine Score</div>
                     {score_bar}
                 </div>
                 <div style="background:#101725; border:1px solid #162030; border-radius:10px; padding:16px; border-top:3px solid #f59e0b;">

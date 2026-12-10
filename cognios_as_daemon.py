@@ -193,18 +193,16 @@ def sync_doctor_workload_from_state(state: dict) -> tuple[int, float]:
     """Update and return OS Doctor's synced (workload_id, confidence) from FocusOS state."""
     cur_state = state.get("state")
     raw_score = state.get("score", 0.0)
-    raw_conf = state.get("ml_confidence", 0.0)
     score_val = float(raw_score) if raw_score is not None else 0.0
-    conf_val = float(raw_conf) if raw_conf is not None else 0.0
 
     with _doctor_workload_lock:
         if cur_state in (WorkloadState.CONFIRMED, WorkloadState.OPTIMIZED):
             next_id = _DOCTOR_WL_MAP.get(str(state.get("workload", "")).upper(), 0)
-            next_conf = max(0.0, min(1.0, max(score_val, conf_val)))
+            next_conf = max(0.0, min(1.0, score_val))
             _current_doctor_workload["id"] = next_id
             _current_doctor_workload["confidence"] = next_conf
         elif cur_state == WorkloadState.IDLE:
-            next_conf = max(0.0, min(1.0, max(score_val, conf_val, 0.70)))
+            next_conf = max(0.0, min(1.0, max(score_val, 0.70)))
             _current_doctor_workload["id"] = 0
             _current_doctor_workload["confidence"] = next_conf
         else:

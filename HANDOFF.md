@@ -2,12 +2,12 @@
 
 > **Handoff Rule:** Read this file **first** at the start of every run on `CogniOS-revamped`, verify live state (`git status --short`, `gh pr list`, `jules tasks list`), and update every section below before finishing the run. Only record directly observed commits, file paths, PR/task states, and post-edit test/benchmark results.
 >
-> **Last Updated:** `2026-12-10 02:22 IST` (completed **`TD4` Deterministic-First Optional LLM Client**; next: `TD5`)
+> **Last Updated:** `2026-12-10 11:22 IST` (completed **`TD5` Required Linux Rust Runtime & Advisory Classifier**; ordered recovery queue complete)
 
 ## 1. Project Overview
 * **Goal:** Stabilize, simplify, and maintain **CogniOS** (`NikhByte/CogniOS-revamped`) following [RECOVERY_PLAN.md](RECOVERY_PLAN.md) cleanly across **Codex** and **Antigravity** sessions, keeping PR #1–#15 Rust migrations (`rust/focusos_kernel`) green while fixing host safety, calibration, and UI truthfulness before picking up parked ambitious items.
 * **Tech Stack:** Python `>=3.11` (runtime venv `.venv` on Python 3.14), Rust + PyO3 (`maturin`, `abi3-py310` crate `rust/focusos_kernel`), SQLite (WAL mode), NumPy, Pandas, `scikit-learn==1.9.1`, `xgboost==3.4.1`, Streamlit, Plotly, optional `PySide6` (`desktop` extra), Groq (`groq`) & Gemini (`google-genai`), `/proc` + `/sys` + PSI Linux telemetry.
-* **Current Phase:** [RECOVERY_PLAN.md](RECOVERY_PLAN.md) **`Phase R0`–`Phase R4` and `TD1`–`TD4` DONE**; `TD5` is the next ordered tech-debt item.
+* **Current Phase:** [RECOVERY_PLAN.md](RECOVERY_PLAN.md) **`Phase R0`–`Phase R4` and `TD1`–`TD5` DONE**; all ordered stabilization and tech-debt work is complete.
 
 ## 2. Completed Work (Done)
 * **PRs #1, #3–#11 & Direct Rust Migrations (`d8500c3`..`8c08d4d`, `aabe057`):**
@@ -79,34 +79,39 @@
   * Added import-safe `utils/llm_client.py` as the single owner of lazy Groq/Gemini/opt-in Ollama selection, runtime settings, timeouts, retries, and deterministic fallback behavior.
   * OS Doctor now builds a complete rule diagnosis first and allows an optional provider to polish only cause/action wording; issue, severity, confidence, and offline output remain deterministic.
   * BlackBox now answers offline from replay evidence, optionally summarizes that evidence, preserves topic/security guards and bounded history, and keeps the public `ask_groq()` wrapper for compatibility without duplicated provider setup.
+* **Completed `TD5` (Required Linux Rust Runtime & Advisory Classifier):**
+  * Removed every XGBoost decision path from workload persistence, state transitions, score fusion, target PID selection, scheduling, idle detection, and OS Doctor confidence. The dashboard and database retain model output as explicitly labeled advisory telemetry only.
+  * Did not retrain or replace `xgboost_model.json`: its 4,200-row training CSV is seeded synthetic data, so its validation scores cannot honestly establish live multi-host accuracy. Real multi-host trace collection remains a prerequisite for any future model promotion.
+  * Made Linux fail fast without a compatible Rust kernel across `focusos/kernel.py`, `install.sh`, `start.sh`, the generated wrapper/service, and CI. PyO3 now exports API version 1; the loader also validates mandatory cross-subsystem symbols. Explicit Python fallback remains available for parity tests and non-Linux development only.
 * **Audited Remaining `P2 | impact=MEDIUM` Candidates on `main`:**
   * `9636c8c5` (BlackBox Rust/TTL caching) and `443e6326` (JSON vocab/Rust scoring/`inplace_predict`) are largely already implemented.
-  * `e064841f` / `32e73be3` (in-memory daemon ring buffers serving live FocusOS `predict_live_workload()` and OS Doctor `flag_anomaly()` windows in `cognios_as_daemon.py` without steady-state SQLite `SELECT`s) remain as the follow-up `P2` target once `86534f1d` merges.
+  * `e064841f` / `32e73be3` (in-memory daemon inference windows) were completed in `TD2`; live FocusOS and OS Doctor ticks no longer require steady-state SQLite window reads.
 * **Key Decisions Made:**
-  * Always extend the single `rust/focusos_kernel` crate (never create duplicate crates) with `py.allow_threads` and pure-Python `1e-6` parity fallbacks (`force_python_fallback()`).
+  * Always extend the single required Linux `rust/focusos_kernel` crate (never create duplicate crates) with `py.allow_threads`; keep pure-Python `1e-6` mirrors only as explicit parity/non-Linux hooks until ABI wheel distribution permits safe removal.
   * Always use Jules v2 CLI (`/home/nikhil/.local/bin/jules`, `-w fd003580-c895-41e9-82af-e5f111ff8959` for `Cognios_revamped`), NEVER legacy v1 `create_session`, and NEVER overwrite BeamShare's default workspace (`8fdf6848-6cd4-4aa1-9182-58024e5d82e4`).
   * Prior to merging any Stitch PR, review full diff + test locally; comment in natural language as `@NikhByte` if ambiguous, fix minor issues directly, and always explain changes to the user before merging.
 
 ## 3. Current State & Blockers
-* **Working (`main` @ `b713c7a` + `TD4`, `.venv` rebuilt):**
+* **Working (`main` @ `ac7434f` + `TD5`, `.venv` rebuilt):**
   * `RUSTFLAGS="-D warnings" cargo test --manifest-path rust/focusos_kernel/Cargo.toml`: **`18 passed; 0 failed`** (`0` warnings).
-  * `maturin develop --release`: **`0` compiler warnings** (`focusos-kernel-0.1.0`).
-  * `.venv/bin/pytest -q`: **`161 passed, 10 subtests passed in 20.20s`** (`0` warnings; provider SDKs no longer import eagerly).
-  * `.venv/bin/python -W error::ResourceWarning -m unittest discover -s tests -q`: **`Ran 161 tests in 19.124s`, `OK`** (`0` ResourceWarnings).
+  * `maturin develop --locked --release`: **clean** (`focusos-kernel-0.1.0`, API v1 active).
+  * `.venv/bin/pytest -q`: **`168 passed, 14 subtests passed in 20.63s`**.
+  * `.venv/bin/python -W error::ResourceWarning -m unittest discover -s tests -q`: **`Ran 168 tests in 19.389s`, `OK`** (`0` ResourceWarnings).
   * `bash -n install.sh uninstall.sh` + `systemd-analyze verify packaging/systemd/user/*.slice`: **clean**.
-  * `.venv/bin/python overhead.py --ticks 40 --hotspots`: OS Doctor `0.45 ms`, FocusOS tick mean `0.97 ms`, in-memory ring snapshot `0.0260 ms`; Rust combined `0.094 ms`, `0.174 ms` 50k-SQLite.
+  * `.venv/bin/python overhead.py --ticks 40 --hotspots`: OS Doctor `0.46 ms`, FocusOS tick mean `0.94 ms`, in-memory ring snapshot `0.0266 ms`; Rust combined `0.092 ms`, `0.192 ms` 50k-SQLite.
   * GitHub Actions CI: `4834239` (`perf(r3.5)...`) **`SUCCESS`**.
   * Live daemon (`cognios_as_daemon.py`) + Streamlit (`http://127.0.0.1:8501`): verified across all 4 views + Config/Help dialogs (`0` UI exceptions, `0` log errors, clean `SIGTERM` shutdown `exit 0`, `graceful_shutdown=1`, `process_state_registry=0`, `os_doctor.db` `6` calibration ticks).
 * **Active / In-Progress:**
-  * `0` open GitHub PRs; **`R0`–`R4` and `TD1`–`TD4` complete**. Next ordered item is `TD5` (Rust/Python parity and workload-classifier decision).
+  * `0` open GitHub PRs; **`R0`–`R4` and `TD1`–`TD5` complete**. There is no active ordered recovery item.
 * **Constraints / Gotchas:**
   * `tests/test_code_health.py` forbids SQLite connections, network calls, and `sklearn.fit()` at module import time in non-test `.py` files, and requires all non-test `.py` modules to remain reachable from the 6 `ENTRYPOINTS` (`main.py`, `cognios_as_daemon.py`, `dashboard/app.py`, `os_doctor/os_doctor_db.py`, `os_doctor/i_forest_train.py`, `focusos/models/classifier.py`).
   * Pruned heavy packages (`sqlalchemy`, `matplotlib`, `seaborn`, `umap`) must remain absent (enforced in `.github/workflows/code-health.yml`).
-  * Do **not** implement parked `A1`–`A5` items from `RECOVERY_PLAN.md` Section 5 while stabilizing `R1`–`R4`.
+  * Do **not** implement parked `A1`–`A5` items from `RECOVERY_PLAN.md` Section 5 without an explicit product decision.
 
 ## 4. Next Steps (Immediate TODOs)
-1. **Execute `RECOVERY_PLAN.md` Section 7 in strict order:** next is `TD5` (Rust/Python parity and workload-classifier cleanup), one verified item per commit.
-2. **Checkpoint after every completed item:** Keep `RECOVERY_PLAN.md` and `HANDOFF.md` synced cleanly for seamless Codex <-> Antigravity continuation.
+1. **Do not start Section 5 (`A1`–`A5`) implicitly:** those ambitious rewrites remain parked and require an explicit new product decision.
+2. **Before promoting XGBoost beyond advisory telemetry:** collect and label real multi-host Linux traces, then retrain and calibrate against held-out hosts.
+3. **Before removing Python parity mirrors:** publish and exercise compatible ABI wheels so Linux install/update paths no longer depend on local compilation.
 
 ## 5. File Map (Important Files Only)
 * `HANDOFF.md` - Live project handoff, status, blockers, verified test metrics, and next TODOs (check first & update every run).

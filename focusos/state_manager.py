@@ -1,5 +1,5 @@
-"""Workload State Manager implementing state machine, 8-cycle temporal persistence,
-hybrid 7-class ML + rule fusion, config threshold gating, and strict per-bucket target_pids isolation."""
+"""Workload State Manager implementing deterministic state and scheduling decisions,
+8-cycle temporal persistence, advisory ML telemetry, and strict per-bucket target_pids isolation."""
 
 from __future__ import annotations
 
@@ -34,59 +34,8 @@ def _normalize_wl(name: str | None) -> str:
     return cleaned
 
 
-def _safe_float(val, default: float = 0.0) -> float:
-    try:
-        out = float(val)
-    except (TypeError, ValueError):
-        return default
-    return out if out == out and abs(out) != float("inf") else default
-
-
-def _is_ml_promotion_grounded(
-    ml_workload: str | None,
-    scored_buckets: dict[str, dict],
-    system_metrics: dict,
-    system_cpu: float,
-    candidate_workload: str = "UNKNOWN",
-) -> bool:
-    """Gate noisy XGBoost overrides when deterministic process/host evidence contradicts them."""
-    if ml_workload in (None, "IDLE", "UNKNOWN"):
-        return False
-
-    ml_bucket = scored_buckets.get(ml_workload) or {}
-    ml_proc_count = int(ml_bucket.get("process_count", 0) or 0)
-    browsing_bucket = scored_buckets.get("BROWSING") or {}
-    browsing_procs = browsing_bucket.get("matched_processes") or []
-
-    active_other_buckets = [
-        b for b in ("CODING", "COMPILATION", "MEDIA_PROCESSING", "BROWSING", "VIDEO_CALL", "GAMING")
-        if b != ml_workload and (scored_buckets.get(b, {}).get("process_count", 0) or 0) > 0
-    ]
-
-    if ml_workload == "GAMING":
-        if ml_proc_count > 0:
-            return True
-        # Reject low/moderate desktop or IDE noise posing as GAMING without game processes.
-        return candidate_workload == "UNKNOWN" and system_cpu >= 30.0 and not active_other_buckets
-
-    if ml_workload == "VIDEO_CALL":
-        if int((scored_buckets.get("VIDEO_CALL") or {}).get("process_count", 0) or 0) > 0:
-            return True
-        if not browsing_procs or candidate_workload not in ("UNKNOWN", "BROWSING"):
-            return False
-        browsing_cpu_attr = _safe_float(browsing_bucket.get("cpu_attribution", 0.0), 0.0)
-        net_rate = _safe_float(system_metrics.get("net_rate_mb_s", 0.0), 0.0)
-        udp_ratio = _safe_float(system_metrics.get("udp_tcp_ratio", 0.0), 0.0)
-        # Require non-trivial browser CPU or sustained network stream before WebRTC promotion.
-        return browsing_cpu_attr >= 0.15 or net_rate >= 0.15 or udp_ratio >= 0.60
-
-    if candidate_workload not in ("UNKNOWN", ml_workload):
-        return ml_proc_count > 0
-    return ml_proc_count > 0 or not active_other_buckets
-
-
 class WorkloadStateManager:
-    """Manages workload transitions using 8-cycle temporal history, config thresholds, and hybrid ML+Rule fusion."""
+    """Manages deterministic workload transitions while retaining ML as advisory telemetry."""
 
     def __init__(self, history_len: int = None, persistence_count: int = None, cooldown_sec: int = None):
         self._explicit_history_len = history_len
@@ -195,8 +144,6 @@ class WorkloadStateManager:
             for bucket, res in evaluation_scores.items()
             if res.get("process_count", 0) > 0 or float(res.get("cpu_attribution", 0.0)) > 0.0
         }
-        if ml_valid and ml_conf >= 0.60 and ml_workload and ml_workload != "IDLE":
-            active_now.add(ml_workload)
         self.bucket_history.append(active_now)
         persistence_map = self.get_persistence_ratios()
 
@@ -218,13 +165,11 @@ class WorkloadStateManager:
             )
             scored_buckets[bucket] = data
 
-        # Check system IDLE: go IDLE if CPU is below idle threshold and neither rules nor grounded ML show an active workload
+        # ML is advisory telemetry only. Deterministic process attribution exclusively
+        # controls persistence, IDLE detection, state transitions, and scheduling.
         has_active_workload = any(
             res.get("qualified") and (res.get("process_count", 0) > 0 or res.get("score", 0.0) > 0.05)
             for res in scored_buckets.values()
-        ) or (
-            bool(ml_valid and ml_conf >= 0.70 and ml_workload not in (None, "IDLE", "UNKNOWN"))
-            and _is_ml_promotion_grounded(ml_workload, scored_buckets, system_metrics, system_cpu)
         )
 
         if system_cpu < idle_threshold and not has_active_workload:
@@ -236,15 +181,19 @@ class WorkloadStateManager:
             else:
                 self.current_state = WorkloadState.IDLE
 
-            idle_score = ml_conf if (ml_valid and ml_workload == "IDLE") else 0.0
+            idle_score = 0.0
             self.latest_metrics.update({
                 "cpu_attribution": 0.0,
                 "ram_attribution": 0.0,
                 "persistence_ratio": persistence_map.get("IDLE", 0.0),
                 "score": idle_score,
-                "score_source": "XGBoost ML Model" if (ml_valid and ml_workload == "IDLE") else "Rule Engine",
+                "score_source": "Rule Engine",
                 "top_process": "N/A",
-                "evidence": [],
+                "evidence": (
+                    [f"XGBoost Advisory: {ml_workload} ({ml_conf * 100:.1f}% confidence) — telemetry only; no scheduling effect"]
+                    if ml_valid and ml_conf > 0.0
+                    else []
+                ),
                 "target_pids": [],
             })
             self.history.append({"workload": "IDLE", "score": idle_score})
@@ -263,81 +212,21 @@ class WorkloadStateManager:
                 candidate_workload = bucket
                 top_res = data
 
-        # Hybrid 7-class ML + Rule Engine fusion:
-        # 1. If no rule bucket met RULE_ATTRIBUTION_THRESHOLD / RULE_MIN_EVIDENCE_SCORE (or score < 0.30)
-        #    and the 7-class XGBoost model is confident, adopt ML's predicted 7-class workload.
-        # 2. If Rule Engine only matched BROWSING via browser tabs while 7-class ML confidently detects
-        #    WebRTC VIDEO_CALL (symmetric UDP stream inside browser), disambiguate to VIDEO_CALL and
-        #    carry forward the active BROWSING host carrier processes so the call browser is prioritized.
-        # 3. If both Rule Engine and 7-class ML agree on the same workload, fuse confidence.
-        webrtc_carrier_res = None
-        if (
-            (candidate_workload == "UNKNOWN" or top_score < 0.30)
-            and ml_valid
-            and ml_conf >= 0.60
-            and _is_ml_promotion_grounded(
-                ml_workload,
-                scored_buckets,
-                system_metrics,
-                system_cpu,
-                candidate_workload=candidate_workload,
-            )
-        ):
-            candidate_workload = ml_workload
-            score_to_use = ml_conf
-            score_source = "XGBoost ML Model"
-            if candidate_workload == "VIDEO_CALL" and scored_buckets.get("BROWSING", {}).get("matched_processes"):
-                webrtc_carrier_res = scored_buckets["BROWSING"]
-        elif (
-            candidate_workload == "BROWSING"
-            and ml_valid
-            and ml_workload == "VIDEO_CALL"
-            and ml_conf >= 0.75
-            and _is_ml_promotion_grounded(
-                "VIDEO_CALL",
-                scored_buckets,
-                system_metrics,
-                system_cpu,
-                candidate_workload="BROWSING",
-            )
-        ):
-            webrtc_carrier_res = top_res
-            candidate_workload = "VIDEO_CALL"
-            score_to_use = ml_conf
-            score_source = "XGBoost ML Model"
-        elif ml_valid and ml_workload == candidate_workload:
-            score_to_use = max(top_score, ml_conf)
-            score_source = "XGBoost ML Model" if ml_conf >= top_score else "Rule Engine"
-        else:
-            score_to_use = max(0.0, top_score)
-            score_source = "Rule Engine"
+        score_to_use = max(0.0, top_score)
+        score_source = "Rule Engine"
 
-        # Resolve bucket metrics strictly for the winning candidate_workload, preserving
-        # qualified BROWSING carrier PIDs only when WebRTC promotes a browser session to VIDEO_CALL.
+        # Resolve metrics and target PIDs strictly from the deterministic winning bucket.
         winning_res = scored_buckets.get(candidate_workload) if candidate_workload in scored_buckets else None
-        carrier_bucket = None
-        if (
-            candidate_workload == "VIDEO_CALL"
-            and (not winning_res or not winning_res.get("matched_processes"))
-            and webrtc_carrier_res is not None
-        ):
-            winning_res = webrtc_carrier_res
-            carrier_bucket = "BROWSING"
         winning_pers = persistence_map.get(candidate_workload, 0.0)
         self.history.append({"workload": candidate_workload, "score": score_to_use})
 
         evidence_items = []
         if ml_valid and ml_conf > 0.0:
-            if ml_workload == candidate_workload:
-                evidence_items.append(
-                    f"XGBoost Classifier: {ml_workload} ({ml_conf * 100:.1f}% confidence)"
-                )
-            else:
-                evidence_items.append(
-                    f"XGBoost Network Signature: {ml_workload} ({ml_conf * 100:.1f}%) — overridden by active {candidate_workload} process load"
-                )
+            evidence_items.append(
+                f"XGBoost Advisory: {ml_workload} ({ml_conf * 100:.1f}% confidence) — telemetry only; no scheduling effect"
+            )
 
-        pid_filter_bucket = carrier_bucket or candidate_workload
+        pid_filter_bucket = candidate_workload
         target_pids = self._filter_bucket_pids(pid_filter_bucket, winning_res)
 
         if winning_res and winning_res.get("matched_processes"):

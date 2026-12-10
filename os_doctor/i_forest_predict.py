@@ -1015,20 +1015,30 @@ def load_available_models(workloads_cfg: dict | None = None) -> dict[int, dict]:
 
 
 def _get_default_workload_id():
-    """Default callback fetching latest workload from workload_events table or fallback."""
+    """Fetch the latest deterministic workload and rule confidence, or fallback."""
     try:
         conn = sqlite3.connect(DB_PATH, timeout=2.0)
         cursor = conn.cursor()
-        cursor.execute("SELECT workload, ml_confidence FROM workload_events ORDER BY id DESC LIMIT 1")
+        cursor.execute(
+            "SELECT workload, state, workload_score "
+            "FROM workload_events ORDER BY id DESC LIMIT 1"
+        )
         row = cursor.fetchone()
         conn.close()
         if row:
             wl_str = (row[0] or "").lower()
-            conf = float(row[1] or 0.85)
+            state = str(row[1] or "").upper()
+            rule_score = float(row[2] or 0.0)
             wl_map = {
                 "idle": 0, "browsing": 1, "coding": 2, "compilation": 2,
                 "media_processing": 2, "gaming": 3, "video_call": 1,
             }
+            if state in ("CONFIRMED", "OPTIMIZED"):
+                conf = max(0.0, min(1.0, rule_score))
+            elif state == "IDLE":
+                conf = max(0.0, min(1.0, max(rule_score, 0.70)))
+            else:
+                conf = 0.0
             return wl_map.get(wl_str, 2), conf
     except Exception:
         pass

@@ -14,6 +14,7 @@ use regex::{escape, RegexSet};
 use serde::Deserialize;
 use serde_json::Value;
 
+const FOCUSOS_KERNEL_API_VERSION: u32 = 1;
 const PROCESS_VOCAB_JSON: &str = include_str!("../../../focusos/rules/process_vocab.json");
 
 const BUCKET_NAMES: [&str; 6] = [
@@ -1772,6 +1773,7 @@ pub fn blackbox_analyze_metrics_rs<'py>(
 
 #[pymodule]
 fn focusos_kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("FOCUSOS_KERNEL_API_VERSION", FOCUSOS_KERNEL_API_VERSION)?;
     m.add_function(wrap_pyfunction!(match_process_to_bucket_rs, m)?)?;
     m.add_function(wrap_pyfunction!(match_processes_batch_rs, m)?)?;
     m.add_function(wrap_pyfunction!(is_protected_process_rs, m)?)?;

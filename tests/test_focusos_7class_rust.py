@@ -360,8 +360,8 @@ class TestFocusOS7ClassRust(unittest.TestCase):
                     "ffmpeg",
                     json.dumps(["ffmpeg (PID 4200) — CPU: 84%, RAM: 920 MB"]),
                     4,
-                    live_res["confidence"],
-                    live_res["workload"],
+                    0.99,
+                    "GAMING",
                     json.dumps(live_res["probabilities"]),
                 )
 
@@ -370,7 +370,7 @@ class TestFocusOS7ClassRust(unittest.TestCase):
                 with patch.object(ifp, "DB_PATH", tmp_db):
                     wid, conf = ifp._get_default_workload_id()
                     assert wid == 2  # MEDIA_PROCESSING maps to workload_id=2
-                    assert 0.0 <= conf <= 1.0
+                    assert abs(conf - 0.78) < 1e-6  # deterministic workload_score, never ML confidence
 
                 # Verify Streamlit Dashboard data_provider reads workload_events cleanly without consumer changes
                 import dashboard.data_provider as dp
@@ -380,7 +380,7 @@ class TestFocusOS7ClassRust(unittest.TestCase):
                     assert state_snap["state"] == "OPTIMIZED"
                     assert state_snap["workload"] == "MEDIA_PROCESSING"
                     assert abs(state_snap["score"] - 0.78) < 1e-6
-                    assert state_snap["ml_workload"] == live_res["workload"]
+                    assert state_snap["ml_workload"] == "GAMING"
             finally:
                 conn.close()
                 close_cached_read_connections()
@@ -509,7 +509,8 @@ class TestFocusOS7ClassRust(unittest.TestCase):
             assert abs(rs_scores[bucket]["ram_attribution"] - py_scores[bucket]["ram_attribution"]) <= 1e-6
             assert rs_scores[bucket]["qualified"] == py_scores[bucket]["qualified"]
 
-        # Subprocess verification where focusos_kernel import is blocked completely
+        # Explicit fallback remains available for parity testing even when the
+        # compiled extension cannot be imported.
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         code = textwrap.dedent("""
 import sys
@@ -558,12 +559,106 @@ print("FALLBACK_OK")
         proc = subprocess.run(
             [sys.executable, "-c", code],
             cwd=repo_root,
-            env={**os.environ, "PYTHONPATH": repo_root},
+            env={
+                **os.environ,
+                "PYTHONPATH": repo_root,
+                "FOCUSOS_FORCE_PYTHON_FALLBACK": "1",
+            },
             capture_output=True,
             text=True,
             check=True,
         )
         assert "FALLBACK_OK" in proc.stdout
+
+        # Ordinary missing/broken native imports are fatal on Linux. The
+        # original ImportError remains chained for actionable diagnostics.
+        fail_fast_code = textwrap.dedent("""
+import sys
+sys.modules["focusos_kernel"] = None
+
+if sys.platform.startswith("linux"):
+    try:
+        import focusos.kernel
+    except RuntimeError as exc:
+        assert isinstance(exc.__cause__, ImportError)
+        assert "required on Linux" in str(exc)
+        print("LINUX_FAIL_FAST_OK")
+    else:
+        raise AssertionError("Linux silently accepted a missing focusos_kernel extension")
+else:
+    from focusos.kernel import is_rust_kernel_active
+    assert is_rust_kernel_active() is False
+    print("NON_LINUX_FALLBACK_OK")
+        """)
+        fail_fast_env = {
+            key: value
+            for key, value in {**os.environ, "PYTHONPATH": repo_root}.items()
+            if key != "FOCUSOS_FORCE_PYTHON_FALLBACK"
+        }
+        fail_fast_proc = subprocess.run(
+            [sys.executable, "-c", fail_fast_code],
+            cwd=repo_root,
+            env=fail_fast_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        expected_marker = (
+            "LINUX_FAIL_FAST_OK" if sys.platform.startswith("linux") else "NON_LINUX_FALLBACK_OK"
+        )
+        assert expected_marker in fail_fast_proc.stdout
+
+    def test_05a_kernel_identity_and_api_version_validation(self):
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        incompatible_cases = {
+            "PYTHON_SHIM": textwrap.dedent("""
+                import types
+                shim = types.ModuleType("focusos_kernel")
+                shim.FOCUSOS_KERNEL_API_VERSION = 1
+            """),
+            "WRONG_API_VERSION": textwrap.dedent("""
+                import types
+                shim = types.ModuleType("focusos_kernel")
+                shim.FOCUSOS_KERNEL_API_VERSION = 0
+            """),
+        }
+        clean_env = {
+            key: value
+            for key, value in {**os.environ, "PYTHONPATH": repo_root}.items()
+            if key != "FOCUSOS_FORCE_PYTHON_FALLBACK"
+        }
+
+        for case_name, setup in incompatible_cases.items():
+            code = setup + textwrap.dedent(
+                f"""
+                import sys
+                sys.modules["focusos_kernel"] = shim
+
+                if sys.platform.startswith("linux"):
+                    try:
+                        import focusos.kernel
+                    except RuntimeError as exc:
+                        assert isinstance(exc.__cause__, ImportError)
+                        assert "incompatible" in str(exc).lower()
+                        print("{case_name}_REJECTED")
+                    else:
+                        raise AssertionError("Linux accepted incompatible focusos_kernel: {case_name}")
+                else:
+                    from focusos.kernel import is_rust_kernel_active
+                    assert is_rust_kernel_active() is False
+                    print("{case_name}_FELL_BACK")
+                """
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", code],
+                cwd=repo_root,
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            suffix = "REJECTED" if sys.platform.startswith("linux") else "FELL_BACK"
+            assert f"{case_name}_{suffix}" in proc.stdout
 
 
     def test_06_hybrid_7class_fusion_persistence_and_bucket_pid_isolation(self):

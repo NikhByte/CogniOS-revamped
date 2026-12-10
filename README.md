@@ -180,7 +180,7 @@ CogniOS/
 │   ├── rules/                  # Process vocabulary (process_vocab.py) & rule_engine.py
 │   ├── attribution.py          # Per-process CPU/RAM workload attribution
 │   ├── feature_engineer.py     # 30s rolling window -> 22-feature statistical vector
-│   ├── kernel.py               # Rust PyO3 kernel bridge with pure-Python fallback
+│   ├── kernel.py               # Required Linux Rust PyO3 runtime bridge
 │   ├── llm_explainer.py        # Natural-language workload explanation builder
 │   ├── sliding_window.py       # Indexed SQLite WAL window reader
 │   ├── state_manager.py        # 4-state workload lifecycle state machine
@@ -196,7 +196,7 @@ CogniOS/
 │   ├── i_forest_predict.py     # Continuous workload-adaptive anomaly detection loop
 │   ├── llm_layer.py            # LLM root-cause diagnosis & alerts.db diagnoses writer
 │   └── rule_diagnosis.py       # Deterministic IQR baseline-deviation fallback engine
-├── rust/focusos_kernel/        # Optional PyO3 Rust accelerator for FocusOS feature & regex hot paths
+├── rust/focusos_kernel/        # Required PyO3 Rust runtime kernel for Linux hot paths
 ├── utils/                      # Shared process and system helpers
 ├── tests/                      # Automated unit & code-health test suite
 ├── cognios_as_daemon.py        # Concurrent background daemon orchestrating worker threads
@@ -218,7 +218,7 @@ CogniOS/
 
 | Layer | Technology |
 | :--- | :--- |
-| **Core Language** | Python 3.10+ |
+| **Core Language** | Python 3.11+ and Rust (required runtime kernel) |
 | **OS & Kernel Telemetry** | Linux `/proc` (`stat`, `vmstat`, `pressure/*`, `net/snmp`), `psutil` |
 | **Storage Engine** | SQLite 3 in Write-Ahead Logging (`WAL`) mode |
 | **Workload Classification** | XGBoost, scikit-learn, Deterministic Rule Attribution |
@@ -230,6 +230,8 @@ CogniOS/
 ---
 
 ## Getting Started
+
+> **Platform support:** CogniOS supports Linux only. macOS and Windows are not supported because live telemetry, scheduling, and diagnostics depend on Linux `/proc`, PSI, cgroups, and systemd interfaces. Python 3.11+ and a Rust toolchain (`cargo` and `rustc`) are required. The launchers build and verify the Rust kernel before starting CogniOS.
 
 ### Option 1: One-Command Linux Installation (Recommended)
 
@@ -249,6 +251,7 @@ sudo bash install.sh
 ```
 
 > Run the installer with `sudo` from your normal user account (not a root login) so the service and database files are owned by your user.
+> The installer installs or verifies the Rust toolchain, builds the required `focusos_kernel` extension with pinned Maturin, and stops with a clear error if the kernel cannot be imported.
 
 #### CLI Commands
 
@@ -292,19 +295,30 @@ GROQ_MODEL=llama-3.3-70b-versatile
 CogniOS separates the **background telemetry daemon** from the **dashboard UI**:
 
 ```bash
+# Creates .venv, installs Python dependencies, builds the locked release Rust
+# kernel with maturin>=1.7,<2, verifies it, and launches the browser UI.
+./start.sh
+```
+
+For development with separate daemon and UI terminals, prepare the same verified environment first:
+
+```bash
 python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+.venv/bin/python -m pip install -r requirements.txt 'maturin>=1.7,<2'
+VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --locked --release \
+  --manifest-path rust/focusos_kernel/Cargo.toml
+PYTHONPATH="$PWD" .venv/bin/python -c \
+  "import focusos_kernel; from focusos.kernel import is_rust_kernel_active; assert is_rust_kernel_active()"
 
 # Terminal 1: Start the background telemetry, FocusOS, BlackBox & OS Doctor daemon
-python cognios_as_daemon.py
+.venv/bin/python cognios_as_daemon.py
 
 # Terminal 2: Launch the UI (opens in default web browser)
-python main.py --ui browser
+.venv/bin/python main.py --ui browser
 # Or launch the optional native Qt desktop shell (requires: pip install ".[desktop]"):
-python main.py --ui desktop
+.venv/bin/python main.py --ui desktop
 # Or benchmark OS Doctor latency and memory overhead from the CLI:
-python main.py --profile-overhead
+.venv/bin/python main.py --profile-overhead
 ```
 
 > **Tip:** You can also start and stop `cognios_as_daemon.py` directly from the **DAEMON RUNNING / SYSTEM IDLE** toggle button at the bottom of the dashboard sidebar, or immediately halt all background workers and roll back process priorities using the **Emergency Stop** button.
@@ -314,7 +328,11 @@ python main.py --profile-overhead
 ## Running Tests
 
 ```bash
-PYTHONPATH=. .venv/bin/python -m unittest discover tests
+RUSTFLAGS="-D warnings" cargo test --manifest-path rust/focusos_kernel/Cargo.toml
+VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --locked --release \
+  --manifest-path rust/focusos_kernel/Cargo.toml
+.venv/bin/pytest -q
+.venv/bin/python -W error::ResourceWarning -m unittest discover -s tests -q
 ```
 
 ---

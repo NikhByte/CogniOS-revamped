@@ -287,15 +287,15 @@ class TestRustParityAndInsights(unittest.TestCase):
         st_idle = sm.update(rs_scores, sys_idle)
         self.assertEqual(st_idle["workload"], "IDLE")
 
-        # 2. WebRTC call inside Chrome promotes BROWSING -> VIDEO_CALL even at high CPU attribution and keeps Chrome PIDs
+        # 2. Advisory WebRTC telemetry cannot promote a browser or change its target PIDs.
         webrtc_procs = [{"pid": 2001, "name": "google-chrome", "cpu_percent": 95.0, "memory_rss_mb": 850.0}]
         webrtc_sys = {"cpu_usage_percent": 65.0, "memory_used": 8192.0, "core_count": 4}
         w_scores = evaluate(webrtc_procs, webrtc_sys)
         ml_vc = {"is_valid": True, "workload": "VIDEO_CALL", "confidence": 0.91, "probabilities": {"VIDEO_CALL": 0.91}}
         sm_rtc = WorkloadStateManager(persistence_count=2)
         st_rtc = sm_rtc.update(w_scores, webrtc_sys, ml_inference=ml_vc)
-        self.assertEqual(st_rtc["workload"], "VIDEO_CALL")
-        self.assertEqual(st_rtc["target_pids"], [2001])
+        self.assertEqual(st_rtc["workload"], "UNKNOWN")
+        self.assertEqual(st_rtc["target_pids"], [])
 
         # 3. Batched apply_policy across 150 mock processes uses 1 commit, gates affinity_pin=False, and restores 10-arg DB event
         class _FakeProc:
