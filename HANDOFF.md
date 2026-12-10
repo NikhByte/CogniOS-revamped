@@ -99,7 +99,7 @@
   * `.venv/bin/python -W error::ResourceWarning -m unittest discover -s tests -q`: **`Ran 168 tests in 19.389s`, `OK`** (`0` ResourceWarnings).
   * `bash -n install.sh uninstall.sh` + `systemd-analyze verify packaging/systemd/user/*.slice`: **clean**.
   * `.venv/bin/python overhead.py --ticks 40 --hotspots`: OS Doctor `0.46 ms`, FocusOS tick mean `0.94 ms`, in-memory ring snapshot `0.0266 ms`; Rust combined `0.092 ms`, `0.192 ms` 50k-SQLite.
-  * GitHub Actions CI: `4834239` (`perf(r3.5)...`) **`SUCCESS`**.
+  * GitHub Actions CI: `48483075554` (`refactor(td5): require rust and make ml advisory`) **`SUCCESS`** in `1m16s`.
   * Live daemon (`cognios_as_daemon.py`) + Streamlit (`http://127.0.0.1:8501`): verified across all 4 views + Config/Help dialogs (`0` UI exceptions, `0` log errors, clean `SIGTERM` shutdown `exit 0`, `graceful_shutdown=1`, `process_state_registry=0`, `os_doctor.db` `6` calibration ticks).
 * **Active / In-Progress:**
   * `0` open GitHub PRs; **`R0`–`R4` and `TD1`–`TD5` complete**. There is no active ordered recovery item.
