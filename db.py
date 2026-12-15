@@ -337,6 +337,38 @@ def write_layer1(conn, timestamp, cpu_usage_percent, cpu_freq, cpu_user_time, cp
     conn.commit()
 
 
+# FocusOS stress episodes
+
+def init_focus_episodes_table(conn):
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS focus_episodes (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            start_ts      REAL NOT NULL,
+            end_ts        REAL,
+            peak_psi      REAL,
+            culprits_json TEXT
+        )
+    """)
+    conn.commit()
+
+
+def start_focus_episode(conn, start_ts, peak_psi, culprits_json) -> int:
+    cur = conn.execute(
+        "INSERT INTO focus_episodes (start_ts, peak_psi, culprits_json) VALUES (?, ?, ?)",
+        (start_ts, peak_psi, culprits_json),
+    )
+    conn.commit()
+    return int(cur.lastrowid)
+
+
+def end_focus_episode(conn, episode_id, end_ts, peak_psi, culprits_json) -> None:
+    conn.execute(
+        "UPDATE focus_episodes SET end_ts = ?, peak_psi = ?, culprits_json = ? WHERE id = ?",
+        (end_ts, peak_psi, culprits_json, episode_id),
+    )
+    conn.commit()
+
+
 # Rule Engine database functions
 
 def init_workload_events_table(conn):
