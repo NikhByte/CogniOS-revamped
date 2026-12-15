@@ -1,0 +1,7 @@
+{
+  "uuid": "cognios-focus@cognios.local",
+  "name": "CogniOS Focus",
+  "description": "Tells the local CogniOS daemon which window has focus (process id and window class) over the session D-Bus, so FocusOS never slows down the app you are using. Nothing leaves your computer.",
+  "shell-version": ["45", "46", "47", "48", "49", "50"],
+  "url": "https://github.com/NikhByte/CogniOS-revamped"
+}

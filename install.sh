@@ -2,6 +2,8 @@
 # CogniOS installer. Run as your own user (no root needed):
 #   ./install.sh                 set up .venv, build the Rust kernel, install and start the user service
 #   ./install.sh --ai            same, plus the optional AI packages (groq, google-genai)
+#   ./install.sh --gnome-extension   same, plus the GNOME Shell extension that tells FocusOS
+#                                which window has focus (log out and back in once to load it)
 #   ./install.sh --uninstall     stop and remove the service and undo any CPU throttling
 #   ./install.sh --uninstall --purge   also delete the local databases and state
 set -euo pipefail
@@ -16,12 +18,14 @@ die() { printf 'CogniOS error: %s\n' "$*" >&2; exit 1; }
 MODE=install
 PURGE=false
 WITH_AI=false
+WITH_GNOME_EXT=false
 for arg in "$@"; do
     case "$arg" in
         --uninstall) MODE=uninstall ;;
         --purge) PURGE=true ;;
         --ai) WITH_AI=true ;;
-        *) die "Usage: install.sh [--ai] | --uninstall [--purge]" ;;
+        --gnome-extension) WITH_GNOME_EXT=true ;;
+        *) die "Usage: install.sh [--ai] [--gnome-extension] | --uninstall [--purge]" ;;
     esac
 done
 [[ "$PURGE" == false || "$MODE" == uninstall ]] || die "--purge only works together with --uninstall."
@@ -32,6 +36,17 @@ VENV_PYTHON="$VENV_DIR/bin/python"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 UNIT_FILE="$UNIT_DIR/cognios.service"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/cognios"
+EXT_UUID="cognios-focus@cognios.local"
+EXT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/$EXT_UUID"
+
+install_gnome_extension() {
+    command -v gnome-extensions >/dev/null 2>&1 || { warn "gnome-extensions not found; skipping the GNOME extension (FocusOS still uses the protect list)."; return 0; }
+    mkdir -p "$EXT_DIR"
+    cp -- "$REPO_DIR/extras/gnome-extension/$EXT_UUID/metadata.json" "$REPO_DIR/extras/gnome-extension/$EXT_UUID/extension.js" "$EXT_DIR/"
+    gnome-extensions enable "$EXT_UUID" 2>/dev/null ||
+        say "GNOME extension copied. Log out and back in, then run: gnome-extensions enable $EXT_UUID"
+    say "GNOME focus extension installed (takes effect after your next login on Wayland)."
+}
 KERNEL_CHECK='import focusos_kernel; from focusos.kernel import is_rust_kernel_active; assert is_rust_kernel_active()'
 
 have_user_systemd() { systemctl --user show-environment >/dev/null 2>&1; }
@@ -45,6 +60,10 @@ uninstall() {
         PYTHONPATH="$REPO_DIR" "$VENV_PYTHON" -m focusos.cgroup_actuator --restore-all || warn "Could not run the throttle restore."
     fi
     rm -f -- "$UNIT_FILE"
+    if [[ -d "$EXT_DIR" ]]; then
+        command -v gnome-extensions >/dev/null 2>&1 && gnome-extensions disable "$EXT_UUID" 2>/dev/null || true
+        rm -rf -- "$EXT_DIR"
+    fi
     have_user_systemd && systemctl --user daemon-reload || true
     if [[ "$PURGE" == true ]]; then
         rm -f -- "$REPO_DIR"/cognios_telemetry.db* "$REPO_DIR"/os_doctor.db* "$REPO_DIR"/os_doctor/alerts.db* \
@@ -117,6 +136,8 @@ systemctl --user daemon-reload
 systemctl --user enable --now cognios.service
 # Keep the service running after logout and start it at boot (best effort).
 loginctl enable-linger "$USER" 2>/dev/null || warn "Could not enable lingering; the service will stop when you log out."
+
+[[ "$WITH_GNOME_EXT" == true ]] && install_gnome_extension
 
 say "Installed. Status: systemctl --user status cognios.service"
 say "Dashboard: ./start.sh"

@@ -110,6 +110,8 @@ def _render_fragment():
         f"calm again below {psi_off:.0f}%. "
         "Hogs started from the same terminal as your foreground work share one scope and cannot be separated."
         + (" Watch only mode: actions below are what FocusOS would do; nothing is changed." if watch else "")
+        + (" The focused window's app is never throttled (GNOME extension; install with ./install.sh --gnome-extension)."
+           if getattr(config, "FOCUS_PROTECT_FOCUSED", True) else "")
     )
 
     left, right = st.columns(2, gap="medium")

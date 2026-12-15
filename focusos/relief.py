@@ -1,7 +1,8 @@
 """FocusOS relief valve: throttle CPU-hog units while the machine is stressed, restore after.
 
-Driven by ``pressure.PressureDetector``. Interactive apps (protect list) are never
-touched. Every action is recorded for later review.
+Driven by ``pressure.PressureDetector``. Interactive apps (protect list) and the app
+you are using (focused window, with the GNOME extension) are never touched. Every
+action is recorded for later review.
 """
 from __future__ import annotations
 
@@ -18,6 +19,8 @@ WATCH_ONLY = "watch"  # FOCUS_MODE value: record what would happen, change nothi
 def watch_only() -> bool:
     """True when FocusOS should only log what it would do (``FOCUS_MODE = "watch"``)."""
     return str(getattr(config, "FOCUS_MODE", "act")).strip().lower() == WATCH_ONLY
+
+
 _SEP = r"[-._@\s]"
 
 
@@ -52,11 +55,13 @@ def _comms_in_cgroup(path: str, sysfs_root: str = "/sys/fs/cgroup", proc_root: s
 
 class ReliefController:
     def __init__(self, *, throttle=act.throttle, restore=act.restore, unit_for=act.unit_for_cgroup,
-                 comms_for=_comms_in_cgroup, record=None, record_psi_after=None):
+                 comms_for=_comms_in_cgroup, record=None, record_psi_after=None, focused_cgroup=None):
         self._throttle = throttle
         self._restore = restore
         self._unit_for = unit_for
         self._comms_for = comms_for
+        # Callable returning the focused window's cgroup path (or None); see focused_app.FocusedApp.
+        self._focused_cgroup = focused_cgroup or (lambda: None)
         self._record = record or (lambda **kw: None)
         self._record_psi_after = record_psi_after or (lambda action_id, psi: None)
         self.active: dict[str, dict] = {}  # unit -> {"cgroup", "low_since"}
@@ -73,7 +78,16 @@ class ReliefController:
         return self._record(timestamp=now, unit=unit, action=action, weight_before=before,
                             weight_after=after, psi_at_action=psi, reason=reason)
 
+    def _focused(self) -> str | None:
+        if not getattr(config, "FOCUS_PROTECT_FOCUSED", True):
+            return None
+        try:
+            return self._focused_cgroup()
+        except Exception:
+            return None
+
     def _throttle_new(self, now: float, psi: float, culprits: list[dict]) -> None:
+        focused = self._focused()
         limit = int(getattr(config, "FOCUS_MAX_THROTTLED", 3))
         weight = int(getattr(config, "FOCUS_BG_WEIGHT", 20))
         for culprit in culprits:
@@ -81,7 +95,7 @@ class ReliefController:
                 break
             path = culprit["cgroup"]
             unit = self._unit_for(path)
-            if unit is None or unit in self.active or self.is_protected(unit, path):
+            if unit is None or unit in self.active or path == focused or self.is_protected(unit, path):
                 continue
             dry = watch_only()
             if dry or self._throttle(unit):
@@ -107,8 +121,18 @@ class ReliefController:
         if now - self._last_eval < float(getattr(config, "FOCUS_REEVAL_SEC", 5.0)):
             return
         self._last_eval = now
+        self._release_focused(now, psi)
         self._release_quiet(now, psi, culprits)
         self._throttle_new(now, psi, culprits)
+
+    def _release_focused(self, now: float, psi: float) -> None:
+        """You switched to a throttled app: give it full speed back right away."""
+        focused = self._focused()
+        if focused is None:
+            return
+        for unit, info in list(self.active.items()):
+            if info["cgroup"] == focused:
+                self._restore_unit(now, unit, psi, "you switched to it")
 
     def _release_quiet(self, now: float, psi: float, culprits: list[dict]) -> None:
         min_cpu = float(getattr(config, "FOCUS_MIN_CPU_PCT", 50.0)) / 2

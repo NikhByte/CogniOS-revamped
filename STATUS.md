@@ -14,6 +14,7 @@ git clone https://github.com/NikhByte/CogniOS-revamped.git
 cd CogniOS-revamped
 ./install.sh            # user service, no sudo
 ./install.sh --ai       # also install the optional AI packages
+./install.sh --gnome-extension   # also protect the focused window (GNOME, log in again once)
 ./install.sh --uninstall [--purge]
 ```
 Dashboard: `./start.sh` (http://127.0.0.1:8501).
@@ -28,6 +29,7 @@ RUSTFLAGS="-D warnings" cargo test --manifest-path rust/focusos_kernel/Cargo.tom
 ## Limitations
 - Linux only (needs /proc, PSI, cgroup v2, systemd user session).
 - Hogs started from the same terminal share one cgroup, so they cannot be separated.
+- Focused-window protection needs GNOME 45 or newer and the optional extension. A focused terminal protects the terminal app, not each tab, so builds rely on the build-tool entries in the protect list.
 - Lowering IO weight only has an effect where the io controller is delegated to the user manager; CPU weight works on a default Ubuntu desktop.
 - Not yet measured on the laptop: soak run, build speed-up under load (issue #36).
 
