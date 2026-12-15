@@ -41,6 +41,7 @@ from blackbox.heartbeat import (
 )
 from blackbox.replay import replay
 
+from focusos.pressure import PressureDetector
 from focusos.rules.rule_engine import evaluate
 from focusos.state_manager import WorkloadStateManager, WorkloadState
 from focusos.policy import get_policy
@@ -433,6 +434,9 @@ def run_rule_engine_loop(stop_event, publisher=None, eval_interval: float = 2.0)
         conn = db.create_connection(DB_PATH)
         db.init_workload_events_table(conn)
         db.init_optimization_events_table(conn)
+        db.init_focus_episodes_table(conn)
+        pressure = PressureDetector()
+        episode_id = None
 
         while not stop_event.is_set():
             active_pub = publisher
@@ -488,6 +492,19 @@ def run_rule_engine_loop(stop_event, publisher=None, eval_interval: float = 2.0)
                     else:
                         sys_metrics = collect_layer1_metrics()
                 now = time.time()
+
+                # PSI stress detector: observe only, log episodes.
+                change = pressure.update(now, sys_metrics.get("cpu_psi_some_avg10", 0.0), active_processes)
+                if change is not None:
+                    kind, episode = change
+                    culprits_json = json.dumps(episode.culprits)
+                    if kind == "start":
+                        episode_id = db.start_focus_episode(conn, episode.start_ts, episode.peak_psi, culprits_json)
+                        logger.info(f"FocusOS stress episode started: culprits={culprits_json}")
+                    elif episode_id is not None:
+                        db.end_focus_episode(conn, episode_id, episode.end_ts, episode.peak_psi, culprits_json)
+                        episode_id = None
+                        logger.info("FocusOS stress episode ended")
 
                 # memory_used comes in bytes from layer1 — convert to MB for attribution math
                 sys_metrics_norm = dict(sys_metrics)
