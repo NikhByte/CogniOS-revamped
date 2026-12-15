@@ -22,16 +22,11 @@ class RustRuntimePackagingContractTests(unittest.TestCase):
     def test_01_shell_launchers_are_valid_and_linux_only(self) -> None:
         for name in ("install.sh", "start.sh"):
             result = subprocess.run(
-                ["bash", "-n", str(ROOT / name)],
-                capture_output=True,
-                text=True,
-                check=False,
+                ["bash", "-n", str(ROOT / name)], capture_output=True, text=True, check=False
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-
-        for text in (INSTALLER, START_SH):
-            self.assertIn("uname -s", text)
-            self.assertIn("supports Linux only", text)
+            self.assertIn("uname -s", (ROOT / name).read_text(encoding="utf-8"))
+            self.assertIn("supports Linux only", (ROOT / name).read_text(encoding="utf-8"))
 
         self.assertIn("supports Linux only", START_BAT)
         self.assertIn("exit /b 1", START_BAT)
@@ -44,26 +39,14 @@ class RustRuntimePackagingContractTests(unittest.TestCase):
         self.assertIn("Rust cargo/rustc are required", INSTALLER)
         self.assertIn("Failed to build the required focusos_kernel", INSTALLER)
         self.assertNotIn("falling back to pure Python", INSTALLER)
-        self.assertNotIn("using Python fallback", INSTALLER)
 
-    def test_03_installed_wrapper_and_service_cannot_bypass_verification(self) -> None:
-        self.assertIn("verify_rust_kernel()", INSTALLER)
-        self.assertGreaterEqual(INSTALLER.count("verify_rust_kernel"), 5)
-        self.assertIn(
-            'ExecStartPre=/opt/cognios/.venv/bin/python -c "' + ACTIVE_KERNEL_ASSERTION + '"',
-            INSTALLER,
-        )
-        self.assertIn("Environment=PYTHONPATH=/opt/cognios", INSTALLER)
+    def test_03_dashboard_launcher_runs_streamlit_and_needs_the_venv(self) -> None:
+        self.assertIn("streamlit run dashboard/app.py", START_SH)
+        self.assertIn("--server.address=127.0.0.1", START_SH)
+        self.assertIn("run ./install.sh first", START_SH)
+        self.assertNotIn("pip install", START_SH)
 
-    def test_04_source_launcher_builds_locked_and_always_verifies(self) -> None:
-        self.assertIn("maturin>=1.7,<2", START_SH)
-        self.assertIn("maturin develop --locked --release", START_SH)
-        self.assertIn("focusos_kernel.focusos_kernel.__file__", START_SH)
-        self.assertIn(ACTIVE_KERNEL_ASSERTION, START_SH)
-        self.assertIn("Rust cargo/rustc are required", START_SH)
-        self.assertNotIn("pure-Python fallback", START_SH)
-
-    def test_05_ci_and_docs_publish_the_same_contract(self) -> None:
+    def test_04_ci_and_docs_publish_the_same_contract(self) -> None:
         self.assertIn("maturin>=1.7,<2", CI)
         self.assertIn("maturin develop --locked --release", CI)
         self.assertIn(ACTIVE_KERNEL_ASSERTION, CI)

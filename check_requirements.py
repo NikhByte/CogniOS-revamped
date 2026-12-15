@@ -175,7 +175,7 @@ def _print_setup_instructions(req_file: str | None = None) -> None:
     """Tell the user how to install dependencies; this module never installs anything."""
     print(
         "\n[!] Dependencies are missing. Install them, then run again:\n"
-        f"      {get_base_dir()}/start.sh        (creates .venv and installs requirements)\n"
+        f"      {get_base_dir()}/install.sh      (creates .venv, installs requirements, builds the Rust kernel)\n"
         "      or: uv sync --frozen"
     )
 
@@ -184,7 +184,7 @@ def ensure_requirements(quiet: bool = False) -> bool:
     """Check requirements.txt against the current environment. Never installs anything.
 
     Returns True when every requirement is satisfied. Installing dependencies is the
-    job of start.sh / install.sh (or `uv sync --frozen`), not of a normal launch.
+    job of install.sh (or `uv sync --frozen`), not of a normal launch.
     """
     req_file = get_requirements_filepath()
     if not os.path.isfile(req_file):
