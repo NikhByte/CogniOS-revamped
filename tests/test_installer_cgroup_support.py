@@ -33,6 +33,19 @@ class UserInstallerTests(unittest.TestCase):
         self.assertIn("uv sync --frozen", INSTALLER)
         self.assertIn("command -v uv", INSTALLER)
 
+    def test_04c_gnome_extension_is_optional_and_removed_on_uninstall(self) -> None:
+        import json
+
+        self.assertIn("--gnome-extension) WITH_GNOME_EXT=true", INSTALLER)
+        uninstall = INSTALLER.split("uninstall() {")[1].split("\n}\n")[0]
+        self.assertIn('rm -rf -- "$EXT_DIR"', uninstall)
+        ext = ROOT / "extras" / "gnome-extension" / "cognios-focus@cognios.local"
+        meta = json.loads((ext / "metadata.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["uuid"], "cognios-focus@cognios.local")
+        js = (ext / "extension.js").read_text(encoding="utf-8")
+        self.assertIn("org.cognios.Focus", js)
+        self.assertIn("GetFocused", js)
+
     def test_04_old_slice_packaging_is_gone(self) -> None:
         self.assertFalse((ROOT / "packaging").exists())
         self.assertFalse((ROOT / "uninstall.sh").exists())

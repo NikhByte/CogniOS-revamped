@@ -42,6 +42,7 @@ from blackbox.heartbeat import (
 from blackbox.replay import replay
 
 from focusos import cgroup_actuator
+from focusos.focused_app import FocusedApp
 from focusos.io_usage import CgroupIoMeter
 from focusos.pressure import STRESSED, PressureDetector
 from focusos.relief import ReliefController
@@ -400,6 +401,7 @@ def run_focus_loop(stop_event, publisher=None, eval_interval: float = 2.0):
         relief = ReliefController(
             record=lambda **kw: db.write_focus_action(conn, **kw),
             record_psi_after=lambda action_id, psi: db.update_focus_action_psi_after(conn, action_id, psi),
+            focused_cgroup=FocusedApp().cgroup,
         )
         episode_id = None
 

@@ -14,7 +14,7 @@ def _unit_for(path):
     return path.rsplit("/", 1)[-1] if "user@1000.service" in path else None
 
 
-def _ctl(comms=None):
+def _ctl(comms=None, focused=None):
     log = {"throttled": [], "restored": [], "actions": [], "psi_after": []}
 
     def throttle(unit):
@@ -33,6 +33,7 @@ def _ctl(comms=None):
         throttle=throttle, restore=restore, unit_for=_unit_for,
         comms_for=lambda path: (comms or {}).get(path, []),
         record=record, record_psi_after=lambda i, psi: log["psi_after"].append((i, psi)),
+        focused_cgroup=lambda: focused[0] if focused else None,
     )
     return ctl, log
 
@@ -104,6 +105,28 @@ class ReliefTests(unittest.TestCase):
         self.assertEqual(log["throttled"], ["hog.scope"])
         self.assertEqual(log["restored"], [])
         self.assertIn("disk 80.0 MB/s", log["actions"][0]["reason"])
+
+    def test_02h_focused_app_is_never_throttled(self):
+        ctl, log = _ctl(focused=[OTHER])
+        ctl.on_stress_start(0.0, 60.0, [c(OTHER, 400), c(HOG, 150)])
+        self.assertEqual(log["throttled"], ["hog.scope"])
+
+    def test_02i_switching_to_a_throttled_app_restores_it(self):
+        focused = [None]
+        ctl, log = _ctl(focused=focused)
+        ctl.on_stress_start(0.0, 60.0, [c(HOG, 150)])
+        self.assertEqual(log["throttled"], ["hog.scope"])
+        focused[0] = HOG
+        ctl.tick(5.0, 60.0, [c(HOG, 150)])
+        self.assertEqual(log["restored"], ["hog.scope"])
+        self.assertEqual(log["actions"][-1]["reason"], "you switched to it")
+        self.assertEqual(log["throttled"], ["hog.scope"])  # not throttled again while focused
+
+    def test_02j_focus_protection_can_be_turned_off(self):
+        ctl, log = _ctl(focused=[HOG])
+        with patch.object(config, "FOCUS_PROTECT_FOCUSED", False):
+            ctl.on_stress_start(0.0, 60.0, [c(HOG, 150)])
+        self.assertEqual(log["throttled"], ["hog.scope"])
 
     def test_03_never_more_than_max_throttled(self):
         paths = [f"/user.slice/user@1000.service/app.slice/h{i}.scope" for i in range(6)]
