@@ -6,7 +6,7 @@
 - BlackBox keeps the last 30 minutes and shows what happened before a freeze or crash.
 - Desktop notifications (`notify-send`) for critical alerts.
 - Optional AI (install with `./install.sh --ai`, then set `GROQ_API_KEY` or `GEMINI_API_KEY` in `.env`): plain-English OS Doctor explanations and BlackBox questions. Without it everything works offline with rule-based text.
-- FocusOS watches CPU pressure (PSI). When the machine is stressed it lowers the systemd user-cgroup CPU and IO weight of busy background apps, and restores them when pressure drops, the daemon stops or it restarts after a crash.
+- FocusOS watches CPU and disk pressure (PSI). When the machine is stressed it lowers the systemd user-cgroup CPU and IO weight of busy background apps (busy = heavy CPU or heavy disk reads/writes), and restores them when pressure drops, the daemon stops or it restarts after a crash.
 
 ## Install
 ```bash
@@ -28,6 +28,7 @@ RUSTFLAGS="-D warnings" cargo test --manifest-path rust/focusos_kernel/Cargo.tom
 ## Limitations
 - Linux only (needs /proc, PSI, cgroup v2, systemd user session).
 - Hogs started from the same terminal share one cgroup, so they cannot be separated.
+- Lowering IO weight only has an effect where the io controller is delegated to the user manager; CPU weight works on a default Ubuntu desktop.
 - Not yet measured on the laptop: soak run, build speed-up under load (issue #36).
 
 Open work: issues labelled `lean-core`.

@@ -81,5 +81,74 @@ class PressureDetectorTests(unittest.TestCase):
         self.assertIsNotNone(end[1].end_ts)
 
 
+
+class IoPressureTests(unittest.TestCase):
+    def _det(self):
+        cgroups = {1: "/user.slice/term-a.scope", 2: "/user.slice/backup.scope"}
+        return PressureDetector(
+            psi_on=25, psi_off=10, on_sec=10, off_sec=30, min_cpu_pct=50,
+            io_psi_on=30, io_psi_off=10, min_io_mb_s=20,
+            cgroup_of=lambda pid: cgroups.get(pid), is_mine=lambda pid: True,
+        )
+
+    def test_01_io_pressure_alone_starts_an_episode_naming_the_disk_hog(self):
+        det = self._det()
+        procs = [{"pid": 1, "cpu_percent": 5.0}, {"pid": 2, "cpu_percent": 3.0}]
+        events = []
+        for t in range(0, 11):
+            ev = det.update(float(t), 2.0, procs, io_psi=45.0, io_by_cgroup={"/user.slice/backup.scope": 80.0})
+            if ev:
+                events.append(ev)
+        self.assertEqual(len(events), 1)
+        kind, episode = events[0]
+        self.assertEqual(kind, "start")
+        self.assertEqual(episode.trigger, "io")
+        self.assertEqual([c["cgroup"] for c in episode.culprits], ["/user.slice/backup.scope"])
+        self.assertEqual(episode.culprits[0]["io_mb_s"], 80.0)
+
+    def test_02_stays_stressed_while_either_pressure_is_high(self):
+        det = self._det()
+        for t in range(0, 11):
+            det.update(float(t), 40.0, [], io_psi=0.0)
+        self.assertEqual(det.state, STRESSED)
+        for t in range(11, 60):
+            self.assertIsNone(det.update(float(t), 2.0, [], io_psi=20.0))  # CPU calm, disk still busy
+        self.assertEqual(det.state, STRESSED)
+        ended = [det.update(float(t), 2.0, [], io_psi=2.0) for t in range(60, 91)]
+        self.assertEqual(ended[-1][0], "end")
+
+    def test_03_io_is_watched_only_when_needed(self):
+        det = self._det()
+        self.assertFalse(det.io_watch_needed(3.0))
+        self.assertTrue(det.io_watch_needed(12.0))
+
+
+class CgroupIoMeterTests(unittest.TestCase):
+    def test_01_rates_are_summed_per_cgroup(self):
+        import os
+        import tempfile
+
+        from focusos.io_usage import CgroupIoMeter
+
+        with tempfile.TemporaryDirectory() as root:
+            def write(pid, rb, wb):
+                os.makedirs(f"{root}/{pid}", exist_ok=True)
+                with open(f"{root}/{pid}/io", "w") as fh:
+                    fh.write(f"rchar: 1\nread_bytes: {rb}\nwrite_bytes: {wb}\n")
+
+            cg = {10: "/a.scope", 11: "/a.scope", 12: "/b.scope"}
+            meter = CgroupIoMeter(proc_root=root, cgroup_of=cg.get, is_mine=lambda pid: True)
+            for pid in cg:
+                write(pid, 0, 0)
+            self.assertEqual(meter.sample(0.0), {})
+            mb = 1024 * 1024
+            write(10, 10 * mb, 0)
+            write(11, 0, 10 * mb)
+            write(12, 4 * mb, 0)
+            rates = meter.sample(2.0)
+            self.assertAlmostEqual(rates["/a.scope"], 10.0)
+            self.assertAlmostEqual(rates["/b.scope"], 2.0)
+
+
 if __name__ == "__main__":
     unittest.main()

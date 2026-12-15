@@ -15,7 +15,7 @@ CogniOS watches your Linux machine, spots when something is slowing it down, exp
 - **OS Doctor**: PSI rules plus a baseline learned on your machine flag unusual behaviour and name the worst offender. Optional AI explanations (Groq or Gemini) when installed with `--ai` and a key is set; a rule-based fallback otherwise.
 - **BlackBox**: keeps the last 30 minutes of telemetry and shows what moved before a freeze, power loss or out-of-memory event. With AI installed you can also ask it questions in plain English.
 - **Notifications**: desktop pop-ups (`notify-send`) for critical alerts.
-- **FocusOS**: when CPU pressure stays high, lowers the CPU and IO weight of busy background apps through systemd user cgroups, and restores them when pressure drops. Apps matching the protected list are never touched. No `nice` changes and no root.
+- **FocusOS**: when CPU or disk pressure stays high, lowers the CPU and IO weight of busy background apps through systemd user cgroups, and restores them when pressure drops. Apps matching the protected list (including common build tools) are never touched. A "watch only" mode logs what it would do without changing anything. No `nice` changes and no root.
 
 See `STATUS.md` for current state and open work.
 

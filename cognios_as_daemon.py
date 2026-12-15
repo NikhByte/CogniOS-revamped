@@ -42,6 +42,7 @@ from blackbox.heartbeat import (
 from blackbox.replay import replay
 
 from focusos import cgroup_actuator
+from focusos.io_usage import CgroupIoMeter
 from focusos.pressure import STRESSED, PressureDetector
 from focusos.relief import ReliefController
 
@@ -395,6 +396,7 @@ def run_focus_loop(stop_event, publisher=None, eval_interval: float = 2.0):
         db.init_focus_episodes_table(conn)
         db.init_focus_actions_table(conn)
         pressure = PressureDetector()
+        io_meter = CgroupIoMeter()
         relief = ReliefController(
             record=lambda **kw: db.write_focus_action(conn, **kw),
             record_psi_after=lambda action_id, psi: db.update_focus_action_psi_after(conn, action_id, psi),
@@ -442,18 +444,26 @@ def run_focus_loop(stop_event, publisher=None, eval_interval: float = 2.0):
                 now = time.time()
 
                 cpu_psi = float(sys_metrics.get("cpu_psi_some_avg10") or 0.0)
-                change = pressure.update(now, cpu_psi, active_processes)
+                io_psi = float(sys_metrics.get("io_psi_some_avg10") or 0.0)
+                # Per-cgroup disk I/O is only sampled while disk pressure is building or the machine is stressed.
+                if pressure.io_watch_needed(io_psi):
+                    io_by_cgroup = io_meter.sample(now)
+                else:
+                    io_meter.reset()
+                    io_by_cgroup = None
+                change = pressure.update(now, cpu_psi, active_processes, io_psi=io_psi, io_by_cgroup=io_by_cgroup)
+                psi = max(cpu_psi, io_psi)
                 if change is None and pressure.state == STRESSED:
-                    relief.tick(now, cpu_psi, pressure.culprits(now))
+                    relief.tick(now, psi, pressure.culprits(now))
                 if change is not None:
                     kind, episode = change
                     culprits_json = json.dumps(episode.culprits)
                     if kind == "start":
                         episode_id = db.start_focus_episode(conn, episode.start_ts, episode.peak_psi, culprits_json)
-                        logger.info(f"FocusOS stress episode started: culprits={culprits_json}")
-                        relief.on_stress_start(now, cpu_psi, episode.culprits)
+                        logger.info(f"FocusOS stress episode started ({episode.trigger} pressure): culprits={culprits_json}")
+                        relief.on_stress_start(now, psi, episode.culprits)
                     else:
-                        relief.restore_all(now, cpu_psi, "stress ended")
+                        relief.restore_all(now, psi, "stress ended")
                         if episode_id is not None:
                             db.end_focus_episode(conn, episode_id, episode.end_ts, episode.peak_psi, culprits_json)
                             episode_id = None

@@ -116,7 +116,10 @@ class DaemonRingBufferTests(unittest.TestCase):
         class FakeDetector:
             state = "STRESSED"
 
-            def update(self, now, cpu_psi, processes=None):
+            def io_watch_needed(self, io_psi):
+                return False
+
+            def update(self, now, cpu_psi, processes=None, io_psi=None, io_by_cgroup=None):
                 stop_event.set()
                 return "start", episode
 
