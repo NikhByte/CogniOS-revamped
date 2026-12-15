@@ -19,6 +19,7 @@ ENTRYPOINTS = (
     "main.py",
     "cognios_as_daemon.py",
     "dashboard/app.py",
+    "focusos/selfcheck.py",
 )
 
 DELETED_FILES = (

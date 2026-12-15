@@ -4,6 +4,7 @@
 #   ./install.sh --ai            same, plus the optional AI packages (groq, google-genai)
 #   ./install.sh --gnome-extension   same, plus the GNOME Shell extension that tells FocusOS
 #                                which window has focus (log out and back in once to load it)
+#   ./install.sh --check         check that FocusOS can work here (throttles and restores a test unit)
 #   ./install.sh --uninstall     stop and remove the service and undo any CPU throttling
 #   ./install.sh --uninstall --purge   also delete the local databases and state
 set -euo pipefail
@@ -25,7 +26,8 @@ for arg in "$@"; do
         --purge) PURGE=true ;;
         --ai) WITH_AI=true ;;
         --gnome-extension) WITH_GNOME_EXT=true ;;
-        *) die "Usage: install.sh [--ai] [--gnome-extension] | --uninstall [--purge]" ;;
+        --check) MODE=check ;;
+        *) die "Usage: install.sh [--ai] [--gnome-extension] | --check | --uninstall [--purge]" ;;
     esac
 done
 [[ "$PURGE" == false || "$MODE" == uninstall ]] || die "--purge only works together with --uninstall."
@@ -77,6 +79,11 @@ uninstall() {
 if [[ "$MODE" == uninstall ]]; then
     uninstall
     exit 0
+fi
+
+if [[ "$MODE" == check ]]; then
+    [[ -x "$VENV_PYTHON" ]] || die "Run ./install.sh first."
+    PYTHONPATH="$REPO_DIR" exec "$VENV_PYTHON" -m focusos.selfcheck --try
 fi
 
 command -v python3 >/dev/null 2>&1 || die "python3 is required."

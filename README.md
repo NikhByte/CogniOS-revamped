@@ -59,6 +59,8 @@ VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --locked --release \
 
 Optional: `./install.sh --gnome-extension` adds a tiny GNOME Shell extension (log out and back in once) that tells FocusOS which window has focus, so the app you are using is never slowed down, even if it is not on the protect list. It only answers on your local session bus.
 
+Check that FocusOS can actually work on your machine: `./install.sh --check`. It checks cgroup v2, PSI, the Rust kernel, which controllers (CPU, disk, memory) systemd hands to your apps, the service, leftover throttles and the GNOME extension, then throttles and restores a throwaway test unit. Each line says OK, WARN (works with less effect) or FAIL, with how to fix it. `.venv/bin/python -m focusos.selfcheck` does the same without the live test.
+
 Optional AI explanations: install with `./install.sh --ai` (or `pip install groq google-genai`), then put `GROQ_API_KEY=...` (or `GEMINI_API_KEY=...`) in `.env`.
 
 ## Running Tests
