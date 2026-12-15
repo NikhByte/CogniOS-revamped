@@ -52,7 +52,6 @@ def _render_fragment():
     consecutive_cycles = int(state.get("consecutive_cycles") or 0) if state else 0
     live_sys          = dp.get_live_system_metrics()
     sys_cpu           = float(live_sys.get("cpu_pct", 0.0))
-    sys_mem_mb        = float(live_sys.get("memory_used_gb", 0.0) * 1024)
 
     policy_info = get_policy(current_workload)
 
@@ -362,7 +361,6 @@ def _render_fragment():
         p_active = affinity_data.get("p_active", 8)
         e_active = affinity_data.get("e_active", 8)
         p_cores_set = set(affinity_data.get("p_cores", []))
-        e_cores_set = set(affinity_data.get("e_cores", []))
         per_core = affinity_data.get("per_core_load", [])
         physical_cores = affinity_data.get("physical_cores") or 8
         arch_type = affinity_data.get("architecture_type") or "HOMOGENEOUS"

@@ -108,7 +108,9 @@ def _ttl_cache(ttl: float):
     """Wraps a function in @st.cache_data(ttl=...) and registers it for explicit invalidation."""
     def _decorator(fn):
         if _HAS_STREAMLIT_CACHE and st is not None:
-            wrapped = st.cache_data(ttl=ttl, show_spinner=False)(fn)
+            # Never expire sooner than the refresh interval: each refresh then reads the DB at most once.
+            effective_ttl = max(float(ttl), float(getattr(config, "AUTO_REFRESH", 5)))
+            wrapped = st.cache_data(ttl=effective_ttl, show_spinner=False)(fn)
             _CACHED_FUNCTIONS.append(wrapped)
             return wrapped
         return fn
@@ -183,7 +185,9 @@ def render_live_fragment(body_fn, *, min_interval: int = 1) -> None:
     """Invoke `body_fn` inside an @st.fragment using current `config.AUTO_REFRESH`."""
     if hasattr(config, "reload_config_overrides_if_changed"):
         config.reload_config_overrides_if_changed()
-    interval = max(int(min_interval), int(getattr(config, "AUTO_REFRESH", 2) or 2))
+    lo = max(int(min_interval), int(getattr(config, "AUTO_REFRESH_MIN", 2)))
+    hi = int(getattr(config, "AUTO_REFRESH_MAX", 30))
+    interval = min(hi, max(lo, int(getattr(config, "AUTO_REFRESH", 5) or 5)))
     if not _HAS_STREAMLIT_CACHE or st is None:
         body_fn()
         return
@@ -768,11 +772,6 @@ def _cached_os_doctor_summary_stats(alerts_db_path: str) -> dict:
 def _cached_os_doctor_calibration_status(os_doctor_db_path: str) -> dict:
     """Inspect canonical os_doctor.db for persisted host reservoir and calibrator ticks."""
     return sqlite_queries.fetch_os_doctor_calibration_status(os_doctor_db_path)
-
-
-def get_os_doctor_calibration_status() -> dict:
-    """Return canonical OS Doctor calibration database status and tick counts."""
-    return dict(_cached_os_doctor_calibration_status(_resolve_os_doctor_db_path()))
 
 
 def get_os_doctor_summary_stats():
