@@ -491,8 +491,7 @@ class TestLayer1RustSnapshotCache(unittest.TestCase):
                 "net_out_mbps": 5.5,
             },
         )
-        with patch.object(dp, "get_active_simulation", return_value=None), \
-             patch.object(dp, "sample_system_cpu", side_effect=AssertionError("sample_system_cpu must not run")), \
+        with patch.object(dp, "sample_system_cpu", side_effect=AssertionError("sample_system_cpu must not run")), \
              patch("psutil.disk_io_counters", side_effect=AssertionError("disk_io_counters must not run")), \
              patch("psutil.net_io_counters", side_effect=AssertionError("net_io_counters must not run")), \
              patch("psutil.pids", side_effect=AssertionError("psutil.pids must not run")):
@@ -531,7 +530,6 @@ class TestLayer1RustSnapshotCache(unittest.TestCase):
             conn.close()
 
             with patch.object(dp, "DB_PATH", temp_db), \
-                 patch.object(dp, "get_active_simulation", return_value=None), \
                  patch.object(dp, "sample_system_cpu", side_effect=AssertionError("sample_system_cpu must not run")), \
                  patch("psutil.disk_io_counters", side_effect=AssertionError("disk_io_counters must not run")), \
                  patch("psutil.net_io_counters", side_effect=AssertionError("net_io_counters must not run")), \

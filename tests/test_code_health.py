@@ -426,13 +426,6 @@ print(json.dumps({"sqlite_calls": sqlite_calls, "heavy_after_daemon": heavy_afte
         markdown = "### Executive Summary\n- **CPU** remained stable"
         self.assertEqual(dp.format_ai_response_to_html(markdown), ui_helpers.format_ai_response_to_html(markdown))
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            state_path = os.path.join(tmpdir, "simulation.json")
-            feed = ui_helpers.SimulationFeed(state_path)
-            self.assertIsNone(feed.get_active())
-            Path(state_path).write_text(json.dumps({"active": True, "workload": "IDLE"}), encoding="utf-8")
-            self.assertEqual(feed.get_active()["workload"], "IDLE")
-
 
 if __name__ == "__main__":
     unittest.main()

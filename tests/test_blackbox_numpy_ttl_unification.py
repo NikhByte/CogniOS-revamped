@@ -532,7 +532,6 @@ class TestBlackBoxNumpyTTLUnification(unittest.TestCase):
             prof_focus_tick = cProfile.Profile()
             with (
                 patch.object(config, "DB_PATH", telem_path),
-                patch.object(dp, "get_active_simulation", return_value=None),
             ):
                 dp.clear_dashboard_caches()
                 get_process_monitor().sample(top_n=None)
