@@ -38,15 +38,6 @@ class SimulationFeed:
             return None
 
     @staticmethod
-    def cache_key(simulation: dict[str, Any] | None) -> str:
-        if not simulation:
-            return ""
-        try:
-            return json.dumps(simulation, sort_keys=True)
-        except (TypeError, ValueError):
-            return str(simulation)
-
-    @staticmethod
     def _tick(workload, base_cpu, base_ram, base_read, base_write, timestamp):
         workload = str(workload).lower()
         if "browse" in workload:
@@ -152,22 +143,6 @@ class SimulationFeed:
             row["cpu"] = round(max(0.1, float(process["cpu"]) * ratio + random.gauss(0, 0.2)), 1)
             rows.append(row)
         return sorted(rows, key=lambda row: row["cpu"], reverse=True)[:limit]
-
-    def per_core_loads(self, simulation: dict[str, Any], total_cpus: int, p_cores: list[int]) -> list[float]:
-        workload = str(simulation.get("workload", "CODING")).lower()
-        cpu = self.last_live_cpu or float(simulation.get("cpu_pct", 20.0))
-        loads = []
-        for index in range(total_cpus):
-            if "coding" in workload:
-                load = cpu * random.uniform(1.1, 1.5) if index in p_cores else cpu * random.uniform(0.2, 0.5)
-            elif "video" in workload:
-                load = cpu * 2.0 if index in p_cores[:3] else cpu * 0.3
-            elif "browse" in workload:
-                load = cpu * 1.8 if index in p_cores[:2] else cpu * 0.4
-            else:
-                load = random.uniform(0.2, 2.0)
-            loads.append(round(max(0.2, min(100.0, load + random.gauss(0, 0.4))), 1))
-        return loads
 
 
 def format_ai_response_to_html(markdown_text: str) -> str:

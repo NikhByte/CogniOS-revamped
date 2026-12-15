@@ -5,7 +5,7 @@ import time
 
 import os
 
-from config import ALERTS_DB_PATH, ALERTS_TABLE_NAME, DB_PATH, LEGACY_ALERTS_DB_PATH
+from config import ALERTS_DB_PATH, ALERTS_TABLE_NAME, LEGACY_ALERTS_DB_PATH
 
 def _harden_connection(conn):
     """Best-effort per-connection pragmas. journal_mode is a one-time, whole-file

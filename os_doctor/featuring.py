@@ -85,15 +85,6 @@ CONTINUOUS_LINUX_FEATURES = tuple(
 )
 
 # Host-dependent steady-state resource features calibrated via rolling healthy IQR windows.
-HOST_CALIBRATED_FEATURES = (
-    "cpu_usage_percent",
-    "memory_percent",
-    "nr_running_per_core",
-    "involuntary_context_switch_rate",
-    "disk_read_mb_s",
-    "disk_write_mb_s",
-    "io_latency",
-)
 
 def _extract_raw_feature_row_dict(raw_features) -> dict:
     return dict(raw_features or {})
@@ -182,11 +173,6 @@ _DEVIATION_FEATURES = {
 # etc.) are always NULL.  We no longer filter rows by a "ready marker"
 # column because that would exclude every row on non-Linux platforms.
 # NULLs are safely coerced to 0.0.
-
-
-def _to_epoch_seconds(ts_value):
-    epoch = to_utc_epoch(ts_value)
-    return epoch if epoch is not None else float("nan")
 
 
 _OSD_READ_POOL = ReadOnlySqlitePool(max_handles_per_thread=4)
@@ -427,89 +413,6 @@ def _has_bounded_offset_row(cursor: sqlite3.Cursor, table: str, min_rows: int) -
     return row is not None
 
 
-def _count_active_session_rows(
-    db_path,
-    *,
-    min_sys_rows: int = 30,
-    min_proc_rows: int = 6,
-    max_stale_sec: float = MAX_SESSION_STALE_SEC,
-    max_sys_gap_sec: float = MAX_SYS_GAP_SEC,
-    max_proc_gap_sec: float = MAX_PROC_GAP_SEC,
-    now=None,
-    conn: sqlite3.Connection | None = None,
-) -> tuple[int, int]:
-    """
-    Count fresh contiguous active-session rows in layer1_sys and layer2_proc
-    using a single reusable SQLite connection and bounded primary-key scans.
-    Rejects stale sessions (>max_stale_sec old) and slices across stop/suspend gaps.
-    """
-    ref_now = time.time() if now is None else to_utc_epoch(now)
-    if ref_now is None:
-        return 0, 0
-
-    active_conn = conn if conn is not None else get_cached_os_doctor_connection(db_path)
-    cursor = active_conn.cursor()
-
-    # Fast 1-row staleness guard before reading any window suffix
-    head_row = cursor.execute(
-        "SELECT timestamp FROM layer1_sys ORDER BY id DESC LIMIT 1"
-    ).fetchone()
-    if head_row is None:
-        return 0, 0
-    latest_sys_epoch = to_utc_epoch(head_row[0])
-    if latest_sys_epoch is None or (ref_now - latest_sys_epoch) > max_stale_sec:
-        return 0, 0
-
-    # Bounded offset check + contiguous suffix scan over primary key
-    has_sys_offset = _has_bounded_offset_row(cursor, "layer1_sys", min_sys_rows)
-    sys_scan_limit = max(min_sys_rows, min_proc_rows * 7) if has_sys_offset else min_sys_rows
-    sys_rows = cursor.execute(
-        "SELECT timestamp FROM layer1_sys ORDER BY id DESC LIMIT ?",
-        (int(sys_scan_limit),),
-    ).fetchall()
-
-    # Walk newest-to-oldest and stop immediately at the first session gap
-    contiguous_sys_desc: list[float] = []
-    next_ep: float | None = None
-    for (ts_raw,) in sys_rows:
-        ep = to_utc_epoch(ts_raw)
-        if ep is None or not math.isfinite(ep):
-            break
-        if next_ep is not None:
-            gap = next_ep - ep
-            if gap < 0.0 or gap > max_sys_gap_sec:
-                break
-        contiguous_sys_desc.append(ep)
-        next_ep = ep
-
-    if not contiguous_sys_desc:
-        return 0, 0
-
-    fresh_sys_count = min(len(contiguous_sys_desc), min_sys_rows)
-    session_start_epoch = contiguous_sys_desc[-1]
-
-    # 2. layer2_proc active session count (bounded primary-key scan)
-    _has_bounded_offset_row(cursor, "layer2_proc", min_proc_rows)
-    proc_rows = cursor.execute(
-        "SELECT timestamp FROM layer2_proc ORDER BY id DESC LIMIT ?",
-        (int(min_proc_rows),),
-    ).fetchall()
-
-    fresh_proc_count = 0
-    if proc_rows:
-        proc_epochs = [to_utc_epoch(r[0]) for r in reversed(proc_rows)]
-        proc_cut = contiguous_suffix_start_index(proc_epochs, max_gap_sec=max_proc_gap_sec)
-        if proc_cut < len(proc_epochs):
-            active_proc = [
-                ep for ep in proc_epochs[proc_cut:]
-                if ep is not None and ep >= (session_start_epoch - 5.0)
-            ]
-            if active_proc:
-                fresh_proc_count = len(active_proc)
-
-    return fresh_sys_count, fresh_proc_count
-
-
 _SYS_WINDOW_LITE_QUERY = """
     SELECT id, timestamp, cpu_freq
     FROM layer1_sys
@@ -644,33 +547,6 @@ def _extract_active_payload(
             metadata.update(flat_proc_dict)
 
     return ml_features_df, metadata, None
-
-
-def _has_warmed_up_session(
-    db_path,
-    *,
-    min_sys_rows: int | None = None,
-    min_proc_rows: int | None = None,
-    now=None,
-) -> bool:
-    """Return True when the active telemetry session satisfies Layer 1 and Layer 2 warm-up counts."""
-    req_sys = int(getattr(config, "OS_DOCTOR_L1_WINDOW", 30)) if min_sys_rows is None else int(min_sys_rows)
-    req_proc = int(getattr(config, "OS_DOCTOR_L2_WINDOW", 6)) if min_proc_rows is None else int(min_proc_rows)
-    try:
-        row_count_layer1, row_count_layer2 = _count_active_session_rows(
-            db_path,
-            min_sys_rows=req_sys,
-            min_proc_rows=req_proc,
-            now=now,
-        )
-        if row_count_layer1 < req_sys or row_count_layer2 < req_proc:
-            print(f"Pipeline Warm-up Phase: {row_count_layer1}/{req_sys} records collected. Skipping tick.")
-            print(f"Pipeline Warm-up Phase: {row_count_layer2}/{req_proc} records collected. Skipping tick.")
-            return False
-        return True
-    except sqlite3.Error as e:
-        print(f"Database error during warm-up check: {e}")
-        return False
 
 
 def get_inference_payload_predict(db_path, now=None):

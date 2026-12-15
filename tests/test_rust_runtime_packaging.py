@@ -8,7 +8,6 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 INSTALLER = (ROOT / "install.sh").read_text(encoding="utf-8")
 START_SH = (ROOT / "start.sh").read_text(encoding="utf-8")
-START_BAT = (ROOT / "start.bat").read_text(encoding="utf-8")
 CI = (ROOT / ".github" / "workflows" / "code-health.yml").read_text(encoding="utf-8")
 README = (ROOT / "README.md").read_text(encoding="utf-8")
 
@@ -28,9 +27,7 @@ class RustRuntimePackagingContractTests(unittest.TestCase):
             self.assertIn("uname -s", (ROOT / name).read_text(encoding="utf-8"))
             self.assertIn("supports Linux only", (ROOT / name).read_text(encoding="utf-8"))
 
-        self.assertIn("supports Linux only", START_BAT)
-        self.assertIn("exit /b 1", START_BAT)
-        self.assertNotIn("python -m venv", START_BAT.lower())
+        self.assertFalse((ROOT / "start.bat").exists(), "CogniOS is Linux-only; no Windows launcher")
 
     def test_02_installer_requires_builds_and_verifies_rust(self) -> None:
         self.assertIn("maturin>=1.7,<2", INSTALLER)

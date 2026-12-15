@@ -1,4 +1,3 @@
-import enum
 import logging
 import psutil
 import threading
@@ -9,7 +8,6 @@ import os
 #adding path to locate the utils
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from utils.helpers import format_utc_iso
-from collectors.system_cpu import sample_system_cpu
 from collectors.process_monitor import get_process_publisher
 from focusos.kernel import get_rust_kernel, require_rust_kernel
 

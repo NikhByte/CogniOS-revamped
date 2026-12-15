@@ -224,13 +224,6 @@ def analyze_window_numpy(rows: list[dict], series_limit: int = 60) -> dict:
     }
 
 
-def _build_events(rows: list[dict]) -> list[dict]:
-    """Vectorized anomaly detection over `rows` using dynamic config thresholds and variance floors."""
-    if len(rows) < 10:
-        return []
-    return analyze_window_numpy(rows)["events"]
-
-
 def _build_chain(events: list[dict], min_gap_sec: float = 30.0) -> list[dict]:
     # Deduplicate events — same type can't repeat within min_gap_sec
     if not events:

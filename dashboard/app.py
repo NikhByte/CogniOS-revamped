@@ -2,7 +2,6 @@
 # Force Streamlit Hot-Reload
 import os
 import sys
-import signal
 
 # Ensure workspace root is in sys.path
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
