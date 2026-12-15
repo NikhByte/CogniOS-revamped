@@ -1,8 +1,6 @@
-"""Loader for the Rust PyO3 focusos_kernel extension (required on Linux)."""
+"""Loader for the Rust PyO3 focusos_kernel extension. CogniOS is Linux-only and always needs it."""
 
 from __future__ import annotations
-
-import sys
 
 FOCUSOS_KERNEL_API_VERSION = 4
 _MANDATORY_RUST_SYMBOLS = (
@@ -10,6 +8,7 @@ _MANDATORY_RUST_SYMBOLS = (
     "RustProcScanner",
     "RustKernelGuardrailEvaluator",
     "blackbox_analyze_metrics_rs",
+    "engineer_os_doctor_sys_rs",
 )
 
 try:
@@ -29,32 +28,24 @@ try:
             "Incompatible focusos_kernel module; missing mandatory symbols: "
             + ", ".join(missing_symbols)
         )
-    HAS_RUST_KERNEL = True
 except ImportError as exc:
-    if sys.platform.startswith("linux"):
-        raise RuntimeError(
-            "The focusos_kernel Rust extension is required on Linux but could not be imported "
-            "or is incompatible. Reinstall CogniOS with its native extension "
-            "(./install.sh)."
-        ) from exc
-    _rust_kernel = None
-    HAS_RUST_KERNEL = False
-
-_USE_RUST_KERNEL: bool = HAS_RUST_KERNEL
+    raise RuntimeError(
+        "The focusos_kernel Rust extension is required but could not be imported "
+        "or is incompatible. Reinstall CogniOS with its native extension "
+        "(./install.sh)."
+    ) from exc
 
 
 def is_rust_kernel_active() -> bool:
-    """Return True when the compiled Rust PyO3 extension is loaded and enabled."""
-    return bool(_USE_RUST_KERNEL and _rust_kernel is not None)
+    """Always True once this module has imported (it raises otherwise)."""
+    return True
 
 
 def get_rust_kernel():
-    """Return the underlying focusos_kernel extension module if active, else None."""
-    return _rust_kernel if is_rust_kernel_active() else None
+    """Return the loaded focusos_kernel extension module."""
+    return _rust_kernel
 
 
 def require_rust_kernel():
-    """Return the loaded Rust extension; raise if it is unavailable (no Python fallback exists)."""
-    if _rust_kernel is None:
-        raise RuntimeError("The focusos_kernel Rust extension is required but not loaded.")
+    """Return the loaded focusos_kernel extension module."""
     return _rust_kernel
