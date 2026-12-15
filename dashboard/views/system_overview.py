@@ -211,6 +211,7 @@ def _render_fragment():
         ))
 
         fig.update_layout(
+            uirevision="cognios",
             paper_bgcolor='rgba(0,0,0,0)',
             plot_bgcolor='rgba(0,0,0,0)',
             margin=dict(l=35, r=15, t=10, b=30),

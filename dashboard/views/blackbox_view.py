@@ -490,6 +490,7 @@ def _render_fragment():
                 y_min = min(-2.5, min(all_z) - 0.5) if all_z else -2.5
 
                 fig.update_layout(
+                    uirevision="cognios",
                     paper_bgcolor='rgba(0,0,0,0)',
                     plot_bgcolor='rgba(0,0,0,0)',
                     margin=dict(l=30, r=20, t=10, b=25),
