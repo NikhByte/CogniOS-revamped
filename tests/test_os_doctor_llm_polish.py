@@ -1,4 +1,4 @@
-"""TD4 contract tests for deterministic-first OS Doctor diagnoses."""
+"""OS Doctor diagnoses are rule-based first; the optional LLM may only rephrase cause and action."""
 
 import json
 import unittest

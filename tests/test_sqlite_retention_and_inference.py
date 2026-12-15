@@ -1,7 +1,5 @@
-"""
-End-to-end verification tests for SQLite telemetry indexing, throttled retention
-pruning, FocusOS & OS Doctor vectorized inference parity, daemon t4 shutdown,
-and sub-5ms combined inference latency.
+"""SQLite telemetry indexing and retention pruning, OS Doctor inference payloads,
+and clean shutdown of the OS Doctor thread.
 """
 
 from __future__ import annotations
