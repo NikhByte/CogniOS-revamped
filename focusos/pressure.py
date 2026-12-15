@@ -76,7 +76,7 @@ class PressureDetector:
             totals[path] = totals.get(path, 0.0) + cpu
         return totals
 
-    def _culprits(self, now: float) -> list[dict]:
+    def culprits(self, now: float) -> list[dict]:
         samples = [snap for ts, snap in self._cg_history if now - ts <= _WINDOW_SEC]
         if not samples:
             return []
@@ -103,7 +103,7 @@ class PressureDetector:
                     self.state = STRESSED
                     self._above_since = None
                     self._below_since = None
-                    self.episode = Episode(start_ts=now, peak_psi=psi, culprits=self._culprits(now))
+                    self.episode = Episode(start_ts=now, peak_psi=psi, culprits=self.culprits(now))
                     return "start", self.episode
             else:
                 self._above_since = None
@@ -112,7 +112,7 @@ class PressureDetector:
         episode = self.episode
         episode.peak_psi = max(episode.peak_psi, psi)
         if not episode.culprits:
-            episode.culprits = self._culprits(now)
+            episode.culprits = self.culprits(now)
         if psi < self.psi_off:
             if self._below_since is None:
                 self._below_since = now

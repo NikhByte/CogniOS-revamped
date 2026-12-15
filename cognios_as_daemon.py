@@ -42,7 +42,8 @@ from blackbox.heartbeat import (
 from blackbox.replay import replay
 
 from focusos import cgroup_actuator
-from focusos.pressure import PressureDetector
+from focusos.pressure import STRESSED, PressureDetector
+from focusos.relief import ReliefController
 from focusos.rules.rule_engine import evaluate
 from focusos.state_manager import WorkloadStateManager, WorkloadState
 from focusos.policy import get_policy
@@ -430,13 +431,19 @@ def run_rule_engine_loop(stop_event, publisher=None, eval_interval: float = 2.0)
     
     state_manager = WorkloadStateManager()
     conn = None
+    relief = None
 
     try:
         conn = db.create_connection(DB_PATH)
         db.init_workload_events_table(conn)
         db.init_optimization_events_table(conn)
         db.init_focus_episodes_table(conn)
+        db.init_focus_actions_table(conn)
         pressure = PressureDetector()
+        relief = ReliefController(
+            record=lambda **kw: db.write_focus_action(conn, **kw),
+            record_psi_after=lambda action_id, psi: db.update_focus_action_psi_after(conn, action_id, psi),
+        )
         episode_id = None
 
         while not stop_event.is_set():
@@ -495,17 +502,23 @@ def run_rule_engine_loop(stop_event, publisher=None, eval_interval: float = 2.0)
                 now = time.time()
 
                 # PSI stress detector: observe only, log episodes.
-                change = pressure.update(now, sys_metrics.get("cpu_psi_some_avg10", 0.0), active_processes)
+                cpu_psi = float(sys_metrics.get("cpu_psi_some_avg10") or 0.0)
+                change = pressure.update(now, cpu_psi, active_processes)
+                if change is None and pressure.state == STRESSED:
+                    relief.tick(now, cpu_psi, pressure.culprits(now))
                 if change is not None:
                     kind, episode = change
                     culprits_json = json.dumps(episode.culprits)
                     if kind == "start":
                         episode_id = db.start_focus_episode(conn, episode.start_ts, episode.peak_psi, culprits_json)
                         logger.info(f"FocusOS stress episode started: culprits={culprits_json}")
+                        relief.on_stress_start(now, cpu_psi, episode.culprits)
                     elif episode_id is not None:
                         db.end_focus_episode(conn, episode_id, episode.end_ts, episode.peak_psi, culprits_json)
                         episode_id = None
                         logger.info("FocusOS stress episode ended")
+                    if kind == "end":
+                        relief.restore_all(now, cpu_psi, "stress ended")
 
                 # memory_used comes in bytes from layer1 — convert to MB for attribution math
                 sys_metrics_norm = dict(sys_metrics)
@@ -574,6 +587,11 @@ def run_rule_engine_loop(stop_event, publisher=None, eval_interval: float = 2.0)
     except Exception as e:
         logger.error(f"Fatal error initializing Rule Engine loop: {e}")
     finally:
+        if relief is not None:
+            try:
+                relief.restore_all(time.time(), 0.0, "daemon stopping")
+            except Exception as e:
+                logger.warning(f"Error restoring throttled units during shutdown: {e}")
         if conn:
             try:
                 restore_workload_state(conn)

@@ -55,6 +55,14 @@ def render_config_dialog():
             ref_idx = ref_opts.index(cur_ref) if cur_ref in ref_opts else 1
             refresh_rate = st.selectbox("Dashboard Auto-Refresh Rate", options=ref_opts, index=ref_idx, format_func=lambda x: f"{x} Seconds")
 
+        with b2:
+            protect_text = st.text_area(
+                "Protected apps (never throttled, one per line)",
+                value="\n".join(getattr(config, "FOCUS_PROTECT_PATTERNS", [])),
+                height=140,
+                help="Matched against unit and process names. Hogs started from the same terminal as your foreground work share one scope and cannot be separated.",
+            )
+
     with tab3:
         st.subheader("AI Explainability & Groq LLM API")
         model_name = st.text_input("Groq LLM Model", value=str(getattr(config, "GROQ_MODEL", "llama-3.3-70b-versatile")), help="e.g. llama-3.3-70b-versatile, llama-3.1-8b-instant, mixtral-8x7b-32768")
@@ -77,6 +85,7 @@ def render_config_dialog():
                 "BLACKBOX_ZOMBIE_LIMIT": int(zombie_lim),
                 "BLACKBOX_WINDOW_SEC": int(window_sec),
                 "AUTO_REFRESH": int(refresh_rate),
+                "FOCUS_PROTECT_PATTERNS": [ln.strip() for ln in protect_text.splitlines() if ln.strip()],
                 "GROQ_MODEL": model_name.strip(),
                 "GROQ_API_KEY": api_key.strip(),
             }
