@@ -18,20 +18,27 @@ class FakeSystemctl:
     def __init__(self, applied_weight="20", sysfs_weight="20", set_rc=0, loaded=True):
         self.calls = []
         self.weight = "100"
+        self.memory_high = "infinity"
+        self.mem_rc = 0
         self.applied_weight, self.sysfs_weight, self.set_rc, self.loaded = applied_weight, sysfs_weight, set_rc, loaded
 
     def __call__(self, *args):
         self.calls.append(args)
         if args[0] == "set-property":
+            if args[3].startswith("MemoryHigh="):
+                if self.mem_rc == 0:
+                    self.memory_high = args[3].split("=", 1)[1]
+                return subprocess.CompletedProcess(args, self.mem_rc, "", "")
             if self.set_rc == 0:
                 self.weight = self.applied_weight
             return subprocess.CompletedProcess(args, self.set_rc, "", "")
         if args[0] == "revert":
             self.weight = "100"
+            self.memory_high = "infinity"
             return subprocess.CompletedProcess(args, 0, "", "")
         if args[0] == "show":
             prop = args[2]
-            value = {"CPUWeight": self.weight, "ControlGroup": CG, "LoadState": "loaded" if self.loaded else "not-found"}[prop]
+            value = {"CPUWeight": self.weight, "MemoryHigh": self.memory_high, "ControlGroup": CG, "LoadState": "loaded" if self.loaded else "not-found"}[prop]
             return subprocess.CompletedProcess(args, 0, value + "\n", "")
         raise AssertionError(args)
 
@@ -136,6 +143,27 @@ class CgroupActuatorTests(unittest.TestCase):
         with a, b:
             act.restore_all_on_startup()
         self.assertEqual(act.throttled_units(), [])
+
+
+    def test_10_memory_cap_is_applied_after_weights_and_reverted(self):
+        fake = FakeSystemctl()
+        a, b = self._run(fake)
+        with a, b:
+            self.assertTrue(act.throttle("hogtest.scope", memory_high=2 * 1024**3))
+            self.assertEqual(fake.memory_high, str(2 * 1024**3))
+            self.assertEqual(json.load(open(self.state))["hogtest.scope"]["memory_high"], 2 * 1024**3)
+            self.assertTrue(act.restore("hogtest.scope"))
+        self.assertEqual(fake.memory_high, "infinity")
+        self.assertEqual(act.throttled_units(), [])
+
+    def test_11_memory_cap_refused_still_keeps_cpu_relief(self):
+        fake = FakeSystemctl()
+        fake.mem_rc = 1  # memory controller not delegated to the user manager
+        a, b = self._run(fake)
+        with a, b:
+            self.assertTrue(act.throttle("hogtest.scope", memory_high=2 * 1024**3))
+        self.assertEqual(fake.memory_high, "infinity")
+        self.assertIn("hogtest.scope", act.throttled_units())
 
 
 if __name__ == "__main__":

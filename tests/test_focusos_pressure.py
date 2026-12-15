@@ -123,6 +123,73 @@ class IoPressureTests(unittest.TestCase):
         self.assertTrue(det.io_watch_needed(12.0))
 
 
+class MemoryPressureTests(unittest.TestCase):
+    def _det(self):
+        return PressureDetector(
+            psi_on=25, psi_off=10, on_sec=10, off_sec=30, min_cpu_pct=50,
+            io_psi_on=30, io_psi_off=10, min_io_mb_s=20,
+            mem_psi_on=20, mem_psi_off=5, min_mem_mb=1024,
+            cgroup_of=lambda pid: None, is_mine=lambda pid: True,
+        )
+
+    def test_01_memory_pressure_starts_an_episode_naming_the_memory_hog(self):
+        det = self._det()
+        mem = {"/user.slice/browser.scope": 6000.0, "/user.slice/editor.scope": 300.0}
+        events = [det.update(float(t), 2.0, [], io_psi=1.0, mem_psi=35.0, mem_by_cgroup=mem) for t in range(0, 11)]
+        kind, episode = [e for e in events if e][0]
+        self.assertEqual(kind, "start")
+        self.assertEqual(episode.trigger, "mem")
+        self.assertEqual([c["cgroup"] for c in episode.culprits], ["/user.slice/browser.scope"])
+        self.assertEqual(episode.culprits[0]["mem_mb"], 6000.0)
+
+    def test_02_big_but_calm_memory_is_never_a_culprit(self):
+        det = self._det()
+        for t in range(0, 11):
+            det.update(float(t), 40.0, [], mem_psi=0.0)  # CPU stress, memory fine: no samples
+        self.assertEqual(det.state, STRESSED)
+        self.assertEqual(det.culprits(11.0), [])
+
+    def test_03_stays_stressed_until_memory_calms_down(self):
+        det = self._det()
+        for t in range(0, 11):
+            det.update(float(t), 2.0, [], mem_psi=30.0, mem_by_cgroup={})
+        self.assertEqual(det.state, STRESSED)
+        for t in range(11, 60):
+            self.assertIsNone(det.update(float(t), 2.0, [], mem_psi=8.0, mem_by_cgroup={}))
+        ended = [det.update(float(t), 2.0, [], mem_psi=1.0) for t in range(60, 91)]
+        self.assertEqual(ended[-1][0], "end")
+
+    def test_04_memory_is_watched_only_when_needed(self):
+        det = self._det()
+        self.assertFalse(det.mem_watch_needed(1.0))
+        self.assertTrue(det.mem_watch_needed(6.0))
+
+
+class CgroupMemMeterTests(unittest.TestCase):
+    def test_01_reads_memory_current_with_rss_fallback(self):
+        import os
+        import tempfile
+
+        from focusos.mem_usage import CgroupMemMeter
+
+        with tempfile.TemporaryDirectory() as root:
+            proc, sysfs = os.path.join(root, "proc"), os.path.join(root, "sys")
+            for pid, pages in (("11", 1000), ("12", 2000), ("13", 500)):
+                os.makedirs(os.path.join(proc, pid))
+                with open(os.path.join(proc, pid, "statm"), "w") as fh:
+                    fh.write(f"9999 {pages} 0 0 0 0 0\n")
+            os.makedirs(os.path.join(sysfs, "user.slice", "a.scope"))
+            with open(os.path.join(sysfs, "user.slice", "a.scope", "memory.current"), "w") as fh:
+                fh.write(str(512 * 1024 * 1024))
+            cgroups = {11: "/user.slice/a.scope", 12: "/user.slice/a.scope", 13: "/user.slice/b.scope"}
+            meter = CgroupMemMeter(proc, sysfs, cgroup_of=lambda pid: cgroups.get(pid), is_mine=lambda pid: True)
+            out = meter.sample()
+            self.assertEqual(out["/user.slice/a.scope"], 512.0)
+            page = os.sysconf("SC_PAGE_SIZE")
+            self.assertAlmostEqual(out["/user.slice/b.scope"], 500 * page / (1024 * 1024))
+            self.assertIsNone(meter.current_bytes("/user.slice/missing.scope"))
+
+
 class CgroupIoMeterTests(unittest.TestCase):
     def test_01_rates_are_summed_per_cgroup(self):
         import os

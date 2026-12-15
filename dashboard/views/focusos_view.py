@@ -47,6 +47,8 @@ def _episode_line(ep: dict) -> str:
             parts.append(f"{c.get('cpu_pct', 0):.0f}% CPU")
         if c.get("io_mb_s"):
             parts.append(f"{c.get('io_mb_s', 0):.0f} MB/s disk")
+        if c.get("mem_mb"):
+            parts.append(f"{c.get('mem_mb', 0):.0f} MB memory")
         return ", ".join(parts) or "-"
 
     culprits = ", ".join(
@@ -92,8 +94,9 @@ def _render_fragment():
                 <span style="color:#00f5c4;"><i class="fa-solid fa-scale-balanced"></i></span>
                 FocusOS Pressure Relief
             </h1>
-            <p class="cognios-header-sub">Acts only when the CPU or disk is measurably struggling: it lowers the CPU and
-            disk weight of background hogs (never your protected apps) and puts it back as soon as the pressure ends.</p>
+            <p class="cognios-header-sub">Acts only when the CPU, disk or memory is measurably struggling: it lowers the CPU and
+            disk weight of background hogs, stops memory hogs from growing (never your protected apps) and puts it
+            all back as soon as the pressure ends.</p>
         </div>
         <div class="cognios-header-badges">
             <div style="background:rgba(0,0,0,0.3); color:{color}; border:1px solid {color}; border-radius:6px;
@@ -105,8 +108,10 @@ def _render_fragment():
     </div>
     """)
     io_on = float(getattr(config, "FOCUS_IO_PSI_ON", 30.0))
+    mem_on = float(getattr(config, "FOCUS_MEM_PSI_ON", 20.0))
     st.caption(
-        f"Stressed when CPU pressure stays at or above {psi_on:.0f}% (or disk pressure at or above {io_on:.0f}%), "
+        f"Stressed when CPU pressure stays at or above {psi_on:.0f}% (or disk pressure at or above {io_on:.0f}%, "
+        f"or memory pressure at or above {mem_on:.0f}%), "
         f"calm again below {psi_off:.0f}%. "
         "Hogs started from the same terminal as your foreground work share one scope and cannot be separated."
         + (" Watch only mode: actions below are what FocusOS would do; nothing is changed." if watch else "")

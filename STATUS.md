@@ -6,7 +6,7 @@
 - BlackBox keeps the last 30 minutes and shows what happened before a freeze or crash.
 - Desktop notifications (`notify-send`) for critical alerts.
 - Optional AI (install with `./install.sh --ai`, then set `GROQ_API_KEY` or `GEMINI_API_KEY` in `.env`): plain-English OS Doctor explanations and BlackBox questions. Without it everything works offline with rule-based text.
-- FocusOS watches CPU and disk pressure (PSI). When the machine is stressed it lowers the systemd user-cgroup CPU and IO weight of busy background apps (busy = heavy CPU or heavy disk reads/writes), and restores them when pressure drops, the daemon stops or it restarts after a crash.
+- FocusOS watches CPU, disk and memory pressure (PSI). When the machine is stressed it lowers the systemd user-cgroup CPU and IO weight of busy background apps (busy = heavy CPU or heavy disk reads/writes), and restores them when pressure drops, the daemon stops or it restarts after a crash. Under memory pressure it also caps memory hogs (1 GB or more) at their current size with `MemoryHigh`, so they cannot keep growing; the cap is removed with the restore. Turn it off with `FOCUS_MEM_CAP = False`.
 
 ## Install
 ```bash
@@ -30,6 +30,7 @@ RUSTFLAGS="-D warnings" cargo test --manifest-path rust/focusos_kernel/Cargo.tom
 - Linux only (needs /proc, PSI, cgroup v2, systemd user session).
 - Hogs started from the same terminal share one cgroup, so they cannot be separated.
 - Focused-window protection needs GNOME 45 or newer and the optional extension. A focused terminal protects the terminal app, not each tab, so builds rely on the build-tool entries in the protect list.
+- The memory cap only works where the memory controller is delegated to the user manager (systemd default); if it is refused, FocusOS still lowers the weights. A capped app that keeps asking for memory gets slower (it is pushed to swap), not killed.
 - Lowering IO weight only has an effect where the io controller is delegated to the user manager; CPU weight works on a default Ubuntu desktop.
 - Not yet measured on the laptop: soak run, build speed-up under load (issue #36).
 
