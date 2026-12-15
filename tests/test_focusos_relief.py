@@ -89,6 +89,12 @@ class ReliefTests(unittest.TestCase):
         self.assertEqual(log["throttled"], ["hog.scope"])
         self.assertEqual(log["restored"], ["hog.scope"])
 
+    def test_02d_terminal_tab_running_a_build_is_protected_by_default(self):
+        tab = "/user.slice/user-1000.slice/user@1000.service/app.slice/vte-spawn-1a2b.scope"
+        ctl, log = _ctl(comms={tab: ["bash", "cargo", "rustc", "cc1plus"], HOG: ["sha256sum"]})
+        ctl.on_stress_start(0.0, 60.0, [c(tab, 900), c(HOG, 800)])
+        self.assertEqual(log["throttled"], ["hog.scope"])
+
     def test_03_never_more_than_max_throttled(self):
         paths = [f"/user.slice/user@1000.service/app.slice/h{i}.scope" for i in range(6)]
         ctl, log = _ctl()
