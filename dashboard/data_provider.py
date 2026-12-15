@@ -772,7 +772,6 @@ def _cached_os_doctor_summary_stats(alerts_db_path: str) -> dict:
 def _cached_os_doctor_calibration_status(os_doctor_db_path: str) -> dict:
     """Inspect canonical os_doctor.db for persisted host reservoir and calibrator ticks."""
     return sqlite_queries.fetch_os_doctor_calibration_status(os_doctor_db_path)
-    return dict(_cached_os_doctor_calibration_status(_resolve_os_doctor_db_path()))
 
 
 def get_os_doctor_summary_stats():
