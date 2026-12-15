@@ -54,6 +54,24 @@ class ReliefTests(unittest.TestCase):
         ctl.on_stress_start(0.0, 60.0, [c(OTHER, 400)])
         self.assertEqual(log["throttled"], [])
 
+    def test_02b_protect_matches_whole_words_only(self):
+        from focusos.relief import name_matches
+
+        self.assertTrue(name_matches("obs", "obs"))
+        self.assertTrue(name_matches("obs", "app-obs-1234.scope"))
+        self.assertFalse(name_matches("obs", "jobs-runner"))
+        self.assertFalse(name_matches("code", "decoder"))
+        self.assertTrue(name_matches("firefox", "app-gnome-firefox-5531.scope"))
+        self.assertTrue(name_matches("org.gnome.Terminal", "app-org.gnome.Terminal-77.scope"))
+        # /proc/<pid>/comm is cut at 15 characters
+        self.assertTrue(name_matches("gnome-terminal", "gnome-terminal-"))
+        self.assertFalse(name_matches("", "anything"))
+
+    def test_02c_lookalike_names_are_not_protected(self):
+        ctl, log = _ctl(comms={HOG: ["jobs-runner", "decoder"]})
+        ctl.on_stress_start(0.0, 60.0, [c(HOG, 150)])
+        self.assertEqual(log["throttled"], ["hog.scope"])
+
     def test_03_never_more_than_max_throttled(self):
         paths = [f"/user.slice/user@1000.service/app.slice/h{i}.scope" for i in range(6)]
         ctl, log = _ctl()
