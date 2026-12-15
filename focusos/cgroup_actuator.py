@@ -166,3 +166,21 @@ def restore_all_on_startup() -> list[str]:
         if restore(unit):
             reverted.append(unit)
     return reverted
+
+
+def main(argv=None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Undo CogniOS CPU-weight throttling.")
+    parser.add_argument("--restore-all", action="store_true", help="revert every unit CogniOS throttled")
+    args = parser.parse_args(argv)
+    if args.restore_all:
+        reverted = restore_all_on_startup()
+        print(f"restored {len(reverted)} unit(s)")
+        return 0
+    parser.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

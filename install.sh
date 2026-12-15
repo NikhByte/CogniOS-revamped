@@ -380,6 +380,7 @@ Environment=PYTHONPATH=/opt/cognios
 ExecStartPre=/bin/sleep 5
 ExecStartPre=/opt/cognios/.venv/bin/python -c "import focusos_kernel; from focusos.kernel import is_rust_kernel_active; assert is_rust_kernel_active()"
 ExecStart=/opt/cognios/.venv/bin/python /opt/cognios/cognios_as_daemon.py
+ExecStopPost=/opt/cognios/.venv/bin/python -m focusos.cgroup_actuator --restore-all
 Restart=on-failure
 RestartSec=3
 # CogniOS deliberately receives no ambient capabilities. Privileged scheduling

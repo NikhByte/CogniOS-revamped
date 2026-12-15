@@ -69,11 +69,11 @@ def _make_base_row(ts: float, **overrides) -> dict:
 class TestBlackBoxNumpyTTLUnification(unittest.TestCase):
     def setUp(self):
         dp.clear_dashboard_caches()
-        dp.reset_fallback_focusos_state()
+        dp.reset_fallback_layer1_cache()
 
     def tearDown(self):
         dp.clear_dashboard_caches()
-        dp.reset_fallback_focusos_state()
+        dp.reset_fallback_layer1_cache()
 
     def test_01_anchored_paths_and_external_cwd_zero_stray_dbs(self):
         """Requirement 1 & AC 2: Anchored paths resolve identically outside /app with zero stray DBs."""
@@ -442,71 +442,8 @@ class TestBlackBoxNumpyTTLUnification(unittest.TestCase):
                 config.BLACKBOX_Z_THRESHOLD = orig_z
                 config.BLACKBOX_CPU_CRITICAL = orig_cpu_crit
 
-    def test_08_focusos_fallback_persistence_primed_hogs_net_connections_and_lazy_expander(self):
-        """Requirements 9, 10, 11 & AC 5: FocusOS reaches CONFIRMED, throttles layer1, hogs primed, no p.connections."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            missing_db = os.path.join(tmpdir, "offline_telem.db")
-            fake_procs = [
-                {
-                    "pid": 4242,
-                    "name": "code",
-                    "cpu": 65.0,
-                    "ram": 8.5,
-                    "rss_mb": 650.0,
-                    "rss_human": "650.0 MB",
-                    "status": "running",
-                    "nice": 0,
-                    "affinity": [0, 1],
-                    "num_threads": 12,
-                },
-                {
-                    "pid": 4243,
-                    "name": "nvim",
-                    "cpu": 45.0,
-                    "ram": 4.0,
-                    "rss_mb": 320.0,
-                    "rss_human": "320.0 MB",
-                    "status": "running",
-                    "nice": 0,
-                    "affinity": [0, 1],
-                    "num_threads": 4,
-                },
-            ]
-            fake_layer1 = {
-                "cpu_usage_percent": 55.0,
-                "memory_used": 8 * 1024 * 1024 * 1024,
-                "memory_percent": 50.0,
-                "core_count": 2,
-            }
-            layer1_calls = []
-
-            def _fake_collect_layer1():
-                layer1_calls.append(1)
-                return dict(fake_layer1)
-
-            with (
-                patch.object(config, "DB_PATH", missing_db),
-                patch.object(config, "RULE_PERSISTENCE_COUNT", 3),
-                patch("collectors.layer1_system.collect_layer1_metrics", side_effect=_fake_collect_layer1),
-                patch.object(dp, "get_top_processes_list", side_effect=lambda limit=20: [dict(p) for p in fake_procs]),
-                patch.object(dp, "get_active_simulation", return_value=None),
-            ):
-                dp.clear_dashboard_caches()
-                dp.reset_fallback_focusos_state()
-
-                s1 = dp.get_latest_focusos_state()
-                s2 = dp.get_latest_focusos_state()
-                s3 = dp.get_latest_focusos_state()
-
-                self.assertEqual(s1["workload"], "CODING")
-                self.assertEqual(s1["consecutive_cycles"], 1)
-                self.assertEqual(s1["state"], "OBSERVING")
-                self.assertEqual(s2["consecutive_cycles"], 2)
-                self.assertEqual(s3["consecutive_cycles"], 3)
-                self.assertEqual(s3["state"], "CONFIRMED")
-                # Blocking collect_layer1_metrics throttled to 1 call across rapid 1s ticks
-                self.assertEqual(len(layer1_calls), 1)
-
+    def test_08_primed_hogs_net_connections_and_lazy_expander(self):
+        """Requirements 10 & 11: hogs primed, no p.connections."""
         # Verify get_resource_hogs_heatmap() reports primed non-zero CPU% for a live CPU worker
         mp_ctx = multiprocessing.get_context("spawn")
         stop_evt = mp_ctx.Event()
@@ -598,22 +535,19 @@ class TestBlackBoxNumpyTTLUnification(unittest.TestCase):
                 prof_bb_tick.disable()
                 avg_bb_tick_ms = ((time.perf_counter() - t1) * 1000.0) / 20.0
 
-            # 3. Profile 20 simulated FocusOS offline fallback ticks (1s cadence)
+            # 3. Profile 20 FocusOS overview ticks (1s cadence)
             prof_focus_tick = cProfile.Profile()
             with (
                 patch.object(config, "DB_PATH", telem_path),
                 patch.object(dp, "get_active_simulation", return_value=None),
             ):
                 dp.clear_dashboard_caches()
-                dp.reset_fallback_focusos_state()
-                # Prime once before steady-state tick loop
                 get_process_monitor().sample(top_n=None)
                 t2 = time.perf_counter()
                 prof_focus_tick.enable()
                 for _ in range(20):
-                    dp.get_latest_focusos_state()
+                    dp.get_focus_overview()
                     dp.get_processor_affinity_matrix()
-                    dp.get_focusos_events()
                 prof_focus_tick.disable()
                 avg_focus_tick_ms = ((time.perf_counter() - t2) * 1000.0) / 20.0
 

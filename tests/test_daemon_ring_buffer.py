@@ -105,44 +105,38 @@ class DaemonRingBufferTests(unittest.TestCase):
         self.assertEqual(len(final), max_rows)
         self.assertEqual(len({r["id"] for r in final}), max_rows)
 
-    def test_04_rule_engine_loop_updates_state_without_any_ml_inference(self):
+    def test_04_focus_loop_feeds_psi_to_detector_and_logs_episode(self):
         stop_event = threading.Event()
-        state = {
-            "workload": "IDLE", "state": "OBSERVING", "cpu_attribution": 0.0,
-            "ram_attribution": 0.0, "score": 0.0, "top_process": "",
-            "evidence": [], "consecutive_cycles": 1,
-        }
-        state_manager = MagicMock()
-        state_manager.get_persistence_ratios.return_value = {}
-
-        def update_once(*args, **kwargs):
-            stop_event.set()
-            return state
-
-        state_manager.update.side_effect = update_once
         connection = MagicMock()
         process_publisher = MagicMock()
         process_publisher.is_running.return_value = False
         process_publisher.has_snapshot.return_value = False
+        episode = MagicMock(start_ts=1.0, end_ts=None, peak_psi=40.0, culprits=[{"cgroup": "/x/y.scope", "cpu_pct": 90.0}])
 
-        with patch.object(cognios_as_daemon, "WorkloadStateManager", return_value=state_manager), \
+        class FakeDetector:
+            state = "STRESSED"
+
+            def update(self, now, cpu_psi, processes=None):
+                stop_event.set()
+                return "start", episode
+
+        relief = MagicMock()
+        with patch.object(cognios_as_daemon, "PressureDetector", FakeDetector), \
+             patch.object(cognios_as_daemon, "ReliefController", return_value=relief), \
              patch.object(cognios_as_daemon.db, "create_connection", return_value=connection), \
-             patch.object(cognios_as_daemon.db, "init_workload_events_table"), \
-             patch.object(cognios_as_daemon.db, "init_optimization_events_table"), \
-             patch.object(cognios_as_daemon.db, "write_workload_event") as write_event, \
+             patch.object(cognios_as_daemon.db, "init_focus_episodes_table"), \
+             patch.object(cognios_as_daemon.db, "init_focus_actions_table"), \
+             patch.object(cognios_as_daemon.db, "start_focus_episode", return_value=7) as start_ep, \
              patch.object(cognios_as_daemon, "get_process_publisher", return_value=process_publisher), \
              patch.object(cognios_as_daemon, "get_process_monitor") as process_monitor, \
-             patch.object(cognios_as_daemon, "get_latest_metrics", return_value=_layer1_row(4)), \
-             patch.object(cognios_as_daemon, "evaluate", return_value={}):
+             patch.object(cognios_as_daemon, "get_latest_metrics", return_value=dict(_layer1_row(4), cpu_psi_some_avg10=40.0)):
             process_monitor.return_value.sample.return_value = []
-            cognios_as_daemon.run_rule_engine_loop(stop_event, eval_interval=0.001)
+            cognios_as_daemon.run_focus_loop(stop_event, eval_interval=0.001)
 
-        state_manager.update.assert_called_once()
-        self.assertNotIn("ml_inference", state_manager.update.call_args.kwargs)
-        self.assertNotIn("predict_live_workload", vars(cognios_as_daemon))
-        write_event.assert_called_once()
-        # No ML columns are passed any more: conn + 11 workload fields.
-        self.assertEqual(len(write_event.call_args.args), 12)
+        start_ep.assert_called_once()
+        relief.on_stress_start.assert_called_once()
+        # The daemon always undoes its throttling on the way out.
+        relief.restore_all.assert_called()
 
     def test_05_warm_os_doctor_frames_do_not_call_sqlite_pipeline(self):
         from os_doctor import featuring

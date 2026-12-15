@@ -26,16 +26,21 @@ def render_config_dialog():
     tab1, tab2, tab3 = st.tabs(["FocusOS Parameters", "BlackBox Alerts", "AI & LLM Settings"])
     
     with tab1:
-        st.subheader("FocusOS Optimization & Attribution")
+        st.subheader("FocusOS Pressure Relief")
         c1, c2 = st.columns(2)
         with c1:
-            contention = st.slider("CPU Contention Threshold (%)", min_value=15.0, max_value=85.0, value=float(getattr(config, "RULE_SYSTEM_CPU_CONTENTION", 35.0)), step=1.0, help="System CPU% before priority optimization kicks in")
-            cpu_thresh = st.number_input("Process Active CPU Threshold (%)", min_value=0.5, max_value=20.0, value=float(getattr(config, "RULE_CPU_ACTIVE_THRESHOLD", 2.0)), step=0.5)
-            ram_thresh = st.number_input("Process Active RAM Threshold (MB)", min_value=50.0, max_value=2000.0, value=float(getattr(config, "RULE_RAM_ACTIVE_THRESHOLD", 150.0)), step=25.0)
+            psi_on = st.slider("Stress starts at CPU pressure (%)", min_value=5.0, max_value=90.0, value=float(getattr(config, "FOCUS_PSI_ON", 25.0)), step=1.0, help="cpu PSI some avg10 at or above this for the 'on' time marks the machine as stressed")
+            psi_off = st.slider("Stress ends below CPU pressure (%)", min_value=1.0, max_value=60.0, value=float(getattr(config, "FOCUS_PSI_OFF", 10.0)), step=1.0)
+            max_throttled = st.number_input("Max units throttled at once", min_value=1, max_value=10, value=int(getattr(config, "FOCUS_MAX_THROTTLED", 3)), step=1)
         with c2:
-            persistence = st.number_input("Persistence Cycle Gate", min_value=1, max_value=10, value=int(getattr(config, "RULE_PERSISTENCE_COUNT", 3)), step=1, help="Consecutive evaluation cycles required before confirming a workload")
-            cooldown = st.number_input("Policy Cooldown (seconds)", min_value=10, max_value=300, value=int(getattr(config, "RULE_COOLDOWN_SEC", 45)), step=5, help="Minimum seconds between automated scheduling priority adjustments")
-            attribution_thresh = st.slider("Workload Attribution Threshold", min_value=0.10, max_value=0.90, value=float(getattr(config, "RULE_ATTRIBUTION_THRESHOLD", 0.40)), step=0.05)
+            min_cpu = st.number_input("Minimum culprit CPU (% of one core)", min_value=10.0, max_value=400.0, value=float(getattr(config, "FOCUS_MIN_CPU_PCT", 50.0)), step=10.0)
+            bg_weight = st.number_input("CPU weight for throttled units", min_value=1, max_value=100, value=int(getattr(config, "FOCUS_BG_WEIGHT", 20)), step=1, help="Normal is 100")
+            protect_text = st.text_area(
+                "Protected apps (never throttled, one per line)",
+                value="\n".join(getattr(config, "FOCUS_PROTECT_PATTERNS", [])),
+                height=140,
+                help="Matched against unit and process names. Hogs started from the same terminal as your foreground work share one scope and cannot be separated.",
+            )
 
     with tab2:
         st.subheader("BlackBox Critical Thresholds & Buffer")
@@ -55,14 +60,6 @@ def render_config_dialog():
             ref_idx = ref_opts.index(cur_ref) if cur_ref in ref_opts else 1
             refresh_rate = st.selectbox("Dashboard Auto-Refresh Rate", options=ref_opts, index=ref_idx, format_func=lambda x: f"{x} Seconds")
 
-        with b2:
-            protect_text = st.text_area(
-                "Protected apps (never throttled, one per line)",
-                value="\n".join(getattr(config, "FOCUS_PROTECT_PATTERNS", [])),
-                height=140,
-                help="Matched against unit and process names. Hogs started from the same terminal as your foreground work share one scope and cannot be separated.",
-            )
-
     with tab3:
         st.subheader("AI Explainability & Groq LLM API")
         model_name = st.text_input("Groq LLM Model", value=str(getattr(config, "GROQ_MODEL", "llama-3.3-70b-versatile")), help="e.g. llama-3.3-70b-versatile, llama-3.1-8b-instant, mixtral-8x7b-32768")
@@ -73,12 +70,11 @@ def render_config_dialog():
     with c_save:
         if st.button("Save Changes", type="primary", width="stretch"):
             updates = {
-                "RULE_SYSTEM_CPU_CONTENTION": float(contention),
-                "RULE_CPU_ACTIVE_THRESHOLD": float(cpu_thresh),
-                "RULE_RAM_ACTIVE_THRESHOLD": float(ram_thresh),
-                "RULE_PERSISTENCE_COUNT": int(persistence),
-                "RULE_COOLDOWN_SEC": int(cooldown),
-                "RULE_ATTRIBUTION_THRESHOLD": float(attribution_thresh),
+                "FOCUS_PSI_ON": float(psi_on),
+                "FOCUS_PSI_OFF": float(psi_off),
+                "FOCUS_MAX_THROTTLED": int(max_throttled),
+                "FOCUS_MIN_CPU_PCT": float(min_cpu),
+                "FOCUS_BG_WEIGHT": int(bg_weight),
                 "BLACKBOX_CPU_CRITICAL": float(cpu_crit),
                 "BLACKBOX_MEM_CRITICAL": float(mem_crit),
                 "BLACKBOX_TEMP_CRITICAL": float(temp_crit),
@@ -112,7 +108,7 @@ def render_help_dialog():
     #### 📦 Observability Matrix
     - **System Overview**: 1-second system telemetry (CPU / RAM / Disk / Net / Temp) via `/proc` and `psutil`.
     - **OS Doctor AI**: PSI/kernel rules plus a baseline learned on your machine, with automated root-cause diagnosis.
-    - **FocusOS Engine**: Deterministic rule engine. When high CPU contention occurs, it boosts priority (`nice -10` to `-5`) of active toolchains and throttles background tasks (`nice +7`), with full automatic state rollback.
+    - **FocusOS Engine**: Watches CPU pressure (PSI). Only while the machine is measurably struggling, it lowers the CPU weight of background hogs through your own systemd user manager (never protected apps) and reverts it as soon as the pressure ends.
     - **BlackBox Recorder**: 30-minute circular rolling buffer in SQLite WAL mode. Automatically tracks daemon heartbeats and constructs causal event chains (CPU spikes, memory leaks, I/O storms) with Groq AI synthesis.
     
     ---
@@ -1449,15 +1445,15 @@ def main():
     with t2:
         st.markdown('<div class="emergency-btn-box">', unsafe_allow_html=True)
         if st.button("Emergency Stop", key="emergency_stop", width="stretch"):
-            # Restore modified process priorities first, then stop only the CogniOS daemon.
+            # Undo any CPU-weight throttling first, then stop only the CogniOS daemon.
             restored_count = 0
             try:
-                from focusos.process_state import restore_all
-                restored_count = restore_all()
+                from focusos import cgroup_actuator
+                restored_count = len(cgroup_actuator.restore_all_on_startup())
             except Exception as exc:
-                st.warning(f"Could not restore process priorities: {exc}")
+                st.warning(f"Could not restore throttled apps: {exc}")
             stopped, stop_msg = dp.stop_daemon_process()
-            restore_msg = f" Restored {restored_count} process priorities." if restored_count > 0 else ""
+            restore_msg = f" Restored {restored_count} throttled apps." if restored_count > 0 else ""
             if stopped:
                 st.success(f"Emergency stop: {stop_msg}{restore_msg}")
             else:

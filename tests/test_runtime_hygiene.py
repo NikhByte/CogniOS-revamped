@@ -16,8 +16,6 @@ import psutil
 
 import check_requirements
 import dashboard.data_provider as dp
-from focusos import optimisation
-from focusos.policy import get_policy
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -30,7 +28,7 @@ class TestRuntimeHygiene(unittest.TestCase):
         expected_stretch_counts = {
             os.path.join("dashboard", "app.py"): 9,
             os.path.join("dashboard", "views", "blackbox_view.py"): 5,
-            os.path.join("dashboard", "views", "focusos_view.py"): 2,
+            os.path.join("dashboard", "views", "focusos_view.py"): 0,
             os.path.join("dashboard", "views", "os_doctor_view.py"): 1,
             os.path.join("dashboard", "views", "system_overview.py"): 2,
         }
@@ -69,7 +67,7 @@ class TestRuntimeHygiene(unittest.TestCase):
             )
             total_stretch += stretch_kwargs
 
-        self.assertEqual(total_stretch, 19)
+        self.assertEqual(total_stretch, 17)
 
         # Verify dashboard/data_provider.py uses net_connections() and never .connections()
         dp_path = os.path.join(REPO_ROOT, "dashboard", "data_provider.py")
@@ -213,63 +211,6 @@ class TestRuntimeHygiene(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 1)
         mock_popen.assert_not_called()
 
-    def test_05_focusos_video_call_is_sudo_free_and_preserves_network_interface_helper(self):
-        """focusos.optimisation removes sudo tc / subprocess while preserving VIDEO_CALL nice tuning and telemetry."""
-        self.assertFalse(hasattr(optimisation, "set_network_fair_queuing"))
-        self.assertNotIn("subprocess", optimisation.__dict__)
-
-        opt_path = os.path.join(REPO_ROOT, "focusos", "optimisation.py")
-        with open(opt_path, "r", encoding="utf-8") as fh:
-            opt_source = fh.read()
-        self.assertNotIn("sudo ", opt_source)
-        self.assertNotIn("fq_codel", opt_source)
-        self.assertNotIn("set_network_fair_queuing", opt_source)
-
-        # Verify get_active_network_interface() remains available and imported by dashboard.data_provider
-        iface = optimisation.get_active_network_interface()
-        self.assertIsInstance(iface, str)
-        self.assertTrue(len(iface) > 0)
-        self.assertIs(dp.get_active_network_interface, optimisation.get_active_network_interface)
-
-        # Execute VIDEO_CALL policy and verify target/background priority updates with zero subprocess calls
-        class MockProc:
-            def __init__(self, pid, name, nice_val=0):
-                self.pid = pid
-                self.info = {"pid": pid, "name": name}
-                self._nice = nice_val
-                self.affinity = []
-                self.ionice_args = None
-
-            def nice(self, val=None):
-                if val is not None:
-                    self._nice = val
-                return self._nice
-
-            def cpu_affinity(self, aff=None):
-                if aff is not None:
-                    self.affinity = aff
-                return self.affinity
-
-            def ionice(self, *args):
-                self.ionice_args = args
-
-            def create_time(self):
-                return 1234.0
-
-        zoom_proc = MockProc(501, "zoom", 0)
-        bg_proc = MockProc(502, "tracker-miner", 0)
-        video_policy = get_policy("VIDEO_CALL")
-        state = {"workload": "VIDEO_CALL", "target_pids": [501]}
-
-        with patch("psutil.process_iter", return_value=[zoom_proc, bg_proc]), \
-             patch("focusos.optimisation.is_protected", return_value=False), \
-             patch("focusos.optimisation.save_original", return_value=True), \
-             patch("subprocess.run", side_effect=AssertionError("subprocess.run must not be called")):
-            actions = optimisation.apply_policy(video_policy, state, conn=None)
-
-        self.assertEqual(zoom_proc.nice(), -5)
-        self.assertEqual(bg_proc.nice(), 5)
-        self.assertEqual(len(actions), 2)
 
 
 if __name__ == "__main__":

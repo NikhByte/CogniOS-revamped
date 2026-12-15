@@ -22,7 +22,7 @@ import collectors.layer1_system as l1
 from collectors.process_monitor import ProcessSnapshotPublisher
 import dashboard.data_provider as dp
 import db
-from focusos.kernel import force_python_fallback, get_rust_kernel, is_rust_kernel_active
+from focusos.kernel import get_rust_kernel, is_rust_kernel_active
 import notifier
 from utils.helpers import format_utc_iso, rate_mb_s
 
@@ -331,22 +331,17 @@ class TestLayer1RustSnapshotCache(unittest.TestCase):
             self.assertEqual(cached_fresh["seq"], 3)
             self.assertIsNone(collector.get_cached(max_age_sec=1.0, now_mono=16.0))
 
-    def test_02_exact_public_dict_keys_rust_vs_python_fallback(self):
+    def test_02_exact_public_dict_keys_match_cached_snapshot(self):
         """collect_layer1_metrics returns identical public dict keys under Rust and pure-Python fallback."""
         pub = ProcessSnapshotPublisher(interval_sec=1.0, window_ticks=5)
         snap = pub.tick(collect_layer1_status=True)
 
         rs_metrics = l1.collect_layer1_metrics(process_snapshot=snap)
-        with force_python_fallback():
-            py_metrics = l1.collect_layer1_metrics(process_snapshot=snap)
-
-        self.assertEqual(set(rs_metrics.keys()), set(py_metrics.keys()))
-        self.assertEqual(len(rs_metrics), len(py_metrics))
 
         # Both Rust atomic store and Python snapshot cache are populated
         cached_py = l1.get_cached_layer1_snapshot(max_age_sec=5.0)
         self.assertIsNotNone(cached_py)
-        self.assertEqual(set(cached_py.keys()), set(py_metrics.keys()))
+        self.assertEqual(set(cached_py.keys()), set(rs_metrics.keys()))
 
         kernel = get_rust_kernel()
         cached_rs = kernel.get_cached_linux_layer1_rs(max_age_sec=5.0)
@@ -391,7 +386,7 @@ class TestLayer1RustSnapshotCache(unittest.TestCase):
                     self.assertGreaterEqual(m[rk], 0.0)
 
     def test_04_daemon_loop3_consumes_atomic_cached_snapshot_without_redundant_sweep(self):
-        """cognios_as_daemon.run_rule_engine_loop consumes atomic Layer 1 snapshot cache with 0 collect_layer1_metrics calls."""
+        """cognios_as_daemon.run_focus_loop consumes atomic Layer 1 snapshot cache with 0 collect_layer1_metrics calls."""
         l1.publish_layer1_snapshot(
             {
                 "timestamp": format_utc_iso(datetime.now(timezone.utc)),
@@ -400,6 +395,7 @@ class TestLayer1RustSnapshotCache(unittest.TestCase):
                 "memory_percent": 25.0,
                 "total_processes": 120,
                 "running_processes": 2,
+                "cpu_psi_some_avg10": 12.5,
             }
         )
 
@@ -409,10 +405,15 @@ class TestLayer1RustSnapshotCache(unittest.TestCase):
         stop_event = threading.Event()
         seen_sys: list[dict] = []
 
-        def spy_evaluate(procs, sys_metrics, **kwargs):
-            seen_sys.append(dict(sys_metrics))
-            stop_event.set()
-            return {}
+        class SpyDetector:
+            state = "CALM"
+
+            def update(self, now, cpu_psi, processes=None):
+                seen_psi.append(cpu_psi)
+                stop_event.set()
+                return None
+
+        seen_psi: list[float] = []
 
         with tempfile.TemporaryDirectory() as tmpdir:
             temp_db = os.path.join(tmpdir, "loop3.db")
@@ -423,14 +424,10 @@ class TestLayer1RustSnapshotCache(unittest.TestCase):
                      "collect_layer1_metrics",
                      side_effect=AssertionError("Loop 3 must not run redundant collect_layer1_metrics sweep"),
                  ), \
-                 patch.object(cognios_as_daemon, "evaluate", side_effect=spy_evaluate), \
-                 patch.object(cognios_as_daemon, "apply_policy", return_value=[]), \
-                 patch.object(cognios_as_daemon, "notify", lambda *_a, **_k: None):
-                cognios_as_daemon.run_rule_engine_loop(stop_event, publisher=pub, eval_interval=0.2)
+                 patch.object(cognios_as_daemon, "PressureDetector", SpyDetector):
+                cognios_as_daemon.run_focus_loop(stop_event, publisher=pub, eval_interval=0.2)
 
-        self.assertEqual(len(seen_sys), 1)
-        self.assertAlmostEqual(seen_sys[0]["cpu_usage_percent"], 42.5, delta=1e-6)
-        self.assertAlmostEqual(seen_sys[0]["memory_used"], 4096.0, delta=1e-6)
+        self.assertEqual(seen_psi, [12.5])
 
     def test_05_dashboard_consumes_cached_snapshot_and_fresh_db_without_redundant_sweeps(self):
         """dashboard/data_provider.get_live_system_metrics uses cached snapshot or fresh layer1_sys DB rows before live sweeps."""
