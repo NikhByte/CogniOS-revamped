@@ -39,7 +39,7 @@ def render_config_dialog():
                 "Protected apps (never throttled, one per line)",
                 value="\n".join(getattr(config, "FOCUS_PROTECT_PATTERNS", [])),
                 height=140,
-                help="Matched against unit and process names. Hogs started from the same terminal as your foreground work share one scope and cannot be separated.",
+                help="One name per line, matched as a whole word against unit and process names (obs matches obs, not jobs). Hogs started from the same terminal as your foreground work share one scope and cannot be separated.",
             )
 
     with tab2:

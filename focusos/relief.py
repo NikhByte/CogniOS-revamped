@@ -6,11 +6,26 @@ touched. Every action is recorded for later review.
 from __future__ import annotations
 
 import os
+import re
 
 import config
 from focusos import cgroup_actuator as act
 
 _PSI_AFTER_SEC = 30.0
+_SEP = r"[-._@\s]"
+
+
+def name_matches(pattern: str, name: str) -> bool:
+    """True when ``pattern`` appears in ``name`` as a whole word.
+
+    Words are separated by ``-``, ``.``, ``_``, ``@`` or spaces, so ``obs`` matches
+    ``obs`` and ``app-obs-12.scope`` but not ``jobs-runner``, and ``code`` does not
+    match ``decoder``. Case is ignored.
+    """
+    pattern, name = pattern.strip().lower(), name.strip().lower()
+    if not pattern or not name:
+        return False
+    return re.search(rf"(?:^|{_SEP}){re.escape(pattern)}(?:{_SEP}|$)", name) is not None
 
 
 def _comms_in_cgroup(path: str, sysfs_root: str = "/sys/fs/cgroup", proc_root: str = "/proc") -> list[str]:
@@ -44,9 +59,9 @@ class ReliefController:
 
     # --- helpers -------------------------------------------------------
     def is_protected(self, unit: str, cgroup_path: str) -> bool:
-        patterns = [str(p).lower() for p in getattr(config, "FOCUS_PROTECT_PATTERNS", []) if str(p).strip()]
-        haystacks = [unit.lower()] + [name.lower() for name in self._comms_for(cgroup_path)]
-        return any(p in h for p in patterns for h in haystacks)
+        patterns = [str(p) for p in getattr(config, "FOCUS_PROTECT_PATTERNS", []) if str(p).strip()]
+        haystacks = [unit] + list(self._comms_for(cgroup_path))
+        return any(name_matches(p, h) for p in patterns for h in haystacks)
 
     def _act(self, now, unit, action, before, after, psi, reason):
         return self._record(timestamp=now, unit=unit, action=action, weight_before=before,
