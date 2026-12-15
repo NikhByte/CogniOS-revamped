@@ -1,17 +1,14 @@
 """ featuring raw data to useful data."""
 import atexit
 import sqlite3
-import json
 import math
 import os
 import sys
 import time
-import numpy as np
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
-from config import DB_PATH
-from focusos.kernel import get_rust_kernel
+from focusos.kernel import require_rust_kernel
 from utils.helpers import ReadOnlySqlitePool, contiguous_suffix_start_index, to_utc_epoch
 
 MAX_SYS_GAP_SEC = 5.0
@@ -98,30 +95,6 @@ HOST_CALIBRATED_FEATURES = (
     "io_latency",
 )
 
-# Deterministic Linux kernel guardrail thresholds: feature -> (comparator, threshold).
-# Catches zero-at-rest kernel stalls, pressure stalls, resource leaks, thermal throttling,
-# and single-feature faults regardless of any learned baseline.
-KERNEL_GUARDRAIL_THRESHOLDS = {
-    "uninterruptible_d_state_count":   ("ge", 2.0),
-    "memory_percent":                  ("ge", 93.0),
-    "memory_psi_full_avg10":           ("ge", 2.0),
-    "direct_reclaim_rate":             ("ge", 10.0),
-    "swap_out_rate":                   ("ge", 2.0),
-    "io_psi_full_avg10":               ("ge", 5.0),
-    "zombie_process_count":            ("ge", 5.0),
-    "thermal_throttling_events":       ("ge", 1.0),
-    "nr_running_per_core":             ("ge", 4.0),
-    "involuntary_context_switch_rate": ("ge", 12000.0),
-    "cpu_iowait_time":                 ("ge", 20.0),
-    "cpu_psi_some_avg10":              ("ge", 25.0),
-    "major_page_fault_rate":           ("ge", 25.0),
-    "io_psi_some_avg10":               ("ge", 20.0),
-    "open_fds_gradient":               ("ge", 25.0),
-    "cpu_frequency_deviation":         ("le", -600.0),
-    "tcp_retrans_rate":                ("ge", 5.0),
-}
-
-
 def _extract_raw_feature_row_dict(raw_features) -> dict:
     return dict(raw_features or {})
 
@@ -142,324 +115,32 @@ def _row_dict_to_ml_vector(row: dict) -> list[float]:
     return vec
 
 
-def _evaluate_kernel_guardrails_py(row: dict, *, thermal_context_active: bool = False) -> dict:
-    try:
-        thermal_events = float(row.get("thermal_throttling_events") or 0.0)
-    except (TypeError, ValueError):
-        thermal_events = 0.0
-    if not math.isfinite(thermal_events):
-        thermal_events = 0.0
-    try:
-        cpu_usage = float(row.get("cpu_usage_percent") or 0.0)
-    except (TypeError, ValueError):
-        cpu_usage = 0.0
-    if not math.isfinite(cpu_usage):
-        cpu_usage = 0.0
-
-    violations = []
-    for feat, (op, thresh) in KERNEL_GUARDRAIL_THRESHOLDS.items():
-        if (
-            feat == "cpu_frequency_deviation"
-            and thermal_events < 1.0
-            and cpu_usage < 50.0
-            and not thermal_context_active
-        ):
-            # Ignore routine DVFS downclocking during low-load idle cooldown when thermal_throttling_events == 0.
-            continue
-        raw_val = row.get(feat, 0.0)
-        try:
-            val = float(raw_val) if raw_val is not None else 0.0
-        except (TypeError, ValueError):
-            continue
-        if not math.isfinite(val):
-            continue
-
-        if op == "ge" and val >= thresh:
-            ratio = val / max(abs(thresh), 1e-9)
-            violations.append({
-                "feature": feat,
-                "value": round(val, 4),
-                "comparator": ">=",
-                "threshold": thresh,
-                "ratio": round(ratio, 4),
-            })
-        elif op == "le" and val <= thresh:
-            ratio = abs(val) / max(abs(thresh), 1e-9)
-            violations.append({
-                "feature": feat,
-                "value": round(val, 4),
-                "comparator": "<=",
-                "threshold": thresh,
-                "ratio": round(ratio, 4),
-            })
-
-    # Combined single D-state task + elevated I/O stall/wait check
-    try:
-        d_state = float(row.get("uninterruptible_d_state_count") or 0.0)
-        io_psi_some = float(row.get("io_psi_some_avg10") or 0.0)
-        iowait = float(row.get("cpu_iowait_time") or 0.0)
-        if not math.isfinite(d_state):
-            d_state = 0.0
-        if not math.isfinite(io_psi_some):
-            io_psi_some = 0.0
-        if not math.isfinite(iowait):
-            iowait = 0.0
-        if (
-            d_state >= 1.0
-            and (io_psi_some >= 5.0 or iowait >= 10.0)
-            and not any(v["feature"] == "uninterruptible_d_state_count" for v in violations)
-        ):
-            violations.append({
-                "feature": "uninterruptible_d_state_count",
-                "value": round(d_state, 4),
-                "comparator": ">=",
-                "threshold": 1.0,
-                "ratio": round(max(io_psi_some / 5.0, iowait / 10.0), 4),
-            })
-    except (TypeError, ValueError):
-        pass
-
-    if not violations:
-        return {"triggered": False, "violations": [], "guardrail_score": 0.0}
-
-    violations.sort(key=lambda item: item["ratio"], reverse=True)
-    max_ratio = violations[0]["ratio"]
-    # Calibrate negative anomaly score in [-0.35, -0.15] matching the scale
-    # consumed by llm_layer.py and dashboard/data_provider.py.
-    guardrail_score = -min(0.35, max(0.15, 0.08 + 0.07 * max_ratio))
-    return {
-        "triggered": True,
-        "violations": violations,
-        "guardrail_score": round(float(guardrail_score), 4),
-    }
-
-
-def evaluate_kernel_guardrails(raw_features):
-    """
-    Deterministically evaluate Linux kernel stall, pressure, leak, thermal,
-    and retransmission thresholds against a single raw feature mapping or Series.
-
-    Dispatches to `focusos_kernel.evaluate_kernel_guardrails_rs` when the Rust
-    PyO3 extension is active, with an exact pure-Python fallback.
-
-    Returns
-    -------
-    dict with keys:
-        triggered : bool
-        violations : list[dict]  -- [{feature, value, comparator, threshold, ratio}]
-        guardrail_score : float  -- negative anomaly_score (<= -0.15) if triggered else 0.0
-    """
-    row = _extract_raw_feature_row_dict(raw_features)
-    rk = get_rust_kernel()
-    if rk is not None and hasattr(rk, "evaluate_kernel_guardrails_rs"):
-        return dict(rk.evaluate_kernel_guardrails_rs(_row_dict_to_ml_vector(row)))
-    return _evaluate_kernel_guardrails_py(row)
-
-
-_SUSTAINED_FD_GRAD_THRESH = 10.0
-_SUSTAINED_SWAP_OUT_THRESH = 0.5
-_SUSTAINED_RAM_SWAP_MEM_THRESH = 85.0
-_SUSTAINED_RAM_SAT_THRESH = 89.0
-_SUSTAINED_D_STATE_THRESH = 1.0
 
 
 class StatefulKernelGuardrails:
-    """
-    Multi-tick stateful Linux kernel guardrail evaluator tracking:
-      - Thermal/load DVFS context (post-throttle thermal cooldown window + active-load DVFS)
-      - Consecutive persistence counters for creeping FD leaks, swap thrashing,
-        sustained RAM saturation, and persistent D-state stalls.
+    """Multi-tick Linux kernel guardrails (thermal/DVFS context, creeping FD leaks,
+    swap thrashing, sustained RAM saturation, persistent D-state stalls).
 
-    Offloads evaluation to `focusos_kernel.RustKernelGuardrailEvaluator` when active,
-    with a bit-for-bit parity pure-Python fallback matching within 1e-6.
+    Thin wrapper over the Rust ``RustKernelGuardrailEvaluator``.
     """
 
-    def __init__(
-        self,
-        persistence_ticks: int = 3,
-        dvfs_thermal_cooldown: int = 3,
-    ):
+    def __init__(self, persistence_ticks: int = 3, dvfs_thermal_cooldown: int = 3):
         self.persistence_ticks = max(1, int(persistence_ticks))
         self.dvfs_thermal_cooldown = max(0, int(dvfs_thermal_cooldown))
-        self._thermal_cooldown_remaining = 0
-        self._dvfs_load_streak = 0
-        self._fd_leak_streak = 0
-        self._swap_thrash_streak = 0
-        self._ram_swap_streak = 0
-        self._ram_saturation_streak = 0
-        self._d_state_streak = 0
-
-        self._rust_eval = None
-        rk = get_rust_kernel()
-        if rk is not None and hasattr(rk, "RustKernelGuardrailEvaluator"):
-            try:
-                self._rust_eval = rk.RustKernelGuardrailEvaluator(
-                    self.persistence_ticks,
-                    self.dvfs_thermal_cooldown,
-                )
-            except Exception:
-                self._rust_eval = None
+        self._rust_eval = require_rust_kernel().RustKernelGuardrailEvaluator(
+            self.persistence_ticks,
+            self.dvfs_thermal_cooldown,
+        )
 
     def reset(self) -> None:
-        self._thermal_cooldown_remaining = 0
-        self._dvfs_load_streak = 0
-        self._fd_leak_streak = 0
-        self._swap_thrash_streak = 0
-        self._ram_swap_streak = 0
-        self._ram_saturation_streak = 0
-        self._d_state_streak = 0
-        if self._rust_eval is not None:
-            self._rust_eval.reset()
+        self._rust_eval.reset()
 
     def get_persistence_counts(self) -> dict[str, int]:
-        if self._rust_eval is not None and get_rust_kernel() is not None:
-            return dict(self._rust_eval.get_persistence_counts())
-        return {
-            "thermal_cooldown_remaining": self._thermal_cooldown_remaining,
-            "dvfs_load_streak": self._dvfs_load_streak,
-            "fd_leak_streak": self._fd_leak_streak,
-            "swap_thrash_streak": self._swap_thrash_streak,
-            "ram_saturation_streak": self._ram_saturation_streak,
-            "d_state_streak": self._d_state_streak,
-        }
-
-    def _evaluate_py(self, vec24: list[float], row: dict) -> dict:
-        thermal_events = vec24[22]
-        cpu_usage = vec24[3]
-        cpu_psi = vec24[6]
-        freq_dev = vec24[21]
-        fd_grad = vec24[18]
-        swap_out = vec24[12]
-        mem_pct = vec24[7]
-        d_state = vec24[2]
-
-        thermal_context_active = thermal_events >= 1.0 or self._thermal_cooldown_remaining > 0
-        base = _evaluate_kernel_guardrails_py(row, thermal_context_active=thermal_context_active)
-        violations = list(base["violations"])
-
-        if thermal_events >= 1.0:
-            self._thermal_cooldown_remaining = self.dvfs_thermal_cooldown
-        elif self._thermal_cooldown_remaining > 0:
-            self._thermal_cooldown_remaining -= 1
-
-        if freq_dev <= -600.0 and (cpu_usage >= 50.0 or cpu_psi >= 10.0 or thermal_context_active):
-            self._dvfs_load_streak += 1
-        else:
-            self._dvfs_load_streak = 0
-
-        if fd_grad >= _SUSTAINED_FD_GRAD_THRESH:
-            self._fd_leak_streak += 1
-        else:
-            self._fd_leak_streak = 0
-        if self._fd_leak_streak >= self.persistence_ticks and not any(
-            v["feature"] == "open_fds_gradient" for v in violations
-        ):
-            ratio = (fd_grad / _SUSTAINED_FD_GRAD_THRESH) * (
-                1.0 + 0.15 * float(self._fd_leak_streak - self.persistence_ticks)
-            )
-            violations.append({
-                "feature": "open_fds_gradient",
-                "value": round(fd_grad, 4),
-                "comparator": ">=",
-                "threshold": _SUSTAINED_FD_GRAD_THRESH,
-                "ratio": round(ratio, 4),
-                "persistence_ticks": self._fd_leak_streak,
-            })
-
-        if swap_out >= _SUSTAINED_SWAP_OUT_THRESH:
-            self._swap_thrash_streak += 1
-        else:
-            self._swap_thrash_streak = 0
-        if mem_pct >= _SUSTAINED_RAM_SWAP_MEM_THRESH and swap_out >= _SUSTAINED_SWAP_OUT_THRESH:
-            self._ram_swap_streak += 1
-        else:
-            self._ram_swap_streak = 0
-        ram_swap_min = min(2, self.persistence_ticks)
-        if (
-            self._swap_thrash_streak >= self.persistence_ticks
-            or self._ram_swap_streak >= ram_swap_min
-        ) and not any(v["feature"] == "swap_out_rate" for v in violations):
-            streak = max(self._swap_thrash_streak, self._ram_swap_streak)
-            ratio = max(swap_out / _SUSTAINED_SWAP_OUT_THRESH, 1.0)
-            violations.append({
-                "feature": "swap_out_rate",
-                "value": round(swap_out, 4),
-                "comparator": ">=",
-                "threshold": _SUSTAINED_SWAP_OUT_THRESH,
-                "ratio": round(ratio, 4),
-                "persistence_ticks": streak,
-            })
-
-        if mem_pct >= _SUSTAINED_RAM_SAT_THRESH:
-            self._ram_saturation_streak += 1
-        else:
-            self._ram_saturation_streak = 0
-        if self._ram_saturation_streak >= self.persistence_ticks and not any(
-            v["feature"] == "memory_percent" for v in violations
-        ):
-            ratio = (mem_pct / _SUSTAINED_RAM_SAT_THRESH) * (
-                1.0 + 0.1 * float(self._ram_saturation_streak - self.persistence_ticks)
-            )
-            violations.append({
-                "feature": "memory_percent",
-                "value": round(mem_pct, 4),
-                "comparator": ">=",
-                "threshold": _SUSTAINED_RAM_SAT_THRESH,
-                "ratio": round(ratio, 4),
-                "persistence_ticks": self._ram_saturation_streak,
-            })
-
-        if d_state >= _SUSTAINED_D_STATE_THRESH:
-            self._d_state_streak += 1
-        else:
-            self._d_state_streak = 0
-        if self._d_state_streak >= self.persistence_ticks and not any(
-            v["feature"] == "uninterruptible_d_state_count" for v in violations
-        ):
-            ratio = (d_state / _SUSTAINED_D_STATE_THRESH) * (
-                1.0 + 0.15 * float(self._d_state_streak - self.persistence_ticks)
-            )
-            violations.append({
-                "feature": "uninterruptible_d_state_count",
-                "value": round(d_state, 4),
-                "comparator": ">=",
-                "threshold": _SUSTAINED_D_STATE_THRESH,
-                "ratio": round(ratio, 4),
-                "persistence_ticks": self._d_state_streak,
-            })
-
-        counts = {
-            "thermal_cooldown_remaining": self._thermal_cooldown_remaining,
-            "dvfs_load_streak": self._dvfs_load_streak,
-            "fd_leak_streak": self._fd_leak_streak,
-            "swap_thrash_streak": self._swap_thrash_streak,
-            "ram_saturation_streak": self._ram_saturation_streak,
-            "d_state_streak": self._d_state_streak,
-        }
-        if not violations:
-            return {
-                "triggered": False,
-                "violations": [],
-                "guardrail_score": 0.0,
-                "persistence_counts": counts,
-            }
-
-        violations.sort(key=lambda item: item["ratio"], reverse=True)
-        max_ratio = violations[0]["ratio"]
-        guardrail_score = -min(0.35, max(0.15, 0.08 + 0.07 * max_ratio))
-        return {
-            "triggered": True,
-            "violations": violations,
-            "guardrail_score": round(float(guardrail_score), 4),
-            "persistence_counts": counts,
-        }
+        return dict(self._rust_eval.get_persistence_counts())
 
     def evaluate(self, raw_features) -> dict:
-        row = _extract_raw_feature_row_dict(raw_features)
-        vec24 = _row_dict_to_ml_vector(row)
-        if self._rust_eval is not None and get_rust_kernel() is not None:
-            return dict(self._rust_eval.evaluate(vec24))
-        return self._evaluate_py(vec24, row)
+        return dict(self._rust_eval.evaluate(_row_dict_to_ml_vector(_extract_raw_feature_row_dict(raw_features))))
+
 
 # layer1_sys column -> ML feature, taken as the latest value
 _LATEST_VALUE_FEATURES = {
@@ -579,44 +260,6 @@ _GRADIENT_COL_INDICES = tuple(_SYS_COL_OFFSET[src] for src in _GRADIENT_FEATURES
 _CPU_FREQ_COL_OFFSET = _SYS_COL_OFFSET["cpu_freq"]
 
 
-def _compute_sys_vector_from_rows_py(
-    last_row: tuple,
-    prev_row: tuple,
-    tail_rows: list[tuple],
-    gap: float,
-    coerce_nulls: bool,
-) -> list[float]:
-    features: dict[str, float] = {}
-    for src, name in _LATEST_VALUE_FEATURES.items():
-        features[name] = _to_float_or_nan(last_row[_SYS_COL_OFFSET[src]])
-
-    valid_gap = math.isfinite(gap) and gap > 0.0
-    for src, name in _GRADIENT_FEATURES.items():
-        idx = _SYS_COL_OFFSET[src]
-        change = _to_float_or_nan(last_row[idx]) - _to_float_or_nan(prev_row[idx])
-        features[name] = (change / gap) if valid_gap else float("nan")
-
-    for src, name in _DEVIATION_FEATURES.items():
-        idx = _SYS_COL_OFFSET[src]
-        valid_vals = [
-            fv for r in tail_rows if math.isfinite(fv := _to_float_or_nan(r[idx]))
-        ]
-        last_val = _to_float_or_nan(last_row[idx])
-        mean_val = (sum(valid_vals) / len(valid_vals)) if valid_vals else float("nan")
-        features[name] = last_val - mean_val
-
-    row_values: list[float] = []
-    for name in ML_FEATURES:
-        val = features[name]
-        if math.isfinite(val):
-            row_values.append(round(val, 4))
-        elif coerce_nulls or name not in _PROC_ML_FEATURES_SET:
-            row_values.append(0.0)
-        else:
-            row_values.append(float("nan"))
-    return row_values
-
-
 def _compute_sys_vector_from_rows(
     rows_chronological: list[tuple],
     epochs_chronological: list[float | None] | None,
@@ -650,21 +293,15 @@ def _compute_sys_vector_from_rows(
     )
     tail_rows = rows[-120:] if len(rows) > 120 else rows
 
-    rk = get_rust_kernel()
-    if rk is not None and hasattr(rk, "engineer_os_doctor_sys_rs"):
-        latest_19 = [_to_float_or_nan(last_row[i]) for i in _LATEST_COL_INDICES]
-        latest_grad_4 = [_to_float_or_nan(last_row[i]) for i in _GRADIENT_COL_INDICES]
-        prev_grad_4 = [_to_float_or_nan(prev_row[i]) for i in _GRADIENT_COL_INDICES]
-        freq_tail = [_to_float_or_nan(r[_CPU_FREQ_COL_OFFSET]) for r in tail_rows]
-        row_values = list(
-            rk.engineer_os_doctor_sys_rs(
-                latest_19, latest_grad_4, prev_grad_4, gap, freq_tail, bool(coerce_nulls)
-            )
+    latest_19 = [_to_float_or_nan(last_row[i]) for i in _LATEST_COL_INDICES]
+    latest_grad_4 = [_to_float_or_nan(last_row[i]) for i in _GRADIENT_COL_INDICES]
+    prev_grad_4 = [_to_float_or_nan(prev_row[i]) for i in _GRADIENT_COL_INDICES]
+    freq_tail = [_to_float_or_nan(r[_CPU_FREQ_COL_OFFSET]) for r in tail_rows]
+    row_values = list(
+        require_rust_kernel().engineer_os_doctor_sys_rs(
+            latest_19, latest_grad_4, prev_grad_4, gap, freq_tail, bool(coerce_nulls)
         )
-    else:
-        row_values = _compute_sys_vector_from_rows_py(
-            last_row, prev_row, tail_rows, gap, coerce_nulls
-        )
+    )
 
     return row_values, last_row[1], int(last_row[0])
 

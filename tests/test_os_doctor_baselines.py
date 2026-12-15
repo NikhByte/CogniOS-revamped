@@ -21,7 +21,6 @@ from os_doctor.featuring import (
     ML_FEATURES,
     PROC_ML_FEATURES,
     ZERO_AT_REST_FEATURES,
-    evaluate_kernel_guardrails,
 )
 
 
