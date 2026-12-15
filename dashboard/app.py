@@ -30,6 +30,13 @@ def render_config_dialog():
         with c1:
             psi_on = st.slider("Stress starts at CPU pressure (%)", min_value=5.0, max_value=90.0, value=float(getattr(config, "FOCUS_PSI_ON", 25.0)), step=1.0, help="cpu PSI some avg10 at or above this for the 'on' time marks the machine as stressed")
             psi_off = st.slider("Stress ends below CPU pressure (%)", min_value=1.0, max_value=60.0, value=float(getattr(config, "FOCUS_PSI_OFF", 10.0)), step=1.0)
+            modes = ["act", "watch"]
+            cur_mode = str(getattr(config, "FOCUS_MODE", "act")).lower()
+            focus_mode = st.radio(
+                "Mode", options=modes, index=modes.index(cur_mode) if cur_mode in modes else 0, horizontal=True,
+                format_func=lambda m: "Act (throttle hogs)" if m == "act" else "Watch only (log what it would do)",
+                help="Watch only records 'would throttle' actions on the FocusOS page and changes nothing.",
+            )
             max_throttled = st.number_input("Max units throttled at once", min_value=1, max_value=10, value=int(getattr(config, "FOCUS_MAX_THROTTLED", 3)), step=1)
         with c2:
             min_cpu = st.number_input("Minimum culprit CPU (% of one core)", min_value=10.0, max_value=400.0, value=float(getattr(config, "FOCUS_MIN_CPU_PCT", 50.0)), step=10.0)
@@ -71,6 +78,7 @@ def render_config_dialog():
             updates = {
                 "FOCUS_PSI_ON": float(psi_on),
                 "FOCUS_PSI_OFF": float(psi_off),
+                "FOCUS_MODE": str(focus_mode),
                 "FOCUS_MAX_THROTTLED": int(max_throttled),
                 "FOCUS_MIN_CPU_PCT": float(min_cpu),
                 "FOCUS_BG_WEIGHT": int(bg_weight),

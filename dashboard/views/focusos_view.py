@@ -70,6 +70,12 @@ def _render_fragment():
     psi_txt = f"{psi:.1f}%" if psi is not None else "unavailable"
     psi_on = float(getattr(config, "FOCUS_PSI_ON", 25.0))
     psi_off = float(getattr(config, "FOCUS_PSI_OFF", 10.0))
+    watch = str(getattr(config, "FOCUS_MODE", "act")).strip().lower() == "watch"
+    mode_badge = (
+        '<div style="background:rgba(0,0,0,0.3); color:#38bdf8; border:1px solid #38bdf8; border-radius:6px; '
+        'padding:6px 14px; font-size:12px; font-weight:700; font-family:\'JetBrains Mono\';">WATCH ONLY</div>'
+        if watch else ""
+    )
 
     st.html(f"""
     <div class="cognios-header-banner">
@@ -86,12 +92,14 @@ def _render_fragment():
                         padding:6px 14px; font-size:12px; font-weight:700; font-family:'JetBrains Mono';">
                 ● {state} &middot; CPU PSI {psi_txt}
             </div>
+            {mode_badge}
         </div>
     </div>
     """)
     st.caption(
         f"Stressed when CPU pressure stays at or above {psi_on:.0f}%, calm again below {psi_off:.0f}%. "
         "Hogs started from the same terminal as your foreground work share one scope and cannot be separated."
+        + (" Watch only mode: actions below are what FocusOS would do; nothing is changed." if watch else "")
     )
 
     left, right = st.columns(2, gap="medium")

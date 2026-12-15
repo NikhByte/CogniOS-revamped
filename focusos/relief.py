@@ -12,6 +12,12 @@ import config
 from focusos import cgroup_actuator as act
 
 _PSI_AFTER_SEC = 30.0
+WATCH_ONLY = "watch"  # FOCUS_MODE value: record what would happen, change nothing
+
+
+def watch_only() -> bool:
+    """True when FocusOS should only log what it would do (``FOCUS_MODE = "watch"``)."""
+    return str(getattr(config, "FOCUS_MODE", "act")).strip().lower() == WATCH_ONLY
 _SEP = r"[-._@\s]"
 
 
@@ -77,10 +83,11 @@ class ReliefController:
             unit = self._unit_for(path)
             if unit is None or unit in self.active or self.is_protected(unit, path):
                 continue
-            if self._throttle(unit):
-                self.active[unit] = {"cgroup": path, "low_since": None}
-                action_id = self._act(now, unit, "throttle", act.DEFAULT_WEIGHT, weight, psi,
-                                      f"cpu {culprit.get('cpu_pct')}% under stress")
+            dry = watch_only()
+            if dry or self._throttle(unit):
+                self.active[unit] = {"cgroup": path, "low_since": None, "dry": dry}
+                action_id = self._act(now, unit, "would throttle" if dry else "throttle", act.DEFAULT_WEIGHT,
+                                      weight, psi, f"cpu {culprit.get('cpu_pct')}% under stress")
                 self._pending_psi.append((now + _PSI_AFTER_SEC, action_id))
 
     # --- public API ----------------------------------------------------
@@ -114,7 +121,10 @@ class ReliefController:
 
     def _restore_unit(self, now: float, unit: str, psi: float, reason: str) -> None:
         weight = int(getattr(config, "FOCUS_BG_WEIGHT", 20))
-        if self._restore(unit):
+        info = self.active.get(unit) or {}
+        if info.get("dry"):
+            self._act(now, unit, "would restore", weight, act.DEFAULT_WEIGHT, psi, reason)
+        elif self._restore(unit):
             self._act(now, unit, "restore", weight, act.DEFAULT_WEIGHT, psi, reason)
         self.active.pop(unit, None)
 
