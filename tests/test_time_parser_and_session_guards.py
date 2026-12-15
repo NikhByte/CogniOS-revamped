@@ -22,7 +22,6 @@ import config
 import blackbox_seed as bb_seed
 import dashboard.data_provider as dp
 import db
-from focusos.state_manager import WorkloadState, WorkloadStateManager
 from os_doctor import alerts_db, featuring, llm_layer
 from os_doctor.detector import flag_anomaly
 from os_doctor.featuring import (

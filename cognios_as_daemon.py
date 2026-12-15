@@ -44,10 +44,6 @@ from blackbox.replay import replay
 from focusos import cgroup_actuator
 from focusos.pressure import STRESSED, PressureDetector
 from focusos.relief import ReliefController
-from focusos.rules.rule_engine import evaluate
-from focusos.state_manager import WorkloadStateManager, WorkloadState
-from focusos.policy import get_policy
-from focusos.optimisation import apply_policy, restore_workload_state
 
 
 class FocusWindowRingBuffer:
@@ -171,45 +167,6 @@ class FocusWindowRingBuffer:
 
 
 _focus_window_ring = FocusWindowRingBuffer()
-
-_doctor_workload_lock = threading.Lock()
-_current_doctor_workload = {"id": 0, "confidence": 0.0}
-_DOCTOR_WL_MAP = {
-    "IDLE": 0,
-    "BROWSING": 1,
-    "CODING": 2,
-    "COMPILATION": 2,
-    "MEDIA_PROCESSING": 2,
-    "GAMING": 3,
-    "VIDEO_CALL": 1,
-}
-
-
-def sync_doctor_workload_from_state(state: dict) -> tuple[int, float]:
-    """Update and return OS Doctor's synced (workload_id, confidence) from FocusOS state."""
-    cur_state = state.get("state")
-    raw_score = state.get("score", 0.0)
-    score_val = float(raw_score) if raw_score is not None else 0.0
-
-    with _doctor_workload_lock:
-        if cur_state in (WorkloadState.CONFIRMED, WorkloadState.OPTIMIZED):
-            next_id = _DOCTOR_WL_MAP.get(str(state.get("workload", "")).upper(), 0)
-            next_conf = max(0.0, min(1.0, score_val))
-            _current_doctor_workload["id"] = next_id
-            _current_doctor_workload["confidence"] = next_conf
-        elif cur_state == WorkloadState.IDLE:
-            next_conf = max(0.0, min(1.0, max(score_val, 0.70)))
-            _current_doctor_workload["id"] = 0
-            _current_doctor_workload["confidence"] = next_conf
-        else:
-            _current_doctor_workload["confidence"] = 0.0
-        return _current_doctor_workload["id"], _current_doctor_workload["confidence"]
-
-
-def _get_workload_for_doctor():
-    with _doctor_workload_lock:
-        return _current_doctor_workload["id"], _current_doctor_workload["confidence"]
-
 
 def _sanitize_json_payload(obj):
     if isinstance(obj, float):
@@ -425,18 +382,16 @@ def run_layer2_loop(
         logger.info("Layer 2 thread exited.")
 
 
-def run_rule_engine_loop(stop_event, publisher=None, eval_interval: float = 2.0):
+def run_focus_loop(stop_event, publisher=None, eval_interval: float = 2.0):
+    """FocusOS: watch CPU pressure (PSI) and relieve it by lowering the CPU weight of hog units."""
     logger = get_layer_logger("focusos")
-    logger.info("Starting FocusOS Deterministic Rule Engine loop.")
-    
-    state_manager = WorkloadStateManager()
+    logger.info("Starting FocusOS pressure loop.")
+
     conn = None
     relief = None
 
     try:
         conn = db.create_connection(DB_PATH)
-        db.init_workload_events_table(conn)
-        db.init_optimization_events_table(conn)
         db.init_focus_episodes_table(conn)
         db.init_focus_actions_table(conn)
         pressure = PressureDetector()
@@ -461,34 +416,19 @@ def run_rule_engine_loop(stop_event, publisher=None, eval_interval: float = 2.0)
             cycle_start = time.monotonic()
             try:
                 config.reload_config_overrides_if_changed()
-                contention_threshold = float(getattr(config, "RULE_SYSTEM_CPU_CONTENTION", 35.0))
-                # If synthetic simulation mode is active, do not overwrite simulated workload state
-                sim_file = os.path.join(BASE_DIR, "simulation_state.json")
-                if os.path.exists(sim_file):
-                    try:
-                        with open(sim_file, "r") as f:
-                            if json.load(f).get("active"):
-                                stop_event.wait(timeout=1.5)
-                                continue
-                    except Exception:
-                        pass
 
-                # Read active processes from shared 1 Hz publisher snapshot (or non-blocking ProcessMonitor fallback)
+                # Per-process CPU% from the shared 1 Hz publisher snapshot (or the process monitor fallback)
                 if active_pub is not None:
                     active_processes = active_pub.get_focusos_processes(top_n=20)
                 else:
                     sampled = get_process_monitor().sample(top_n=20, min_interval_sec=0.1)
                     active_processes = [
-                        {
-                            "pid": p.get("pid"),
-                            "name": p.get("name", ""),
-                            "cpu_percent": float(p.get("cpu_percent") or p.get("cpu") or 0.0),
-                            "memory_rss_mb": float(p.get("memory_rss_mb") or p.get("rss_mb") or 0.0),
-                        }
+                        {"pid": p.get("pid"), "name": p.get("name", ""),
+                         "cpu_percent": float(p.get("cpu_percent") or p.get("cpu") or 0.0)}
                         for p in sampled
                     ]
 
-                # Read fresh shared Layer 1 system metrics (notifier or atomic Layer 1 snapshot cache) before sampling
+                # Fresh shared Layer 1 system metrics (notifier or atomic Layer 1 snapshot cache)
                 sys_metrics = get_latest_metrics(max_age_sec=5.0)
                 if sys_metrics is None:
                     sys_metrics = get_cached_layer1_snapshot(max_age_sec=5.0)
@@ -501,7 +441,6 @@ def run_rule_engine_loop(stop_event, publisher=None, eval_interval: float = 2.0)
                         sys_metrics = collect_layer1_metrics()
                 now = time.time()
 
-                # PSI stress detector: observe only, log episodes.
                 cpu_psi = float(sys_metrics.get("cpu_psi_some_avg10") or 0.0)
                 change = pressure.update(now, cpu_psi, active_processes)
                 if change is None and pressure.state == STRESSED:
@@ -513,79 +452,21 @@ def run_rule_engine_loop(stop_event, publisher=None, eval_interval: float = 2.0)
                         episode_id = db.start_focus_episode(conn, episode.start_ts, episode.peak_psi, culprits_json)
                         logger.info(f"FocusOS stress episode started: culprits={culprits_json}")
                         relief.on_stress_start(now, cpu_psi, episode.culprits)
-                    elif episode_id is not None:
-                        db.end_focus_episode(conn, episode_id, episode.end_ts, episode.peak_psi, culprits_json)
-                        episode_id = None
-                        logger.info("FocusOS stress episode ended")
-                    if kind == "end":
-                        relief.restore_all(now, cpu_psi, "stress ended")
-
-                # memory_used comes in bytes from layer1 — convert to MB for attribution math
-                sys_metrics_norm = dict(sys_metrics)
-                mem_bytes = sys_metrics_norm.get("memory_used", 0)
-                sys_metrics_norm["memory_used"] = float(mem_bytes) / (1024 * 1024) if mem_bytes > 1024 else float(mem_bytes)
-
-                # Evaluate against deterministic workload rules with 8-cycle persistence ratios
-                scores = evaluate(
-                    active_processes,
-                    sys_metrics_norm,
-                    persistence_ratios=state_manager.get_persistence_ratios(),
-                )
-                state = state_manager.update(scores, sys_metrics_norm)
-
-                # Dynamically sync confirmed FocusOS workload to OS Doctor anomaly baseline
-                sync_doctor_workload_from_state(state)
-
-                # Persist telemetry event snapshot
-                db.write_workload_event(
-                    conn,
-                    now,
-                    state["workload"],
-                    state["state"],
-                    state["cpu_attribution"],
-                    state["ram_attribution"],
-                    state["score"],
-                    sys_metrics.get("cpu_usage_percent", 0.0),
-                    sys_metrics_norm.get("memory_used", 0.0),
-                    state["top_process"],
-                    json.dumps(state["evidence"]),
-                    state["consecutive_cycles"],
-                )
-
-                logger.info(
-                    f"FocusOS State: {state['state']} | Workload: {state['workload']} | "
-                    f"CPU Attr: {state['cpu_attribution']:.0%} | RAM Attr: {state['ram_attribution']:.0%} | "
-                    f"Score: {state['score']:.2f} ({state.get('score_source', 'Rule Engine')}) | "
-                    f"Procs: {sum(len(s['matched_processes']) for s in scores.values())}"
-                )
-
-                # Trigger safety-gated policy optimization on confirmed workload under CPU contention
-                if state["state"] == WorkloadState.CONFIRMED:
-                    sys_cpu = sys_metrics.get("cpu_usage_percent", 0.0)
-                    if sys_cpu >= contention_threshold:
-                        policy = get_policy(state["workload"])
-                        actions = apply_policy(policy, state, conn)
-                        state_manager.mark_optimized()
-                        if actions:
-                            logger.info(f"Applied optimization policy for {state['workload']}: {len(actions)} actions executed.")
-                            notify("FocusOS Optimized", f"Prioritized {state['workload']} ({len(actions)} process adjustments applied).")
                     else:
-                        logger.info(f"Workload CONFIRMED ({state['workload']}) but CPU contention below threshold ({sys_cpu:.1f}% < {contention_threshold}%), skipping optimization.")
-
-                elif state["state"] == WorkloadState.RESTORING:
-                    restored = restore_workload_state(conn)
-                    if restored > 0:
-                        logger.info(f"Restored {restored} processes to original scheduling priorities.")
-                        notify("FocusOS Restored", f"Restored {restored} processes to default priorities.", urgency="low")
+                        relief.restore_all(now, cpu_psi, "stress ended")
+                        if episode_id is not None:
+                            db.end_focus_episode(conn, episode_id, episode.end_ts, episode.peak_psi, culprits_json)
+                            episode_id = None
+                        logger.info("FocusOS stress episode ended")
 
             except Exception as e:
-                logger.error(f"Error in Rule Engine loop: {e}")
+                logger.error(f"Error in FocusOS loop: {e}")
 
             elapsed = time.monotonic() - cycle_start
             stop_event.wait(timeout=max(0.0, eval_interval - elapsed))
 
     except Exception as e:
-        logger.error(f"Fatal error initializing Rule Engine loop: {e}")
+        logger.error(f"Fatal error initializing FocusOS loop: {e}")
     finally:
         if relief is not None:
             try:
@@ -593,12 +474,8 @@ def run_rule_engine_loop(stop_event, publisher=None, eval_interval: float = 2.0)
             except Exception as e:
                 logger.warning(f"Error restoring throttled units during shutdown: {e}")
         if conn:
-            try:
-                restore_workload_state(conn)
-            except Exception as e:
-                logger.warning(f"Error restoring workload state during shutdown: {e}")
             conn.close()
-        logger.info("Stopping FocusOS Rule Engine loop.")
+        logger.info("Stopping FocusOS loop.")
 
 
 def run_daemon():
@@ -671,7 +548,7 @@ def run_daemon():
         daemon=True,
     )
     t3 = threading.Thread(
-        target=run_rule_engine_loop,
+        target=run_focus_loop,
         args=(stop_event, publisher),
         daemon=True,
     )

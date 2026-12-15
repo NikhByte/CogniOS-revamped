@@ -31,17 +31,7 @@ import collectors.layer1_system as l1
 import config
 import db
 from blackbox import replay as bb_replay
-from focusos.attribution import (
-    compute_cpu_attribution,
-    compute_evidence_score,
-    compute_ram_attribution,
-    compute_workload_score,
-)
 from focusos.kernel import force_python_fallback, get_rust_kernel, is_rust_kernel_active
-from focusos.optimisation import apply_policy, restore_workload_state
-from focusos.rules.process_vocab import is_protected_process, match_process_to_bucket
-from focusos.rules.rule_engine import evaluate
-from focusos.state_manager import WorkloadState, WorkloadStateManager
 from os_doctor import alerts_db
 from os_doctor.featuring import (
     ML_FEATURES,
@@ -60,100 +50,6 @@ class TestRustParityAndInsights(unittest.TestCase):
         close_cached_os_doctor_connections()
 
 
-
-
-    def test_04_idle_lockout_webrtc_carrier_and_batched_actuation(self):
-        """Idle helpers never block IDLE/MEDIA_PROCESSING; WebRTC preserves browser PIDs; apply_policy batches commits."""
-        # 1. Idle chrome tabs (0.2% CPU, 900 MB RAM) cannot qualify BROWSING or block active ffmpeg (200% CPU)
-        procs = [
-            {"pid": 101, "name": "google-chrome", "cpu_percent": 0.2, "memory_rss_mb": 900.0},
-            {"pid": 102, "name": "google-chrome", "cpu_percent": 0.2, "memory_rss_mb": 900.0},
-            {"pid": 103, "name": "chrome", "cpu_percent": 0.2, "memory_rss_mb": 900.0},
-            {"pid": 104, "name": "make", "cpu_percent": 0.1, "memory_rss_mb": 40.0},
-        ]
-        sys_idle = {"cpu_usage_percent": 4.0, "memory_used": 16384.0, "core_count": 16}
-        rs_scores = evaluate(procs, sys_idle)
-        with force_python_fallback():
-            py_scores = evaluate(procs, sys_idle)
-        self.assertFalse(rs_scores["BROWSING"]["qualified"])
-        self.assertFalse(py_scores["BROWSING"]["qualified"])
-        self.assertFalse(rs_scores["COMPILATION"]["qualified"])
-
-        sm = WorkloadStateManager(persistence_count=2)
-        st_idle = sm.update(rs_scores, sys_idle)
-        self.assertEqual(st_idle["workload"], "IDLE")
-
-        # 2. A browser with WebRTC-like CPU load is not promoted to VIDEO_CALL by rules alone.
-        webrtc_procs = [{"pid": 2001, "name": "google-chrome", "cpu_percent": 95.0, "memory_rss_mb": 850.0}]
-        webrtc_sys = {"cpu_usage_percent": 65.0, "memory_used": 8192.0, "core_count": 4}
-        w_scores = evaluate(webrtc_procs, webrtc_sys)
-        sm_rtc = WorkloadStateManager(persistence_count=2)
-        st_rtc = sm_rtc.update(w_scores, webrtc_sys)
-        self.assertEqual(st_rtc["workload"], "UNKNOWN")
-        self.assertEqual(st_rtc["target_pids"], [])
-
-        # 3. Batched apply_policy across 150 mock processes uses 1 commit, gates affinity_pin=False, and restores 10-arg DB event
-        class _FakeProc:
-            def __init__(self, pid, name, n=0):
-                self.pid = pid
-                self.info = {"pid": pid, "name": name}
-                self._nice = n
-                self.affinity = [0, 1, 2, 3]
-                self._io = (2, 4)
-            def name(self):
-                return self.info["name"]
-            def nice(self, v=None):
-                if v is not None:
-                    self._nice = v
-                return self._nice
-            def cpu_affinity(self, aff=None):
-                if aff is not None:
-                    self.affinity = aff
-                return self.affinity
-            def ionice(self, ioclass=None, value=None):
-                if ioclass is None:
-                    return self._io
-                self._io = (ioclass, value or 0)
-                return self._io
-            def create_time(self):
-                return 1234.5
-
-        from focusos import process_state
-        fake_procs = [_FakeProc(5000 + i, "background_worker" if i > 0 else "code", 0) for i in range(150)]
-        with tempfile.TemporaryDirectory() as tmpdir:
-            opt_db = os.path.join(tmpdir, "opt.db")
-            conn = db.create_connection(opt_db)
-            db.init_optimization_events_table(conn)
-            with (
-                patch.object(config, "DB_PATH", opt_db),
-                patch("psutil.process_iter", return_value=fake_procs),
-                patch("focusos.optimisation.is_protected", return_value=False),
-                patch("focusos.process_state._db_save", side_effect=AssertionError("per-PID _db_save forbidden")),
-                patch("db.write_optimization_event", side_effect=AssertionError("per-PID commit forbidden")),
-            ):
-                process_state.clear_registry(db_path=opt_db)
-                orig_exec = db.write_optimization_events_batch
-                with patch("db.write_optimization_events_batch", wraps=orig_exec) as spy_batch:
-                    actions = apply_policy(
-                        {"workload": "CODING", "target_bucket_nice": -5, "background_nice": 3, "affinity_pin": False},
-                        {"workload": "CODING", "target_pids": [5000]},
-                        conn=conn,
-                    )
-                    self.assertEqual(len(actions), 150)
-                    spy_batch.assert_called_once()
-                    # affinity_pin=False must never pin background tasks to odd cores
-                    self.assertEqual(fake_procs[10].affinity, [0, 1, 2, 3])
-            reg_cnt = conn.execute("SELECT COUNT(*) FROM process_state_registry").fetchone()[0]
-            self.assertEqual(reg_cnt, 150)
-            ionice_row = conn.execute("SELECT original_ionice FROM process_state_registry WHERE pid = 5000").fetchone()[0]
-            self.assertEqual(json.loads(ionice_row), [2, 4])
-            evt_cnt = conn.execute("SELECT COUNT(*) FROM optimization_events").fetchone()[0]
-            self.assertEqual(evt_cnt, 150)
-            # Test 10-arg restore_workload_state(conn) does not raise TypeError
-            with patch("focusos.optimisation.restore_all", return_value=3):
-                self.assertEqual(restore_workload_state(conn), 3)
-            process_state.clear_registry(db_path=opt_db)
-            conn.close()
 
 
     def test_06_layer1_concurrent_thread_safety_and_blackbox_rust_1e6_parity(self):

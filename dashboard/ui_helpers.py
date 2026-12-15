@@ -153,35 +153,6 @@ class SimulationFeed:
             rows.append(row)
         return sorted(rows, key=lambda row: row["cpu"], reverse=True)[:limit]
 
-    def focusos_state(self, simulation: dict[str, Any]) -> dict[str, Any]:
-        cpu = float(self.last_live_cpu or simulation.get("cpu_pct") or simulation.get("cpu") or 25.0)
-        ram = float(simulation.get("memory_pct") or simulation.get("ram") or 30.0)
-        workload = str(simulation.get("workload", "CODING")).upper()
-        top_process = simulation.get("top_process")
-        if not top_process or top_process == "system":
-            top_process = next(((key, value) for key, value in {
-                "COD": "code", "BROW": "chrome", "VIDEO": "zoom", "COMPIL": "gcc"
-            }.items() if key in workload), (None, "systemd"))[1]
-        intensity = str(simulation.get("intensity", "Medium")).lower()
-        cpu_attr, ram_attr = (0.88, 0.82) if "heavy" in intensity else ((0.62, 0.58) if "light" in intensity else (0.78, 0.72))
-        evidence = simulation.get("evidence") or [
-            {"process": top_process, "signal": f"{top_process} active workload threads ({cpu:.1f}% CPU)"},
-            {"signal": f"Calibrated synthetic simulation ({simulation.get('intensity', 'Medium')} {workload})"},
-        ]
-        confidence = float(simulation.get("confidence", 95.0))
-        return {
-            "workload": workload,
-            "state": simulation.get("state", "CONFIRMED"),
-            "cpu_attribution": float(simulation.get("cpu_attribution") or cpu_attr),
-            "ram_attribution": float(simulation.get("ram_attribution") or ram_attr),
-            "score": confidence / 100.0 if confidence > 1.0 else confidence,
-            "system_cpu": cpu,
-            "system_memory": ram * 240.0,
-            "top_process": top_process,
-            "evidence": evidence,
-            "consecutive_cycles": int(simulation.get("consecutive_cycles", 10)),
-        }
-
     def per_core_loads(self, simulation: dict[str, Any], total_cpus: int, p_cores: list[int]) -> list[float]:
         workload = str(simulation.get("workload", "CODING")).lower()
         cpu = self.last_live_cpu or float(simulation.get("cpu_pct", 20.0))

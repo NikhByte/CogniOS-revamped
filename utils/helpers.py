@@ -267,3 +267,24 @@ class ReadOnlySqlitePool:
         for c in conns:
             _close_sqlite_quiet(c)
       
+
+def get_active_network_interface() -> str:
+    """Name of the primary active network interface (default route, else first interface that is up)."""
+    try:
+        if os.path.exists("/proc/net/route"):
+            with open("/proc/net/route") as fh:
+                for line in fh:
+                    fields = line.strip().split()
+                    if len(fields) >= 4 and fields[1] == "00000000" and int(fields[3], 16) & 2:
+                        return fields[0]
+    except Exception:
+        pass
+    try:
+        import psutil
+
+        for iface, stat in psutil.net_if_stats().items():
+            if stat.isup and iface != "lo":
+                return iface
+    except Exception:
+        pass
+    return "eth0"

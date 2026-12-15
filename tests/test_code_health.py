@@ -24,6 +24,13 @@ ENTRYPOINTS = (
 DELETED_FILES = (
     "os_doctor/i_forest_predict.py",
     "os_doctor/rule_diagnosis.py",
+    "focusos/rules/rule_engine.py",
+    "focusos/rules/process_vocab.py",
+    "focusos/state_manager.py",
+    "focusos/policy.py",
+    "focusos/attribution.py",
+    "focusos/optimisation.py",
+    "focusos/process_state.py",
     "os_doctor/i_forest_train.py",
     "os_doctor/os_doctor_db.py",
     "dashboard/desktop.py",

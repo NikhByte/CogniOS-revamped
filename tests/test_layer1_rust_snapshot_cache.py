@@ -391,7 +391,7 @@ class TestLayer1RustSnapshotCache(unittest.TestCase):
                     self.assertGreaterEqual(m[rk], 0.0)
 
     def test_04_daemon_loop3_consumes_atomic_cached_snapshot_without_redundant_sweep(self):
-        """cognios_as_daemon.run_rule_engine_loop consumes atomic Layer 1 snapshot cache with 0 collect_layer1_metrics calls."""
+        """cognios_as_daemon.run_focus_loop consumes atomic Layer 1 snapshot cache with 0 collect_layer1_metrics calls."""
         l1.publish_layer1_snapshot(
             {
                 "timestamp": format_utc_iso(datetime.now(timezone.utc)),
@@ -400,6 +400,7 @@ class TestLayer1RustSnapshotCache(unittest.TestCase):
                 "memory_percent": 25.0,
                 "total_processes": 120,
                 "running_processes": 2,
+                "cpu_psi_some_avg10": 12.5,
             }
         )
 
@@ -409,10 +410,15 @@ class TestLayer1RustSnapshotCache(unittest.TestCase):
         stop_event = threading.Event()
         seen_sys: list[dict] = []
 
-        def spy_evaluate(procs, sys_metrics, **kwargs):
-            seen_sys.append(dict(sys_metrics))
-            stop_event.set()
-            return {}
+        class SpyDetector:
+            state = "CALM"
+
+            def update(self, now, cpu_psi, processes=None):
+                seen_psi.append(cpu_psi)
+                stop_event.set()
+                return None
+
+        seen_psi: list[float] = []
 
         with tempfile.TemporaryDirectory() as tmpdir:
             temp_db = os.path.join(tmpdir, "loop3.db")
@@ -423,14 +429,10 @@ class TestLayer1RustSnapshotCache(unittest.TestCase):
                      "collect_layer1_metrics",
                      side_effect=AssertionError("Loop 3 must not run redundant collect_layer1_metrics sweep"),
                  ), \
-                 patch.object(cognios_as_daemon, "evaluate", side_effect=spy_evaluate), \
-                 patch.object(cognios_as_daemon, "apply_policy", return_value=[]), \
-                 patch.object(cognios_as_daemon, "notify", lambda *_a, **_k: None):
-                cognios_as_daemon.run_rule_engine_loop(stop_event, publisher=pub, eval_interval=0.2)
+                 patch.object(cognios_as_daemon, "PressureDetector", SpyDetector):
+                cognios_as_daemon.run_focus_loop(stop_event, publisher=pub, eval_interval=0.2)
 
-        self.assertEqual(len(seen_sys), 1)
-        self.assertAlmostEqual(seen_sys[0]["cpu_usage_percent"], 42.5, delta=1e-6)
-        self.assertAlmostEqual(seen_sys[0]["memory_used"], 4096.0, delta=1e-6)
+        self.assertEqual(seen_psi, [12.5])
 
     def test_05_dashboard_consumes_cached_snapshot_and_fresh_db_without_redundant_sweeps(self):
         """dashboard/data_provider.get_live_system_metrics uses cached snapshot or fresh layer1_sys DB rows before live sweeps."""
