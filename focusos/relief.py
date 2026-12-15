@@ -1,0 +1,109 @@
+"""FocusOS relief valve: throttle CPU-hog units while the machine is stressed, restore after.
+
+Driven by ``pressure.PressureDetector``. Interactive apps (protect list) are never
+touched. Every action is recorded for later review.
+"""
+from __future__ import annotations
+
+import os
+
+import config
+from focusos import cgroup_actuator as act
+
+_PSI_AFTER_SEC = 30.0
+
+
+def _comms_in_cgroup(path: str, sysfs_root: str = "/sys/fs/cgroup", proc_root: str = "/proc") -> list[str]:
+    names: list[str] = []
+    try:
+        with open(os.path.join(sysfs_root, path.lstrip("/"), "cgroup.procs"), encoding="utf-8") as fh:
+            pids = [line.strip() for line in fh if line.strip()]
+    except OSError:
+        return names
+    for pid in pids[:200]:
+        try:
+            with open(f"{proc_root}/{pid}/comm", encoding="utf-8") as fh:
+                names.append(fh.read().strip())
+        except OSError:
+            continue
+    return names
+
+
+class ReliefController:
+    def __init__(self, *, throttle=act.throttle, restore=act.restore, unit_for=act.unit_for_cgroup,
+                 comms_for=_comms_in_cgroup, record=None, record_psi_after=None):
+        self._throttle = throttle
+        self._restore = restore
+        self._unit_for = unit_for
+        self._comms_for = comms_for
+        self._record = record or (lambda **kw: None)
+        self._record_psi_after = record_psi_after or (lambda action_id, psi: None)
+        self.active: dict[str, dict] = {}  # unit -> {"cgroup", "low_since"}
+        self._pending_psi: list[tuple[float, object]] = []  # (due_ts, action_id)
+        self._last_eval = 0.0
+
+    # --- helpers -------------------------------------------------------
+    def is_protected(self, unit: str, cgroup_path: str) -> bool:
+        patterns = [str(p).lower() for p in getattr(config, "FOCUS_PROTECT_PATTERNS", []) if str(p).strip()]
+        haystacks = [unit.lower()] + [name.lower() for name in self._comms_for(cgroup_path)]
+        return any(p in h for p in patterns for h in haystacks)
+
+    def _act(self, now, unit, action, before, after, psi, reason):
+        return self._record(timestamp=now, unit=unit, action=action, weight_before=before,
+                            weight_after=after, psi_at_action=psi, reason=reason)
+
+    def _throttle_new(self, now: float, psi: float, culprits: list[dict]) -> None:
+        limit = int(getattr(config, "FOCUS_MAX_THROTTLED", 3))
+        weight = int(getattr(config, "FOCUS_BG_WEIGHT", 20))
+        for culprit in culprits:
+            if len(self.active) >= limit:
+                break
+            path = culprit["cgroup"]
+            unit = self._unit_for(path)
+            if unit is None or unit in self.active or self.is_protected(unit, path):
+                continue
+            if self._throttle(unit):
+                self.active[unit] = {"cgroup": path, "low_since": None}
+                action_id = self._act(now, unit, "throttle", act.DEFAULT_WEIGHT, weight, psi,
+                                      f"cpu {culprit.get('cpu_pct')}% under stress")
+                self._pending_psi.append((now + _PSI_AFTER_SEC, action_id))
+
+    # --- public API ----------------------------------------------------
+    def on_stress_start(self, now: float, psi: float, culprits: list[dict]) -> None:
+        self._last_eval = now
+        self._throttle_new(now, psi, culprits)
+
+    def tick(self, now: float, psi: float, culprits: list[dict]) -> None:
+        """Call every sample while STRESSED; re-evaluates every ``FOCUS_REEVAL_SEC``."""
+        for due, action_id in list(self._pending_psi):
+            if now >= due:
+                self._record_psi_after(action_id, psi)
+                self._pending_psi.remove((due, action_id))
+        if now - self._last_eval < float(getattr(config, "FOCUS_REEVAL_SEC", 5.0)):
+            return
+        self._last_eval = now
+        self._release_quiet(now, psi, culprits)
+        self._throttle_new(now, psi, culprits)
+
+    def _release_quiet(self, now: float, psi: float, culprits: list[dict]) -> None:
+        busy = {c["cgroup"] for c in culprits if c.get("cpu_pct", 0.0) >= float(getattr(config, "FOCUS_MIN_CPU_PCT", 50.0)) / 2}
+        hold = float(getattr(config, "FOCUS_RELEASE_SEC", 30.0))
+        for unit, info in list(self.active.items()):
+            if info["cgroup"] in busy:
+                info["low_since"] = None
+                continue
+            if info["low_since"] is None:
+                info["low_since"] = now
+            elif now - info["low_since"] >= hold:
+                self._restore_unit(now, unit, psi, "unit went quiet")
+
+    def _restore_unit(self, now: float, unit: str, psi: float, reason: str) -> None:
+        weight = int(getattr(config, "FOCUS_BG_WEIGHT", 20))
+        if self._restore(unit):
+            self._act(now, unit, "restore", weight, act.DEFAULT_WEIGHT, psi, reason)
+        self.active.pop(unit, None)
+
+    def restore_all(self, now: float, psi: float, reason: str) -> None:
+        for unit in list(self.active):
+            self._restore_unit(now, unit, psi, reason)
+        self._pending_psi.clear()
