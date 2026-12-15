@@ -250,7 +250,6 @@ class TestUnifiedProcessPublisher(unittest.TestCase):
 
             # 1. Fresh DB (daemon online): zero ProcessMonitor / process_iter calls
             with patch.object(dp, "DB_PATH", temp_db), \
-                 patch.object(dp, "get_active_simulation", return_value=None), \
                  patch.object(dp, "sample_top_processes", side_effect=AssertionError("Fallback must not run when DB is fresh")), \
                  patch("psutil.process_iter", side_effect=AssertionError("process_iter must not run when DB is fresh")):
                 procs = dp.get_top_processes_list(limit=10)
@@ -288,7 +287,6 @@ class TestUnifiedProcessPublisher(unittest.TestCase):
                 }
             ]
             with patch.object(dp, "DB_PATH", temp_db), \
-                 patch.object(dp, "get_active_simulation", return_value=None), \
                  patch.object(dp, "sample_top_processes", return_value=fallback_rows) as mock_fallback, \
                  patch("psutil.process_iter", side_effect=AssertionError("raw process_iter must not run")):
                 offline_procs = dp.get_top_processes_list(limit=6)
@@ -314,8 +312,7 @@ class TestUnifiedProcessPublisher(unittest.TestCase):
             }
             for i in range(20)
         ]
-        with patch.object(dp, "get_active_simulation", return_value=None), \
-             patch.object(dp, "sample_top_processes", return_value=fake_20):
+        with patch.object(dp, "sample_top_processes", return_value=fake_20):
             dp.clear_dashboard_caches()
             rows_20 = dp.get_extended_processes_list(20)
 
@@ -323,7 +320,7 @@ class TestUnifiedProcessPublisher(unittest.TestCase):
         self.assertEqual(system_overview.format_extended_process_label(rows_20), "🔍 View Extended Process Table (Top 20)")
 
         fake_6 = fake_20[:6]
-        with patch.object(dp, "get_active_simulation", return_value={"processes": fake_6}):
+        with patch.object(dp, "sample_top_processes", return_value=fake_6):
             dp.clear_dashboard_caches()
             rows_6 = dp.get_extended_processes_list(20)
 

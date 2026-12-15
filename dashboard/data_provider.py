@@ -44,8 +44,6 @@ _INIT_DB_PATH = DB_PATH
 _INIT_ALERTS_DB_PATH = ALERTS_DB_PATH
 _INIT_OS_DOCTOR_DB_PATH = OS_DOCTOR_DB_PATH
 
-SIMULATION_STATE_PATH = os.path.join(BASE_DIR, "simulation_state.json")
-_simulation_feed = ui_helpers.SimulationFeed(SIMULATION_STATE_PATH)
 
 # Subsystem Imports with Safe Fallbacks
 from blackbox.recorder import get_blackbox_conn, get_window_rows
@@ -246,11 +244,6 @@ def stop_daemon_process():
 # SECTION 2: SYSTEM TELEMETRY & PROCESS OBSERVABILITY (SYSTEM OVERVIEW)
 # =====================================================================
 
-def get_active_simulation():
-    """Returns active simulation payload if enabled, otherwise None."""
-    return _simulation_feed.get_active()
-
-
 def _get_cached_active_interface() -> str:
     now = time.monotonic()
     if _cached_active_iface["time"] > 0.0 and (now - _cached_active_iface["time"]) < 30.0:
@@ -282,10 +275,6 @@ def _build_live_system_metrics_from_layer1(metrics: dict, meta: dict) -> dict:
 
 @_ttl_cache(ttl=1.0)
 def _cached_live_system_metrics(db_path: str) -> dict:
-    sim = get_active_simulation()
-    if sim:
-        return _simulation_feed.live_metrics(sim, psutil.virtual_memory().total, time.time())
-
     # Prefer atomic cached Layer 1 snapshot or fresh SQLite layer1_sys row (zero /proc + psutil sweeps)
     cached_l1 = get_cached_layer1_snapshot(max_age_sec=5.0, include_meta=True)
     if cached_l1 is not None:
@@ -398,10 +387,6 @@ def get_live_system_metrics():
 
 @_ttl_cache(ttl=1.0)
 def _cached_telemetry_history(limit: int, db_path: str) -> pd.DataFrame:
-    sim = get_active_simulation()
-    if sim and _simulation_feed.history:
-        return pd.DataFrame(_simulation_feed.history[-limit:])
-
     df = sqlite_queries.fetch_telemetry_history_df(db_path, limit)
     if df is not None and not df.empty:
         latest_ts = df.iloc[0]['timestamp']
@@ -445,10 +430,6 @@ def get_telemetry_history(limit=60):
 
 def get_top_processes_list(limit=10):
     """Retrieves live active process list (PID, Name, CPU%, RAM%)."""
-    sim = get_active_simulation()
-    if sim and sim.get("processes"):
-        return _simulation_feed.process_rows(sim, limit)
-
     db_procs = _read_fresh_sqlite_processes()
     if db_procs:
         db_procs.sort(key=lambda x: (x["cpu"], x["ram"]), reverse=True)
@@ -462,10 +443,6 @@ def get_top_processes_list(limit=10):
 
 @_ttl_cache(ttl=2.0)
 def _cached_extended_processes_list(limit: int) -> list[dict]:
-    sim = get_active_simulation()
-    if sim and sim.get("processes"):
-        return get_top_processes_list(limit=limit)
-
     live_procs = []
     try:
         live_procs = sample_top_processes(top_n=limit) or []

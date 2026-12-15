@@ -35,7 +35,6 @@ data/models/*.pt
 data/traces/*
 !data/traces/.gitkeep
 !data/models/.gitkeep
-simulation_state.json
 ui-overhead-results/
 hist.md
 .cognios_daemon.pid
