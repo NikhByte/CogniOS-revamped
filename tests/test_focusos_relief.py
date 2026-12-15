@@ -72,6 +72,23 @@ class ReliefTests(unittest.TestCase):
         ctl.on_stress_start(0.0, 60.0, [c(HOG, 150)])
         self.assertEqual(log["throttled"], ["hog.scope"])
 
+    def test_02e_watch_mode_records_but_changes_nothing(self):
+        ctl, log = _ctl()
+        with patch.object(config, "FOCUS_MODE", "watch"):
+            ctl.on_stress_start(0.0, 60.0, [c(HOG, 150)])
+            ctl.restore_all(40.0, 5.0, "stress ended")
+        self.assertEqual(log["throttled"], [])
+        self.assertEqual(log["restored"], [])
+        self.assertEqual([a["action"] for a in log["actions"]], ["would throttle", "would restore"])
+
+    def test_02f_switching_to_watch_still_restores_real_throttles(self):
+        ctl, log = _ctl()
+        ctl.on_stress_start(0.0, 60.0, [c(HOG, 150)])
+        with patch.object(config, "FOCUS_MODE", "watch"):
+            ctl.restore_all(40.0, 5.0, "stress ended")
+        self.assertEqual(log["throttled"], ["hog.scope"])
+        self.assertEqual(log["restored"], ["hog.scope"])
+
     def test_03_never_more_than_max_throttled(self):
         paths = [f"/user.slice/user@1000.service/app.slice/h{i}.scope" for i in range(6)]
         ctl, log = _ctl()

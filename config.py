@@ -36,6 +36,7 @@ FOCUS_PSI_ON = 25.0        # cpu_psi_some_avg10 at or above this = stressed ...
 FOCUS_ON_SEC = 10.0        # ... for this long
 FOCUS_PSI_OFF = 10.0       # below this = calm again ...
 FOCUS_OFF_SEC = 30.0       # ... for this long
+FOCUS_MODE = "act"         # "act" = throttle hogs; "watch" = only log what it would do
 FOCUS_BG_WEIGHT = 20       # CPUWeight given to a throttled unit (normal is 100)
 FOCUS_BG_IO_WEIGHT = 20
 FOCUS_THROTTLE_STATE_PATH = ""  # empty = ~/.local/state/cognios/throttled.json
