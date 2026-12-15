@@ -1,7 +1,7 @@
-"""Unprivileged CPU/IO relief through the user's own systemd manager.
+"""Unprivileged CPU/IO/memory relief through the user's own systemd manager.
 
 Every desktop app runs in its own scope under ``user@<uid>.service``. The user
-manager may change ``CPUWeight``/``IOWeight`` of those units without root, and
+manager may change ``CPUWeight``/``IOWeight``/``MemoryHigh`` of those units without root, and
 ``systemctl --user revert`` removes the change completely. Nothing outside the
 user manager is ever touched.
 """
@@ -107,8 +107,22 @@ def _own_unit() -> str | None:
     return None
 
 
-def throttle(unit: str, cpu_weight: int | None = None, io_weight: int | None = None, protected=()) -> bool:
-    """Lower CPU/IO weight of ``unit``. True only if systemd and sysfs both report the new weight."""
+def _cap_memory(unit: str, memory_high: int) -> bool:
+    """Best effort: set ``MemoryHigh`` so the unit cannot grow further. True if systemd reports it."""
+    try:
+        res = _systemctl("set-property", "--runtime", unit, f"MemoryHigh={int(memory_high)}")
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return res.returncode == 0 and _show(unit, "MemoryHigh") == str(int(memory_high))
+
+
+def throttle(unit: str, cpu_weight: int | None = None, io_weight: int | None = None, protected=(),
+             memory_high: int | None = None) -> bool:
+    """Lower CPU/IO weight of ``unit``. True only if systemd and sysfs both report the new weight.
+
+    With ``memory_high`` (bytes) the unit is also capped at that size, best effort: where the
+    memory controller is not delegated to the user manager the cap is skipped, the weights stay.
+    """
     cpu_weight = int(cpu_weight if cpu_weight is not None else getattr(config, "FOCUS_BG_WEIGHT", 20))
     io_weight = int(io_weight if io_weight is not None else getattr(config, "FOCUS_BG_IO_WEIGHT", 20))
     if unit_for_cgroup(f"user@{os.getuid()}.service/app.slice/{unit}") is None:
@@ -119,6 +133,8 @@ def throttle(unit: str, cpu_weight: int | None = None, io_weight: int | None = N
     # Record the unit BEFORE acting so a crash can always be undone.
     state = _load_state()
     state[unit] = {"cpu_weight": cpu_weight, "io_weight": io_weight}
+    if memory_high:
+        state[unit]["memory_high"] = int(memory_high)
     _save_state(state)
 
     ok = False
@@ -132,6 +148,8 @@ def throttle(unit: str, cpu_weight: int | None = None, io_weight: int | None = N
         ok = False
     if not ok:
         restore(unit)  # undo any partial change and forget the unit
+    elif memory_high:
+        _cap_memory(unit, memory_high)
     return ok
 
 
@@ -144,6 +162,8 @@ def restore(unit: str) -> bool:
         reverted = False
     weight = _show(unit, "CPUWeight") if reverted else None
     done = reverted and weight in (str(DEFAULT_WEIGHT), "[not set]", "")
+    if done and "memory_high" in (_load_state().get(unit) or {}):
+        done = _show(unit, "MemoryHigh") in ("infinity", "[not set]", "")
     if done or not _unit_exists(unit):
         state = _load_state()
         if state.pop(unit, None) is not None:

@@ -14,11 +14,13 @@ def _unit_for(path):
     return path.rsplit("/", 1)[-1] if "user@1000.service" in path else None
 
 
-def _ctl(comms=None, focused=None):
+def _ctl(comms=None, focused=None, mem_bytes=None):
     log = {"throttled": [], "restored": [], "actions": [], "psi_after": []}
 
-    def throttle(unit):
+    def throttle(unit, memory_high=None):
         log["throttled"].append(unit)
+        if memory_high is not None:
+            log.setdefault("caps", {})[unit] = memory_high
         return True
 
     def restore(unit):
@@ -34,6 +36,7 @@ def _ctl(comms=None, focused=None):
         comms_for=lambda path: (comms or {}).get(path, []),
         record=record, record_psi_after=lambda i, psi: log["psi_after"].append((i, psi)),
         focused_cgroup=lambda: focused[0] if focused else None,
+        mem_bytes=lambda path: (mem_bytes or {}).get(path),
     )
     return ctl, log
 
@@ -127,6 +130,33 @@ class ReliefTests(unittest.TestCase):
         with patch.object(config, "FOCUS_PROTECT_FOCUSED", False):
             ctl.on_stress_start(0.0, 60.0, [c(HOG, 150)])
         self.assertEqual(log["throttled"], ["hog.scope"])
+
+    def test_02k_memory_hog_is_capped_at_its_current_size(self):
+        mb = 1024 * 1024
+        ctl, log = _ctl(mem_bytes={HOG: 3000 * mb})
+        ctl.on_stress_start(0.0, 30.0, [{"cgroup": HOG, "cpu_pct": 5.0, "io_mb_s": 0.0, "mem_mb": 2900.0}])
+        self.assertEqual(log["throttled"], ["hog.scope"])
+        self.assertEqual(log["caps"]["hog.scope"], int(3000 * mb * 1.05))
+        self.assertIn("memory 2900 MB", log["actions"][0]["reason"])
+        self.assertIn("capped at", log["actions"][0]["reason"])
+
+    def test_02l_cpu_hog_gets_no_memory_cap_and_cap_can_be_turned_off(self):
+        ctl, log = _ctl()
+        ctl.on_stress_start(0.0, 60.0, [c(HOG, 150)])
+        self.assertNotIn("caps", log)
+        ctl, log = _ctl()
+        with patch.object(config, "FOCUS_MEM_CAP", False):
+            ctl.on_stress_start(0.0, 30.0, [{"cgroup": HOG, "cpu_pct": 5.0, "io_mb_s": 0.0, "mem_mb": 4000.0}])
+        self.assertEqual(log["throttled"], ["hog.scope"])
+        self.assertNotIn("caps", log)
+
+    def test_02m_memory_hog_stays_capped_while_it_holds_memory(self):
+        ctl, log = _ctl()
+        hog = {"cgroup": HOG, "cpu_pct": 1.0, "io_mb_s": 0.0, "mem_mb": 3000.0}
+        ctl.on_stress_start(0.0, 30.0, [hog])
+        for t in range(5, 61, 5):
+            ctl.tick(float(t), 30.0, [hog])
+        self.assertEqual(log["restored"], [])
 
     def test_03_never_more_than_max_throttled(self):
         paths = [f"/user.slice/user@1000.service/app.slice/h{i}.scope" for i in range(6)]

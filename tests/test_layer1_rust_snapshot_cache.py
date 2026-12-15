@@ -418,7 +418,10 @@ class TestLayer1RustSnapshotCache(unittest.TestCase):
             def io_watch_needed(self, io_psi):
                 return False
 
-            def update(self, now, cpu_psi, processes=None, io_psi=None, io_by_cgroup=None):
+            def mem_watch_needed(self, mem_psi):
+                return False
+
+            def update(self, now, cpu_psi, processes=None, **_kw):
                 seen_psi.append(cpu_psi)
                 stop_event.set()
                 return None

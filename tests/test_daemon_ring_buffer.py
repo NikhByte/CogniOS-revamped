@@ -119,7 +119,10 @@ class DaemonRingBufferTests(unittest.TestCase):
             def io_watch_needed(self, io_psi):
                 return False
 
-            def update(self, now, cpu_psi, processes=None, io_psi=None, io_by_cgroup=None):
+            def mem_watch_needed(self, mem_psi):
+                return False
+
+            def update(self, now, cpu_psi, processes=None, **_kw):
                 stop_event.set()
                 return "start", episode
 
