@@ -40,6 +40,17 @@ FOCUS_OFF_SEC = 30.0       # ... for this long
 FOCUS_BG_WEIGHT = 20       # CPUWeight given to a throttled unit (normal is 100)
 FOCUS_BG_IO_WEIGHT = 20
 FOCUS_THROTTLE_STATE_PATH = ""  # empty = ~/.local/state/cognios/throttled.json
+FOCUS_MAX_THROTTLED = 3    # at most this many units are throttled at once
+FOCUS_REEVAL_SEC = 5.0     # while stressed, look for new culprits this often
+FOCUS_RELEASE_SEC = 30.0   # a throttled unit below half of FOCUS_MIN_CPU_PCT this long is restored
+# Interactive apps are never throttled. Matched (case-insensitive substring) against the
+# unit name and the process names inside it. Editable on the dashboard Config page.
+FOCUS_PROTECT_PATTERNS = [
+    "gnome-shell", "org.gnome.Shell", "pipewire", "wireplumber", "pulseaudio", "Xwayland",
+    "gnome-terminal", "org.gnome.Terminal", "ptyxis", "kitty", "alacritty", "code", "antigravity",
+    "cursor", "firefox", "chrome", "chromium", "brave", "zoom", "teams", "obs",
+    "cognios", "streamlit",
+]
 FOCUS_MIN_CPU_PCT = 50.0   # a cgroup must average this CPU% (of one core) to be named a culprit
 
 RULE_CPU_ACTIVE_THRESHOLD = 2.0   # process CPU% to be "relevant"

@@ -369,6 +369,38 @@ def end_focus_episode(conn, episode_id, end_ts, peak_psi, culprits_json) -> None
     conn.commit()
 
 
+def init_focus_actions_table(conn):
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS focus_actions (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp         REAL NOT NULL,
+            unit              TEXT NOT NULL,
+            action            TEXT NOT NULL,
+            weight_before     INTEGER,
+            weight_after      INTEGER,
+            psi_at_action     REAL,
+            psi_after_30s     REAL,
+            reason            TEXT
+        )
+    """)
+    conn.commit()
+
+
+def write_focus_action(conn, timestamp, unit, action, weight_before, weight_after, psi_at_action, reason) -> int:
+    cur = conn.execute(
+        "INSERT INTO focus_actions (timestamp, unit, action, weight_before, weight_after, psi_at_action, reason) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (timestamp, unit, action, weight_before, weight_after, psi_at_action, reason),
+    )
+    conn.commit()
+    return int(cur.lastrowid)
+
+
+def update_focus_action_psi_after(conn, action_id, psi_after) -> None:
+    conn.execute("UPDATE focus_actions SET psi_after_30s = ? WHERE id = ?", (psi_after, action_id))
+    conn.commit()
+
+
 # Rule Engine database functions
 
 def init_workload_events_table(conn):
