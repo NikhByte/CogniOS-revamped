@@ -95,6 +95,16 @@ class ReliefTests(unittest.TestCase):
         ctl.on_stress_start(0.0, 60.0, [c(tab, 900), c(HOG, 800)])
         self.assertEqual(log["throttled"], ["hog.scope"])
 
+    def test_02g_disk_hog_stays_throttled_while_it_keeps_writing(self):
+        ctl, log = _ctl()
+        disk = {"cgroup": HOG, "cpu_pct": 3.0, "io_mb_s": 80.0}
+        ctl.on_stress_start(0.0, 40.0, [disk])
+        for t in range(5, 61, 5):
+            ctl.tick(float(t), 40.0, [disk])
+        self.assertEqual(log["throttled"], ["hog.scope"])
+        self.assertEqual(log["restored"], [])
+        self.assertIn("disk 80.0 MB/s", log["actions"][0]["reason"])
+
     def test_03_never_more_than_max_throttled(self):
         paths = [f"/user.slice/user@1000.service/app.slice/h{i}.scope" for i in range(6)]
         ctl, log = _ctl()

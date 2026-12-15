@@ -86,8 +86,11 @@ class ReliefController:
             dry = watch_only()
             if dry or self._throttle(unit):
                 self.active[unit] = {"cgroup": path, "low_since": None, "dry": dry}
+                usage = f"cpu {culprit.get('cpu_pct')}%"
+                if culprit.get("io_mb_s"):
+                    usage += f", disk {culprit.get('io_mb_s')} MB/s"
                 action_id = self._act(now, unit, "would throttle" if dry else "throttle", act.DEFAULT_WEIGHT,
-                                      weight, psi, f"cpu {culprit.get('cpu_pct')}% under stress")
+                                      weight, psi, f"{usage} under stress")
                 self._pending_psi.append((now + _PSI_AFTER_SEC, action_id))
 
     # --- public API ----------------------------------------------------
@@ -108,7 +111,12 @@ class ReliefController:
         self._throttle_new(now, psi, culprits)
 
     def _release_quiet(self, now: float, psi: float, culprits: list[dict]) -> None:
-        busy = {c["cgroup"] for c in culprits if c.get("cpu_pct", 0.0) >= float(getattr(config, "FOCUS_MIN_CPU_PCT", 50.0)) / 2}
+        min_cpu = float(getattr(config, "FOCUS_MIN_CPU_PCT", 50.0)) / 2
+        min_io = float(getattr(config, "FOCUS_MIN_IO_MBPS", 20.0)) / 2
+        busy = {
+            c["cgroup"] for c in culprits
+            if c.get("cpu_pct", 0.0) >= min_cpu or c.get("io_mb_s", 0.0) >= min_io
+        }
         hold = float(getattr(config, "FOCUS_RELEASE_SEC", 30.0))
         for unit, info in list(self.active.items()):
             if info["cgroup"] in busy:

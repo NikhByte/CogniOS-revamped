@@ -55,6 +55,9 @@ FOCUS_PROTECT_PATTERNS = [
     "cargo", "rustc", "make", "ninja", "cmake", "gcc", "cc1", "cc1plus", "clang", "ld", "mold",
 ]
 FOCUS_MIN_CPU_PCT = 50.0   # a cgroup must average this CPU% (of one core) to be named a culprit
+FOCUS_IO_PSI_ON = 30.0     # io_psi_some_avg10 at or above this (for FOCUS_ON_SEC) also = stressed
+FOCUS_IO_PSI_OFF = 10.0    # disk is calm again below this
+FOCUS_MIN_IO_MBPS = 20.0   # ... or this much disk read+write (MB/s) makes a cgroup a culprit
 
 # Blackbox config
 

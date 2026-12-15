@@ -41,8 +41,16 @@ def _rows(items: list[str]) -> str:
 
 
 def _episode_line(ep: dict) -> str:
+    def _usage(c: dict) -> str:
+        parts = []
+        if c.get("cpu_pct"):
+            parts.append(f"{c.get('cpu_pct', 0):.0f}% CPU")
+        if c.get("io_mb_s"):
+            parts.append(f"{c.get('io_mb_s', 0):.0f} MB/s disk")
+        return ", ".join(parts) or "-"
+
     culprits = ", ".join(
-        f"{html.escape(str(c.get('cgroup', '?')).rsplit('/', 1)[-1])} ({c.get('cpu_pct', 0):.0f}%)"
+        f"{html.escape(str(c.get('cgroup', '?')).rsplit('/', 1)[-1])} ({_usage(c)})"
         for c in ep.get("culprits", [])
     ) or "no single culprit"
     end = _clock(ep["end_ts"]) if ep.get("end_ts") else "ongoing"
@@ -84,8 +92,8 @@ def _render_fragment():
                 <span style="color:#00f5c4;"><i class="fa-solid fa-scale-balanced"></i></span>
                 FocusOS Pressure Relief
             </h1>
-            <p class="cognios-header-sub">Acts only when the CPU is measurably struggling: it lowers the CPU weight of
-            background hogs (never your protected apps) and puts it back as soon as the pressure ends.</p>
+            <p class="cognios-header-sub">Acts only when the CPU or disk is measurably struggling: it lowers the CPU and
+            disk weight of background hogs (never your protected apps) and puts it back as soon as the pressure ends.</p>
         </div>
         <div class="cognios-header-badges">
             <div style="background:rgba(0,0,0,0.3); color:{color}; border:1px solid {color}; border-radius:6px;
@@ -96,8 +104,10 @@ def _render_fragment():
         </div>
     </div>
     """)
+    io_on = float(getattr(config, "FOCUS_IO_PSI_ON", 30.0))
     st.caption(
-        f"Stressed when CPU pressure stays at or above {psi_on:.0f}%, calm again below {psi_off:.0f}%. "
+        f"Stressed when CPU pressure stays at or above {psi_on:.0f}% (or disk pressure at or above {io_on:.0f}%), "
+        f"calm again below {psi_off:.0f}%. "
         "Hogs started from the same terminal as your foreground work share one scope and cannot be separated."
         + (" Watch only mode: actions below are what FocusOS would do; nothing is changed." if watch else "")
     )
