@@ -1408,8 +1408,7 @@ def main():
             else:
                 if st.button("● SYSTEM IDLE (Click to Start)", key="btn_daemon_toggle_idle", width="stretch", help="Daemon is stopped. Click to launch background telemetry."):
                     ok, msg = dp.start_daemon_process()
-                    if ok:
-                        st.toast(msg, icon="🚀")
+                    st.toast(msg, icon="🚀" if ok else "⚠️")
                     time.sleep(0.5)
                     st.rerun()
 

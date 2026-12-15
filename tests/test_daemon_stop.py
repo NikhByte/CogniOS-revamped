@@ -119,5 +119,60 @@ class DaemonStopTests(unittest.TestCase):
         self.assertFalse(daemon_control._is_daemon_pid(proc.pid))
 
 
+
+class DaemonStartTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_01_uses_the_user_service_when_installed(self):
+        calls = []
+
+        def fake_run(cmd, **_kw):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(daemon_control.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(daemon_control.subprocess, "Popen") as popen:
+            ok, msg = daemon_control.start(self.tmp.name, sys.executable)
+        self.assertTrue(ok, msg)
+        self.assertIn(["systemctl", "--user", "start", "cognios.service"], calls)
+        popen.assert_not_called()
+
+    def test_02_reports_service_start_failure_without_launching_directly(self):
+        def fake_run(cmd, **_kw):
+            code = 0 if cmd[2] == "cat" else 1
+            return subprocess.CompletedProcess(cmd, code, "", "unit failed")
+
+        with mock.patch.object(daemon_control.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(daemon_control.subprocess, "Popen") as popen:
+            ok, msg = daemon_control.start(self.tmp.name, sys.executable)
+        self.assertFalse(ok)
+        self.assertIn("unit failed", msg)
+        popen.assert_not_called()
+
+    def test_03_launches_directly_when_no_service_is_installed(self):
+        with mock.patch.object(daemon_control.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 1, "", "")), \
+                mock.patch.object(daemon_control.subprocess, "Popen") as popen, \
+                mock.patch.object(daemon_control.time, "sleep"):
+            popen.return_value.pid = 4242
+            ok, msg = daemon_control.start(self.tmp.name, sys.executable)
+        self.assertTrue(ok, msg)
+        self.assertIn("4242", msg)
+        popen.assert_called_once()
+
+    def test_04_does_not_start_a_second_copy(self):
+        _write_pid(self.tmp.name, os.getpid())
+        with mock.patch.object(daemon_control, "_is_daemon_pid", return_value=True), \
+                mock.patch.object(daemon_control.subprocess, "run") as run, \
+                mock.patch.object(daemon_control.subprocess, "Popen") as popen:
+            ok, msg = daemon_control.start(self.tmp.name, sys.executable)
+        self.assertTrue(ok)
+        self.assertIn("already running", msg)
+        run.assert_not_called()
+        popen.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

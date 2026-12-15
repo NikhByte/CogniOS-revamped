@@ -71,7 +71,38 @@ def status(base_dir: str, telemetry_db: str, blackbox_db: str, os_doctor_db: str
     }
 
 
+def _service_installed() -> bool:
+    try:
+        return subprocess.run(
+            ["systemctl", "--user", "cat", "cognios.service"],
+            capture_output=True, timeout=5,
+        ).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def start(base_dir: str, python_executable: str) -> tuple[bool, str]:
+    """Start the daemon through the user service when it is installed.
+
+    Only when no service is installed (a plain checkout without ./install.sh) is
+    the daemon launched directly. A daemon that is already running is left alone.
+    """
+    pid = _read_pid_file(os.path.join(base_dir, ".cognios_daemon.pid"))
+    if pid is not None and _is_daemon_pid(pid):
+        return True, f"Daemon already running (PID {pid})."
+
+    if _service_installed():
+        try:
+            res = subprocess.run(
+                ["systemctl", "--user", "start", "cognios.service"],
+                capture_output=True, text=True, timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, f"systemctl start failed: {exc}"
+        if res.returncode == 0:
+            return True, "Started cognios.service."
+        return False, f"systemctl start failed: {res.stderr.strip() or res.returncode}"
+
     try:
         with open(os.path.join(base_dir, "telemetry_daemon.log"), "a", encoding="utf-8") as log_handle:
             process = subprocess.Popen(
@@ -82,7 +113,7 @@ def start(base_dir: str, python_executable: str) -> tuple[bool, str]:
                 start_new_session=True,
             )
         time.sleep(0.5)
-        return True, f"Daemon started (PID {process.pid})."
+        return True, f"Daemon started without the service (PID {process.pid}). Run ./install.sh to use the service."
     except OSError as exc:
         return False, str(exc)
 
