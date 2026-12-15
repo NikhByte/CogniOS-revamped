@@ -29,6 +29,10 @@ class UserInstallerTests(unittest.TestCase):
         self.assertIn("focusos.cgroup_actuator --restore-all", INSTALLER.split("uninstall() {")[1].split("\n}\n")[0])
         self.assertIn("disable --now cognios.service", INSTALLER)
 
+    def test_04b_installs_locked_versions_when_uv_is_available(self) -> None:
+        self.assertIn("uv sync --frozen", INSTALLER)
+        self.assertIn("command -v uv", INSTALLER)
+
     def test_04_old_slice_packaging_is_gone(self) -> None:
         self.assertFalse((ROOT / "packaging").exists())
         self.assertFalse((ROOT / "uninstall.sh").exists())

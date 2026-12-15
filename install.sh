@@ -61,13 +61,21 @@ command -v python3 >/dev/null 2>&1 || die "python3 is required."
 command -v cargo >/dev/null 2>&1 && command -v rustc >/dev/null 2>&1 ||
     die "Rust cargo/rustc are required. Install the Rust toolchain (https://rustup.rs) and rerun ./install.sh."
 
-if [[ ! -x "$VENV_PYTHON" ]]; then
-    say "Creating virtual environment (.venv)..."
-    python3 -m venv "$VENV_DIR" || die "Could not create .venv (on Debian/Ubuntu install the python3-venv package)."
+if command -v uv >/dev/null 2>&1; then
+    # Same locked versions as CI (uv.lock).
+    say "Installing Python dependencies from uv.lock..."
+    (cd "$REPO_DIR" && uv sync --frozen --quiet) || die "uv sync --frozen failed."
+    uv pip install --quiet --python "$VENV_PYTHON" 'maturin>=1.7,<2' || die "Could not install maturin."
+else
+    warn "uv not found; installing with pip (versions are not locked). Install uv for the tested versions: https://docs.astral.sh/uv/"
+    if [[ ! -x "$VENV_PYTHON" ]]; then
+        say "Creating virtual environment (.venv)..."
+        python3 -m venv "$VENV_DIR" || die "Could not create .venv (on Debian/Ubuntu install the python3-venv package)."
+    fi
+    say "Installing Python dependencies..."
+    "$VENV_PYTHON" -m pip install --quiet --upgrade pip
+    "$VENV_PYTHON" -m pip install --quiet -r "$REPO_DIR/requirements.txt" 'maturin>=1.7,<2'
 fi
-say "Installing Python dependencies..."
-"$VENV_PYTHON" -m pip install --quiet --upgrade pip
-"$VENV_PYTHON" -m pip install --quiet -r "$REPO_DIR/requirements.txt" 'maturin>=1.7,<2'
 
 say "Building the Rust kernel (first build takes a few minutes)..."
 VIRTUAL_ENV="$VENV_DIR" "$VENV_PYTHON" -m maturin develop --locked --release \
