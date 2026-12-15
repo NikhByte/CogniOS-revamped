@@ -53,7 +53,7 @@ def _ensure_environment():
     """
     _reexec_in_venv_if_needed()
 
-    # Report missing packages and stop; installing is start.sh / install.sh's job.
+    # Report missing packages and stop; installing is install.sh's job.
     if not ensure_requirements(quiet=False):
         raise SystemExit(1)
 

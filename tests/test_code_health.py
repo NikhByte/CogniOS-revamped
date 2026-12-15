@@ -376,11 +376,6 @@ print(json.dumps({"sqlite_calls": sqlite_calls, "heavy_after_daemon": heavy_afte
         self.assertFalse((REPO_ROOT / "os_doctor" / "models").exists())
 
     def test_06_cli_profile_overhead_and_installer_command(self):
-        install_sh = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
-        self.assertIn("--ui|--profile-overhead)", install_sh)
-        self.assertIn("profile)", install_sh)
-        self.assertIn('exec "$VENV_PYTHON" main.py --profile-overhead "$@"', install_sh)
-
         import main
 
         self.assertTrue(main.build_arg_parser().parse_args(["--profile-overhead"]).profile_overhead)

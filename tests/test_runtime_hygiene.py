@@ -176,9 +176,9 @@ class TestRuntimeHygiene(unittest.TestCase):
             self.assertFalse(ok)
             mock_run.assert_not_called()
             mock_popen.assert_not_called()
-            self.assertIn("start.sh", buf.getvalue())
+            self.assertIn("install.sh", buf.getvalue())
 
-            # 2. Absent package -> False, names the package, points at start.sh / uv, no pip run
+            # 2. Absent package -> False, names the package, points at install.sh / uv, no pip run
             temp_req = os.path.join(tmpdir, "requirements.txt")
             with open(temp_req, "w", encoding="utf-8") as fh:
                 fh.write("# Test manifest\nnonexistent-cognios-dummy-pkg>=1.0.0\n")
