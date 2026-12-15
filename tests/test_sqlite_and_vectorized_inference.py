@@ -31,7 +31,6 @@ from config import (
     TELEMETRY_RETENTION_SEC,
 )
 import db
-from focusos.kernel import force_python_fallback
 from os_doctor import alerts_db, featuring, llm_layer
 from os_doctor.featuring import (
     ML_FEATURES,

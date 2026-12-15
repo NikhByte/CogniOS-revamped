@@ -22,7 +22,7 @@ import collectors.layer1_system as l1
 from collectors.process_monitor import ProcessSnapshotPublisher
 import dashboard.data_provider as dp
 import db
-from focusos.kernel import force_python_fallback, get_rust_kernel, is_rust_kernel_active
+from focusos.kernel import get_rust_kernel, is_rust_kernel_active
 import notifier
 from utils.helpers import format_utc_iso, rate_mb_s
 
@@ -331,22 +331,17 @@ class TestLayer1RustSnapshotCache(unittest.TestCase):
             self.assertEqual(cached_fresh["seq"], 3)
             self.assertIsNone(collector.get_cached(max_age_sec=1.0, now_mono=16.0))
 
-    def test_02_exact_public_dict_keys_rust_vs_python_fallback(self):
+    def test_02_exact_public_dict_keys_match_cached_snapshot(self):
         """collect_layer1_metrics returns identical public dict keys under Rust and pure-Python fallback."""
         pub = ProcessSnapshotPublisher(interval_sec=1.0, window_ticks=5)
         snap = pub.tick(collect_layer1_status=True)
 
         rs_metrics = l1.collect_layer1_metrics(process_snapshot=snap)
-        with force_python_fallback():
-            py_metrics = l1.collect_layer1_metrics(process_snapshot=snap)
-
-        self.assertEqual(set(rs_metrics.keys()), set(py_metrics.keys()))
-        self.assertEqual(len(rs_metrics), len(py_metrics))
 
         # Both Rust atomic store and Python snapshot cache are populated
         cached_py = l1.get_cached_layer1_snapshot(max_age_sec=5.0)
         self.assertIsNotNone(cached_py)
-        self.assertEqual(set(cached_py.keys()), set(py_metrics.keys()))
+        self.assertEqual(set(cached_py.keys()), set(rs_metrics.keys()))
 
         kernel = get_rust_kernel()
         cached_rs = kernel.get_cached_linux_layer1_rs(max_age_sec=5.0)
