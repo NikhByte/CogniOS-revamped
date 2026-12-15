@@ -41,6 +41,7 @@ from blackbox.heartbeat import (
 )
 from blackbox.replay import replay
 
+from focusos import cgroup_actuator
 from focusos.pressure import PressureDetector
 from focusos.rules.rule_engine import evaluate
 from focusos.state_manager import WorkloadStateManager, WorkloadState
@@ -590,6 +591,13 @@ def run_daemon():
             get_layer_logger("daemon").warning("Could not set process name to cognios-daemon.")
 
     ensure_wal_mode(DB_PATH)
+
+    try:
+        undone = cgroup_actuator.restore_all_on_startup()
+        if undone:
+            get_layer_logger("focusos").info(f"Restored throttled units left by a previous run: {undone}")
+    except Exception as exc:  # never block startup on cleanup
+        get_layer_logger("focusos").warning(f"Could not restore throttled units: {exc}")
 
     pid_file = os.path.join(BASE_DIR, ".cognios_daemon.pid")
     try:
