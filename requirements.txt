@@ -1,10 +1,11 @@
-# CogniOS - System Observability & AI Workload Optimization
+# CogniOS runtime dependencies for installs without uv.
+# The tested, locked versions are in uv.lock (used by ./install.sh when uv is installed).
 # Core Telemetry & OS Observability
 psutil>=7.0.0
 numpy>=1.26.0
 pandas>=2.2.0
 
-# AI & LLM Explainability
+# Optional AI explanations
 google-genai>=2.16.0
 groq>=1.6.0
 requests>=2.31.0
