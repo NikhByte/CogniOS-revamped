@@ -33,6 +33,15 @@ class UserInstallerTests(unittest.TestCase):
         self.assertFalse((ROOT / "packaging").exists())
         self.assertFalse((ROOT / "uninstall.sh").exists())
 
+    def test_05_messages_only_name_installer_options_that_exist(self) -> None:
+        import re
+
+        for path in ROOT.rglob("*"):
+            if path.suffix not in {".py", ".sh", ".md"} or ".venv" in path.parts or "tests" in path.parts:
+                continue
+            for flag in re.findall(r"install\.sh (--[a-z-]+)", path.read_text(encoding="utf-8", errors="ignore")):
+                self.assertTrue(f"{flag})" in INSTALLER, f"{path.relative_to(ROOT)} mentions install.sh {flag}")
+
 
 if __name__ == "__main__":
     unittest.main()

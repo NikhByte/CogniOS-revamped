@@ -35,7 +35,7 @@ except ImportError as exc:
         raise RuntimeError(
             "The focusos_kernel Rust extension is required on Linux but could not be imported "
             "or is incompatible. Reinstall CogniOS with its native extension "
-            "(bash install.sh --update)."
+            "(./install.sh)."
         ) from exc
     _rust_kernel = None
     HAS_RUST_KERNEL = False
