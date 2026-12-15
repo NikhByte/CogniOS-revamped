@@ -81,7 +81,7 @@ def _marker_applies(req: str) -> bool:
     marker = no_comment.split(";", 1)[1].strip()
     py_tuple = (sys.version_info.major, sys.version_info.minor)
     for op in (">=", "<=", "==", "!=", ">", "<"):
-        if f"python_version" in marker and op in marker:
+        if "python_version" in marker and op in marker:
             lhs, rhs = marker.split(op, 1)
             if lhs.strip() == "python_version":
                 ver_str = rhs.strip().strip("'\"")

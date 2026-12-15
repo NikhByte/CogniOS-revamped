@@ -169,15 +169,6 @@ def contiguous_suffix_start_index(epochs: Iterable[Optional[float]], max_gap_sec
     return start_idx
 
 
-def rate_mb_s(current_bytes, last_bytes, elapsed_sec):
-
-    if last_bytes is None or elapsed_sec <= 0:
-        return None
-    # how many bytes have been sent/received since the last check, and convert to MB/s by dividing by 1 MB
-    delta_bytes = current_bytes - last_bytes
-    return (delta_bytes / elapsed_sec) / (1024 * 1024)
-
-
 def _close_sqlite_quiet(conn: sqlite3.Connection) -> None:
     try:
         conn.close()

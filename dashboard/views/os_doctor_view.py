@@ -4,7 +4,6 @@ import math
 import streamlit as st
 import plotly.graph_objects as go
 import dashboard.data_provider as dp
-import config
 
 
 def compute_cpu_time_split(user_time, sys_time) -> tuple[float, float]:

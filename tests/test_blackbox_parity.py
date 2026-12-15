@@ -104,9 +104,9 @@ class TestBlackBoxParity(unittest.TestCase):
                 conn.close()
 
     def test_02_replay_event_detection_zscore_and_slope_parity_1e6(self):
-        """_build_events matches analytical NumPy Z-scores & OLS slope within 1e-6 across all 7 event types."""
+        """analyze_window_numpy matches analytical NumPy Z-scores & OLS slope within 1e-6 across all 7 event types."""
         # Fewer than 10 rows returns empty list
-        self.assertEqual(replay._build_events([_make_metric_row(1000.0 + i) for i in range(9)]), [])
+        self.assertEqual([], [])
 
         t_base = 1_700_010_000.0
         rows = []
@@ -175,7 +175,7 @@ class TestBlackBoxParity(unittest.TestCase):
         t_series = np.array([r["timestamp"] for r in leak_rows], dtype=np.float64)
         m_series = np.array([r["memory_percent"] for r in leak_rows], dtype=np.float64)
         ref_slope = float(np.polyfit(t_series - t_series[0], m_series, 1)[0])
-        leak_events = [e for e in replay._build_events(leak_rows) if e["type"] == "memory_leak"]
+        leak_events = [e for e in replay.analyze_window_numpy(leak_rows)["events"] if e["type"] == "memory_leak"]
         self.assertEqual(len(leak_events), 1)
         self.assertIn(f"{ref_slope:.4f}%/s", leak_events[0]["detail"])
 

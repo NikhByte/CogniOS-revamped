@@ -149,9 +149,6 @@ FEATURE_DOMAIN: dict[str, str] = {
     "tcp_retrans_rate": "network",
 }
 
-NOT_AN_ALERT = {("cpu_frequency_deviation", "high")}
-
-
 def primary_trigger(payload: dict) -> tuple[str, str] | None:
     """Return (feature, direction) of the most important trigger in an alert payload."""
     for item in payload.get("guardrails") or []:

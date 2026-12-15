@@ -24,7 +24,14 @@ import dashboard.data_provider as dp
 import db
 from focusos.kernel import get_rust_kernel, is_rust_kernel_active
 import notifier
-from utils.helpers import format_utc_iso, rate_mb_s
+from utils.helpers import format_utc_iso
+
+
+def rate_mb_s(current_bytes, last_bytes, elapsed_sec):
+    """Expected-value helper: byte counter delta as MB/s."""
+    if last_bytes is None or elapsed_sec <= 0:
+        return None
+    return ((current_bytes - last_bytes) / elapsed_sec) / (1024 * 1024)
 
 
 def _write_proc_sys_fixture(

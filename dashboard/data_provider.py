@@ -7,7 +7,6 @@ import re
 import socket
 import sys
 import time
-from datetime import datetime
 from urllib.parse import urlparse
 import pandas as pd
 import psutil
@@ -75,22 +74,19 @@ except ImportError:
         def replay(conn, *args, **kwargs): return {}
         def build_llm_context(conn, *args, **kwargs): return "BlackBox context unavailable."
 
-from blackbox.nl_query import ask_groq, query_telemetry
+from blackbox.nl_query import ask_groq
 
 from utils.helpers import get_active_network_interface
 HAS_FOCUSOS = True
 
-from collectors import layer1_system as _layer1_system_mod
 from collectors.layer1_system import get_cached_layer1_snapshot
-from collectors.system_cpu import sample_system_cpu, get_cpu_monitor
+from collectors.system_cpu import sample_system_cpu
 from collectors.process_monitor import (
     _format_bytes_human,
     sample_top_processes,
-    get_process_monitor,
 )
 from utils.helpers import contiguous_suffix_start_index, format_local_hms, to_utc_epoch
 
-_ORIG_COLLECT_LAYER1 = _layer1_system_mod.collect_layer1_metrics
 _cached_active_iface = {"name": "eth0", "time": 0.0}
 
 
@@ -170,8 +166,6 @@ def clear_dashboard_caches() -> None:
             st.cache_data.clear()
         except Exception:
             pass
-    _fallback_layer1_cache["time"] = 0.0
-    _fallback_layer1_cache["metrics"] = None
 
 
 
@@ -219,12 +213,6 @@ _last_io_counters = {
 _telemetry_history_buffer = []
 
 # Throttled Layer 1 metrics cache for dashboard-only (daemon offline) reads
-_FALLBACK_LAYER1_TTL_SEC = 3.0
-_fallback_layer1_cache = {
-    "time": 0.0,
-    "fn": None,
-    "metrics": None,
-}
 
 
 # =====================================================================
@@ -294,8 +282,6 @@ def _build_live_system_metrics_from_layer1(metrics: dict, meta: dict) -> dict:
 
 @_ttl_cache(ttl=1.0)
 def _cached_live_system_metrics(db_path: str) -> dict:
-    global _last_io_counters, _telemetry_history_buffer
-
     sim = get_active_simulation()
     if sim:
         return _simulation_feed.live_metrics(sim, psutil.virtual_memory().total, time.time())
@@ -787,40 +773,6 @@ def get_os_doctor_summary_stats():
 # =====================================================================
 
 
-def _get_throttled_fallback_layer1_metrics() -> dict:
-    """Throttles blocking `collect_layer1_metrics()` calls across 1s offline fallback ticks."""
-    from collectors import layer1_system
-    collect_fn = layer1_system.collect_layer1_metrics
-    now = time.monotonic()
-
-    if collect_fn is _ORIG_COLLECT_LAYER1:
-        cached = get_cached_layer1_snapshot(max_age_sec=_FALLBACK_LAYER1_TTL_SEC)
-        if cached is not None:
-            return cached
-        db_l1 = _read_fresh_sqlite_layer1(_resolve_db_path(), max_age_sec=15.0)
-        if db_l1 is not None:
-            return dict(db_l1[0])
-
-    if (
-        _fallback_layer1_cache["metrics"] is not None
-        and _fallback_layer1_cache["fn"] is collect_fn
-        and (now - _fallback_layer1_cache["time"]) < _FALLBACK_LAYER1_TTL_SEC
-    ):
-        return dict(_fallback_layer1_cache["metrics"])
-
-    fresh = collect_fn()
-    _fallback_layer1_cache["time"] = now
-    _fallback_layer1_cache["fn"] = collect_fn
-    _fallback_layer1_cache["metrics"] = dict(fresh) if isinstance(fresh, dict) else fresh
-    return fresh
-
-
-def reset_fallback_layer1_cache() -> None:
-    """Clears the throttled fallback Layer 1 cache (useful in tests)."""
-    _fallback_layer1_cache["time"] = 0.0
-    _fallback_layer1_cache["metrics"] = None
-
-
 @_ttl_cache(ttl=2.0)
 def _cached_focus_overview(db_path: str) -> dict:
     episodes = sqlite_queries.fetch_focus_episodes(db_path, limit=10)
@@ -837,63 +789,6 @@ def _cached_focus_overview(db_path: str) -> dict:
 def get_focus_overview() -> dict:
     """FocusOS state for the dashboard: CALM/STRESSED, recent stress episodes and throttle actions."""
     return _cached_focus_overview(_resolve_db_path())
-
-
-@_ttl_cache(ttl=1.0)
-def _cached_processor_affinity_matrix() -> dict:
-    try:
-        from collectors.cpu_topology import get_topology
-        topo = get_topology()
-        total_cpus = topo.logical_cpus
-        physical_cores = topo.physical_cores
-        is_hybrid = topo.is_hybrid
-        p_cores = topo.p_cores
-        e_cores = topo.e_cores
-        arch_type = topo.architecture_type
-        model_name = topo.model_name
-        raw_available = topo.raw_data_available
-        threads_per_core = topo.threads_per_core
-    except Exception:
-        total_cpus = psutil.cpu_count(logical=True) or 8
-        physical_cores = psutil.cpu_count(logical=False) or total_cpus
-        is_hybrid = False
-        p_cores = list(range(total_cpus))
-        e_cores = []
-        arch_type = "HOMOGENEOUS"
-        model_name = "Host CPU"
-        raw_available = False
-        threads_per_core = 1
-
-    sim = get_active_simulation()
-    if sim:
-        per_core = _simulation_feed.per_core_loads(sim, total_cpus, p_cores)
-    else:
-        monitor = get_cpu_monitor()
-        last_measurement = monitor.get_last_measurement()
-        per_core = last_measurement.get("per_core_percent", [])
-        if not per_core or len(per_core) != total_cpus:
-            fresh = monitor.sample(min_interval_sec=0.05)
-            per_core = fresh.get("per_core_percent", [0.0] * total_cpus)
-
-    return {
-        "p_cores": p_cores,
-        "e_cores": e_cores,
-        "p_active": len(p_cores) if is_hybrid else total_cpus,
-        "e_active": len(e_cores) if is_hybrid else 0,
-        "is_hybrid": is_hybrid,
-        "per_core_load": per_core,
-        "total_cores": total_cpus,
-        "physical_cores": physical_cores,
-        "threads_per_core": threads_per_core,
-        "architecture_type": arch_type,
-        "model_name": model_name,
-        "raw_data_available": raw_available,
-    }
-
-
-def get_processor_affinity_matrix():
-    """Generates core allocation matrix and live utilization for Performance and Efficiency cores."""
-    return _cached_processor_affinity_matrix()
 
 
 # =====================================================================

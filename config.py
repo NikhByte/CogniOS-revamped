@@ -11,7 +11,6 @@ AUTO_REFRESH_MAX = 30
 TELEMETRY_RETENTION_SEC = 86400  # 24-hour rolling retention for layer1_sys and layer2_proc
 TELEMETRY_PRUNE_INTERVAL_SEC = 60  # Run telemetry retention cleanup once every 60 seconds
 
-
 # OS Doctor Config
 # All paths are absolute (built from BASE_DIR) so they do not depend on the
 # folder you run a script from. The daemon writes ONE database file: alerts,
@@ -53,32 +52,16 @@ FOCUS_PROTECT_PATTERNS = [
 ]
 FOCUS_MIN_CPU_PCT = 50.0   # a cgroup must average this CPU% (of one core) to be named a culprit
 
-RULE_CPU_ACTIVE_THRESHOLD = 2.0   # process CPU% to be "relevant"
-RULE_RAM_ACTIVE_THRESHOLD = 150.0  # process RAM RSS in MB to be "relevant"
-RULE_SYSTEM_CPU_CONTENTION = 35.0  # system CPU% before optimization triggers
-RULE_ATTRIBUTION_THRESHOLD = 0.40  # workload must own >=40% of active CPU
-RULE_PERSISTENCE_COUNT = 3     # consecutive cycles before CONFIRMED
-RULE_COOLDOWN_SEC = 45    # seconds between policy changes
-RULE_HISTORY_LEN = 8     # rolling history window size
-RULE_MIN_EVIDENCE_SCORE = 1.5   # minimum combined evidence before considering
-RULE_IDLE_CPU_THRESHOLD = 10.0  # system CPU% below which = IDLE
-RULE_SCORE_WEIGHT_CPU = 0.55  # weight for CPU attribution in final score
-RULE_SCORE_WEIGHT_RAM = 0.20  # weight for RAM attribution
-RULE_SCORE_WEIGHT_EVIDENCE = 0.15  # weight for process evidence count
-RULE_SCORE_WEIGHT_PERSISTENCE = 0.10  # weight for temporal persistence
-
 # Blackbox config
 
 DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 _DEPRECATED_GROQ_MODELS = frozenset({"qwen/qwen3.8-27b"})
-
 
 def _normalize_groq_model(model_value) -> str:
     cleaned = str(model_value or "").strip()
     if not cleaned or cleaned in _DEPRECATED_GROQ_MODELS:
         return DEFAULT_GROQ_MODEL
     return cleaned
-
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_MODEL = _normalize_groq_model(os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL))
@@ -99,16 +82,14 @@ BLACKBOX_ZOMBIE_LIMIT  = 10   # limit for zombie processes
 BLACKBOX_TEMP_CRITICAL = 85.0 # critical temperature threshold
 BLACKBOX_SWAP_CRITICAL = 80.0 # critical swap usage threshold
 
-TRAINING_DATA_PATH = os.path.join(BASE_DIR, "blackbox", "training_vectors.jsonl")
 ANOMALY_CHECK_INTERVAL_SEC = 5    # OS Doctor check cadence (one baseline sample per check)
-ANOMALY_WARMUP_POLL_SEC = 10      # Faster poll cadence while OS Doctor is warming up
 OS_DOCTOR_L1_WINDOW = 30          # ~30s contiguous L1 rows required to leave cold start
 OS_DOCTOR_L2_WINDOW = 6           # ~30s contiguous L2 (5s) rows required to leave cold start
 
 # User-editable configuration overrides from dashboard UI
 CONFIG_OVERRIDES_PATH = os.path.join(BASE_DIR, "config_overrides.json")
 
-_ANCHORED_PATH_KEYS = ("BLACKBOX_DB_PATH", "TRAINING_DATA_PATH", "DB_PATH", "OS_DOCTOR_DB_PATH", "ALERTS_DB_PATH")
+_ANCHORED_PATH_KEYS = ("BLACKBOX_DB_PATH", "DB_PATH", "OS_DOCTOR_DB_PATH", "ALERTS_DB_PATH")
 
 def _normalize_override_value(key: str, val):
     if key in _ANCHORED_PATH_KEYS and isinstance(val, str) and val and not os.path.isabs(val):
@@ -116,7 +97,6 @@ def _normalize_override_value(key: str, val):
     return val
 
 _LAST_OVERRIDES_MTIME: float | None = None
-
 
 def _invalidate_dashboard_caches() -> None:
     import sys
@@ -127,7 +107,6 @@ def _invalidate_dashboard_caches() -> None:
             dp_mod.clear_dashboard_caches()
         except Exception:
             pass
-
 
 def _apply_override_mapping(overrides: dict) -> dict:
     """Normalize override entries, update module globals, sync env vars, and clear caches."""
@@ -156,7 +135,6 @@ def _apply_override_mapping(overrides: dict) -> dict:
     _invalidate_dashboard_caches()
     return normalized
 
-
 def load_config_overrides():
     global _LAST_OVERRIDES_MTIME
     if os.path.exists(CONFIG_OVERRIDES_PATH):
@@ -170,7 +148,6 @@ def load_config_overrides():
         except Exception:
             pass
 
-
 def reload_config_overrides_if_changed() -> bool:
     """Reload config_overrides.json if modified since last load."""
     try:
@@ -183,7 +160,6 @@ def reload_config_overrides_if_changed() -> bool:
     except Exception:
         pass
     return False
-
 
 def save_config_overrides(updates: dict):
     """Saves user config changes from UI to config_overrides.json and updates current module globals."""
@@ -213,5 +189,4 @@ def save_config_overrides(updates: dict):
 
 # Load overrides on initial module import
 load_config_overrides()
-
 

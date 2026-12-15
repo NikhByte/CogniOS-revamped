@@ -142,16 +142,12 @@ class TestCodeHealth(unittest.TestCase):
         )
 
         import db
-        from os_doctor import featuring, llm_layer
+        from os_doctor import llm_layer
 
         self.assertFalse(hasattr(db, "init_db"), "Dead db.init_db helper must be removed.")
         self.assertFalse(
             hasattr(db, "insert_process_snapshot"),
             "Dead db.insert_process_snapshot helper must be removed.",
-        )
-        self.assertTrue(
-            hasattr(featuring, "_has_warmed_up_session"),
-            "os_doctor.featuring must expose shared _has_warmed_up_session helper.",
         )
 
         self.assertTrue(hasattr(llm_layer, "init_diagnoses_table"))
@@ -426,7 +422,6 @@ print(json.dumps({"sqlite_calls": sqlite_calls, "heavy_after_daemon": heavy_afte
         self.assertLessEqual(len(dp_src.splitlines()), 1400)
         self.assertNotIn("_sim_key", inspect.signature(dp._cached_live_system_metrics).parameters)
         self.assertNotIn("_sim_key", inspect.signature(dp._cached_telemetry_history).parameters)
-        self.assertNotIn("_sim_key", inspect.signature(dp._cached_processor_affinity_matrix).parameters)
 
         markdown = "### Executive Summary\n- **CPU** remained stable"
         self.assertEqual(dp.format_ai_response_to_html(markdown), ui_helpers.format_ai_response_to_html(markdown))

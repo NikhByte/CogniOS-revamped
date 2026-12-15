@@ -1,14 +1,12 @@
-import os
 import json
 import math
 import time
 import hashlib
 import sqlite3
 import threading
-from typing import Any, Dict, Optional
+from typing import Dict, Optional
 
 from os_doctor.alerts_db import create_connection, ensure_wal_mode, import_legacy_alerts, init_alerts_db
-from os_doctor.featuring import ML_FEATURES
 from os_doctor.explain import explain
 import config
 from config import ALERTS_DB_PATH, ALERTS_TABLE_NAME
@@ -17,12 +15,7 @@ from utils.llm_client import LLMConfig, generate_text
 from dotenv import load_dotenv
 load_dotenv()
 
-try:
-    from notifier import notify, notify_critical
-except ImportError:
-    import sys
-    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from notifier import notify, notify_critical
+from notifier import notify_critical
 
 # ---------------------------------------------------------------------------
 # Config

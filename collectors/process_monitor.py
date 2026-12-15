@@ -162,7 +162,6 @@ class ProcessSnapshotPublisher:
         self._latest_mono: float = 0.0
         self._tick_seq: int = 0
         self._delta_tick_count: int = 0
-        self._has_primed: bool = False
         self._thread: Optional[threading.Thread] = None
         self._stop_event: Optional[threading.Event] = None
         self._total_system_ram: int = 1
@@ -197,7 +196,6 @@ class ProcessSnapshotPublisher:
             self._latest_mono = 0.0
             self._tick_seq = 0
             self._delta_tick_count = 0
-            self._has_primed = False
 
     def is_running(self) -> bool:
         with self._lock:
@@ -250,7 +248,6 @@ class ProcessSnapshotPublisher:
                 self._latest_snapshot = None
                 self._tick_seq = 0
                 self._delta_tick_count = 0
-                self._has_primed = False
 
             # Synchronous baseline tick at t=0 so consumers have immediate Layer 1 counts
             start_mono = time.monotonic()
@@ -310,8 +307,6 @@ class ProcessSnapshotPublisher:
         """
         import psutil
 
-        wall_now = time.time()
-
         with self._cond:
             if self._total_system_ram <= 1:
                 try:
@@ -328,7 +323,6 @@ class ProcessSnapshotPublisher:
             self._using_rust_backend = True
             self._tick_seq = int(snapshot["tick_seq"])
             self._delta_tick_count = int(snapshot["delta_tick_count"])
-            self._has_primed = True
             self._latest_snapshot = snapshot
             self._latest_mono = float(snapshot["monotonic"])
             self._cond.notify_all()

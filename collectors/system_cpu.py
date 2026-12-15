@@ -8,7 +8,7 @@ import os
 import time
 import threading
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Tuple, NamedTuple
+from typing import List, Optional, Tuple, NamedTuple
 
 
 class CpuReading(NamedTuple):
@@ -229,17 +229,6 @@ class SystemCpuMonitor:
             self._last_result = result
             return result
 
-    def get_last_measurement(self) -> dict:
-        """Returns the most recent measurement without taking a new sample."""
-        with self._lock:
-            if self._last_result is not None:
-                # Check if stale
-                stale = (time.time() - self._last_result.get("epoch_time", 0)) > self._stale_threshold
-                res = dict(self._last_result)
-                res["is_stale"] = stale
-                return res
-        return self.sample()
-
     def _fallback_result(self, timestamp: str, is_valid: bool = False) -> dict:
         import multiprocessing
         cores = multiprocessing.cpu_count() or 1
@@ -262,11 +251,6 @@ class SystemCpuMonitor:
 
 # Module singleton
 _GLOBAL_MONITOR = SystemCpuMonitor()
-
-
-def get_cpu_monitor() -> SystemCpuMonitor:
-    """Returns the singleton SystemCpuMonitor instance."""
-    return _GLOBAL_MONITOR
 
 
 def sample_system_cpu(min_interval_sec: float = 0.05) -> dict:

@@ -69,23 +69,16 @@ def _make_base_row(ts: float, **overrides) -> dict:
 class TestBlackBoxNumpyTTLUnification(unittest.TestCase):
     def setUp(self):
         dp.clear_dashboard_caches()
-        dp.reset_fallback_layer1_cache()
 
     def tearDown(self):
         dp.clear_dashboard_caches()
-        dp.reset_fallback_layer1_cache()
 
     def test_01_anchored_paths_and_external_cwd_zero_stray_dbs(self):
         """Requirement 1 & AC 2: Anchored paths resolve identically outside /app with zero stray DBs."""
         self.assertTrue(os.path.isabs(config.BLACKBOX_DB_PATH))
-        self.assertTrue(os.path.isabs(config.TRAINING_DATA_PATH))
         self.assertEqual(
             os.path.normpath(config.BLACKBOX_DB_PATH),
             os.path.normpath(os.path.join(config.BASE_DIR, "cognios_telemetry.db")),
-        )
-        self.assertEqual(
-            os.path.normpath(config.TRAINING_DATA_PATH),
-            os.path.normpath(os.path.join(config.BASE_DIR, "blackbox", "training_vectors.jsonl")),
         )
 
         with tempfile.TemporaryDirectory() as db_dir, tempfile.TemporaryDirectory() as ext_cwd:
@@ -206,7 +199,7 @@ class TestBlackBoxNumpyTTLUnification(unittest.TestCase):
             transient_rows[i]["zombie_processes"] = 25
             transient_rows[i]["total_processes"] = 300
             transient_rows[i]["avg_temp"] = 92.0
-        self.assertEqual(bb_replay._build_events(transient_rows), [])
+        self.assertEqual(bb_replay.analyze_window_numpy(transient_rows)["events"], [])
 
         # Part B: Sustained 45-second spikes across detectors produce aligned chain counts
         sustained_rows = [_make_base_row(start_ts + i) for i in range(1800)]
@@ -547,7 +540,6 @@ class TestBlackBoxNumpyTTLUnification(unittest.TestCase):
                 prof_focus_tick.enable()
                 for _ in range(20):
                     dp.get_focus_overview()
-                    dp.get_processor_affinity_matrix()
                 prof_focus_tick.disable()
                 avg_focus_tick_ms = ((time.perf_counter() - t2) * 1000.0) / 20.0
 
