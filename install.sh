@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # CogniOS installer. Run as your own user (no root needed):
 #   ./install.sh                 set up .venv, build the Rust kernel, install and start the user service
+#   ./install.sh --ai            same, plus the optional AI packages (groq, google-genai)
 #   ./install.sh --uninstall     stop and remove the service and undo any CPU throttling
 #   ./install.sh --uninstall --purge   also delete the local databases and state
 set -euo pipefail
@@ -14,11 +15,13 @@ die() { printf 'CogniOS error: %s\n' "$*" >&2; exit 1; }
 
 MODE=install
 PURGE=false
+WITH_AI=false
 for arg in "$@"; do
     case "$arg" in
         --uninstall) MODE=uninstall ;;
         --purge) PURGE=true ;;
-        *) die "Usage: install.sh [--uninstall [--purge]]" ;;
+        --ai) WITH_AI=true ;;
+        *) die "Usage: install.sh [--ai] | --uninstall [--purge]" ;;
     esac
 done
 [[ "$PURGE" == false || "$MODE" == uninstall ]] || die "--purge only works together with --uninstall."
@@ -64,7 +67,9 @@ command -v cargo >/dev/null 2>&1 && command -v rustc >/dev/null 2>&1 ||
 if command -v uv >/dev/null 2>&1; then
     # Same locked versions as CI (uv.lock).
     say "Installing Python dependencies from uv.lock..."
-    (cd "$REPO_DIR" && uv sync --frozen --quiet) || die "uv sync --frozen failed."
+    UV_EXTRAS=()
+    [[ "$WITH_AI" == true ]] && UV_EXTRAS=(--extra ai)
+    (cd "$REPO_DIR" && uv sync --frozen --quiet "${UV_EXTRAS[@]}") || die "uv sync --frozen failed."
     uv pip install --quiet --python "$VENV_PYTHON" 'maturin>=1.7,<2' || die "Could not install maturin."
 else
     warn "uv not found; installing with pip (versions are not locked). Install uv for the tested versions: https://docs.astral.sh/uv/"
@@ -75,6 +80,9 @@ else
     say "Installing Python dependencies..."
     "$VENV_PYTHON" -m pip install --quiet --upgrade pip
     "$VENV_PYTHON" -m pip install --quiet -r "$REPO_DIR/requirements.txt" 'maturin>=1.7,<2'
+    if [[ "$WITH_AI" == true ]]; then
+        "$VENV_PYTHON" -m pip install --quiet 'groq>=1.6.0' 'google-genai>=2.16.0'
+    fi
 fi
 
 say "Building the Rust kernel (first build takes a few minutes)..."

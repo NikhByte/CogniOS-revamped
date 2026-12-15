@@ -12,8 +12,9 @@ CogniOS watches your Linux machine, spots when something is slowing it down, exp
 ## What it does
 
 - **Telemetry**: samples CPU, memory, disk, network, Pressure Stall Information from `/proc/pressure`, vmstat and the busiest processes every second into one SQLite database (WAL).
-- **OS Doctor**: PSI rules plus a baseline learned on your machine flag unusual behaviour and name the worst offender. Optional Groq explanations when a key is set; a rule-based fallback otherwise.
-- **BlackBox**: keeps the last 30 minutes of telemetry and shows what moved before a freeze, power loss or out-of-memory event.
+- **OS Doctor**: PSI rules plus a baseline learned on your machine flag unusual behaviour and name the worst offender. Optional AI explanations (Groq or Gemini) when installed with `--ai` and a key is set; a rule-based fallback otherwise.
+- **BlackBox**: keeps the last 30 minutes of telemetry and shows what moved before a freeze, power loss or out-of-memory event. With AI installed you can also ask it questions in plain English.
+- **Notifications**: desktop pop-ups (`notify-send`) for critical alerts.
 - **FocusOS**: when CPU pressure stays high, lowers the CPU and IO weight of busy background apps through systemd user cgroups, and restores them when pressure drops. Apps matching the protected list are never touched. No `nice` changes and no root.
 
 See `STATUS.md` for current state and open work.
@@ -40,6 +41,7 @@ See `STATUS.md` for current state and open work.
 git clone https://github.com/NikhByte/CogniOS-revamped.git
 cd CogniOS-revamped
 ./install.sh                  # builds the venv and Rust kernel, installs a user systemd service
+./install.sh --ai             # same, plus the optional AI packages
 ./start.sh                    # opens the dashboard at http://127.0.0.1:8501
 ./install.sh --uninstall      # add --purge to remove data
 ```
@@ -55,7 +57,7 @@ VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --locked --release \
 ./start.sh                                # dashboard
 ```
 
-Optional AI explanations: put `GROQ_API_KEY=...` in `.env`.
+Optional AI explanations: install with `./install.sh --ai` (or `pip install groq google-genai`), then put `GROQ_API_KEY=...` (or `GEMINI_API_KEY=...`) in `.env`.
 
 ## Running Tests
 
