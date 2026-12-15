@@ -15,6 +15,7 @@ cd CogniOS-revamped
 ./install.sh            # user service, no sudo
 ./install.sh --ai       # also install the optional AI packages
 ./install.sh --gnome-extension   # also protect the focused window (GNOME, log in again once)
+./install.sh --check    # can FocusOS act here? (throttles and restores a test unit)
 ./install.sh --uninstall [--purge]
 ```
 Dashboard: `./start.sh` (http://127.0.0.1:8501).
