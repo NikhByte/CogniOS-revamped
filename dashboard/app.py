@@ -50,8 +50,8 @@ def render_config_dialog():
             win_opts = [900, 1800, 3600]
             win_idx = win_opts.index(cur_win) if cur_win in win_opts else 1
             window_sec = st.selectbox("Rolling Buffer Duration", options=win_opts, index=win_idx, format_func=lambda x: f"{x // 60} Minutes")
-            cur_ref = getattr(config, "AUTO_REFRESH", 2)
-            ref_opts = [1, 2, 5, 10]
+            cur_ref = getattr(config, "AUTO_REFRESH", 5)
+            ref_opts = [2, 5, 10, 30]
             ref_idx = ref_opts.index(cur_ref) if cur_ref in ref_opts else 1
             refresh_rate = st.selectbox("Dashboard Auto-Refresh Rate", options=ref_opts, index=ref_idx, format_func=lambda x: f"{x} Seconds")
 
