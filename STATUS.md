@@ -4,6 +4,8 @@
 - Collects system and per-process telemetry once a second (CPU, memory, disk, network, PSI, vmstat).
 - OS Doctor flags trouble with PSI rules and a baseline learned on this machine, and explains the worst offender.
 - BlackBox keeps the last 30 minutes and shows what happened before a freeze or crash.
+- Desktop notifications (`notify-send`) for critical alerts.
+- Optional AI (install with `./install.sh --ai`, then set `GROQ_API_KEY` or `GEMINI_API_KEY` in `.env`): plain-English OS Doctor explanations and BlackBox questions. Without it everything works offline with rule-based text.
 - FocusOS watches CPU pressure (PSI). When the machine is stressed it lowers the systemd user-cgroup CPU and IO weight of busy background apps, and restores them when pressure drops, the daemon stops or it restarts after a crash.
 
 ## Install
@@ -11,6 +13,7 @@
 git clone https://github.com/NikhByte/CogniOS-revamped.git
 cd CogniOS-revamped
 ./install.sh            # user service, no sudo
+./install.sh --ai       # also install the optional AI packages
 ./install.sh --uninstall [--purge]
 ```
 Dashboard: `./start.sh` (http://127.0.0.1:8501).

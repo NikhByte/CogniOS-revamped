@@ -54,6 +54,14 @@ class TestSharedLLMClient(unittest.TestCase):
         self.assertEqual(result, "offline")
         urlopen.assert_not_called()
 
+    def test_missing_optional_sdk_falls_back_without_retrying(self):
+        config = LLMConfig(provider_order=("groq", "gemini"), groq_api_key="gsk_test", gemini_api_key="gem_test")
+        with patch("utils.llm_client.time.sleep") as sleeper, \
+                patch("utils.llm_client.importlib.import_module", side_effect=ImportError("not installed")) as importer:
+            self.assertEqual(generate_text("hello", config=config, offline_fallback="offline"), "offline")
+        self.assertEqual(importer.call_count, 2)  # one try per provider
+        sleeper.assert_not_called()
+
     def test_groq_is_selected_first_and_returns_clean_text(self):
         completion = types.SimpleNamespace(
             choices=[types.SimpleNamespace(message=types.SimpleNamespace(content="  answer  "))]

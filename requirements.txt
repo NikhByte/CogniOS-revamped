@@ -5,12 +5,10 @@ psutil>=7.0.0
 numpy>=1.26.0
 pandas>=2.2.0
 
-# Optional AI explanations
-google-genai>=2.16.0
-groq>=1.6.0
-requests>=2.31.0
 python-dotenv>=1.0.0
 
 # Visualization & Dashboard
 streamlit>=1.35.0
 plotly>=5.20.0
+
+# Optional AI explanations are not listed here; ./install.sh --ai adds groq and google-genai.
