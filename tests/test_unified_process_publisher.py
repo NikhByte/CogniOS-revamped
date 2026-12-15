@@ -6,7 +6,7 @@ Verification suite for unified 1 Hz Python process polling (ProcessSnapshotPubli
   3. (pid, create_time) PID reuse CPU baseline and rolling 5-tick window reset tests
   4. Layer 1 single-pass merge, self-noise exclusion parity, and schema preservation
   5. Concurrent daemon threads: ~5 /proc sweeps per 5s and 95%-105% cpu_peak on a 1-core burner (no 2x aliasing)
-  6. FocusOS run_rule_engine_loop 2.0s (+/- 0.3s) evaluation cadence and cpu_percent / memory_rss_mb attribution
+  6. FocusOS run_focus_loop 2.0s (+/- 0.3s) evaluation cadence and cpu_percent / memory_rss_mb attribution
   7. Dashboard fresh SQLite telemetry read before offline ProcessMonitor fallback
 """
 
@@ -40,7 +40,6 @@ from collectors.process_monitor import (
 )
 import dashboard.data_provider as dp
 import db
-from focusos import attribution as focusos_attribution
 import notifier
 
 

@@ -311,32 +311,35 @@ def fetch_os_doctor_calibration_status(os_doctor_db_path: str) -> dict:
     return info
 
 
-def fetch_latest_workload_event_row(telem_db_path: str) -> dict | None:
-    """Return latest `workload_events` row dict from telemetry DB, or None."""
-    if not telem_db_path or not os.path.exists(telem_db_path):
-        return None
-    try:
-        with open_ro_sqlite(telem_db_path, timeout=2.0, row_factory=sqlite3.Row) as conn:
-            row = conn.execute("SELECT * FROM workload_events ORDER BY rowid DESC LIMIT 1").fetchone()
-            return dict(row) if row else None
-    except Exception as e:
-        print(f"[get_latest_focusos_state] error: {e}")
-        return None
-
-
-def fetch_focusos_events_df(db_path: str) -> pd.DataFrame | None:
-    """Return latest 20 `optimization_events` rows as DataFrame, or None."""
+def fetch_focus_episodes(db_path: str, limit: int = 10) -> list[dict]:
+    """Latest FocusOS stress episodes, newest first."""
     if not db_path or not os.path.exists(db_path):
-        return None
+        return []
     try:
-        with open_ro_sqlite(db_path, timeout=2.0) as conn:
-            return pd.read_sql(
-                "SELECT timestamp, pid, process_name, workload, action, old_value, new_value, reason, success "
-                "FROM optimization_events ORDER BY rowid DESC LIMIT 20",
-                conn,
-            )
+        with open_ro_sqlite(db_path, timeout=2.0, row_factory=sqlite3.Row) as conn:
+            rows = conn.execute(
+                "SELECT id, start_ts, end_ts, peak_psi, culprits_json FROM focus_episodes ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        return [dict(r) for r in rows]
     except Exception:
-        return None
+        return []
+
+
+def fetch_focus_actions(db_path: str, limit: int = 20) -> list[dict]:
+    """Latest FocusOS throttle/restore actions, newest first."""
+    if not db_path or not os.path.exists(db_path):
+        return []
+    try:
+        with open_ro_sqlite(db_path, timeout=2.0, row_factory=sqlite3.Row) as conn:
+            rows = conn.execute(
+                "SELECT timestamp, unit, action, weight_before, weight_after, psi_at_action, psi_after_30s, reason "
+                "FROM focus_actions ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+    except Exception:
+        return []
 
 
 def fetch_blackbox_buffer_stats(bb_db_path: str, window_sec: float = 1800.0) -> tuple[int, float | None, float | None] | None:

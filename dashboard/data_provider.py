@@ -77,11 +77,8 @@ except ImportError:
 
 from blackbox.nl_query import ask_groq, query_telemetry
 
-try:
-    from focusos.optimisation import get_cores, get_active_network_interface
-    HAS_FOCUSOS = True
-except Exception:
-    HAS_FOCUSOS = False
+from utils.helpers import get_active_network_interface
+HAS_FOCUSOS = True
 
 from collectors import layer1_system as _layer1_system_mod
 from collectors.layer1_system import get_cached_layer1_snapshot
@@ -221,8 +218,7 @@ _last_io_counters = {
 
 _telemetry_history_buffer = []
 
-# Persistent FocusOS fallback WorkloadStateManager & throttled Layer 1 metrics cache
-_fallback_state_manager = None
+# Throttled Layer 1 metrics cache for dashboard-only (daemon offline) reads
 _FALLBACK_LAYER1_TTL_SEC = 3.0
 _fallback_layer1_cache = {
     "time": 0.0,
@@ -819,106 +815,28 @@ def _get_throttled_fallback_layer1_metrics() -> dict:
     return fresh
 
 
-def reset_fallback_focusos_state() -> None:
-    """Resets the persistent fallback WorkloadStateManager (useful in tests)."""
-    global _fallback_state_manager
-    _fallback_state_manager = None
+def reset_fallback_layer1_cache() -> None:
+    """Clears the throttled fallback Layer 1 cache (useful in tests)."""
     _fallback_layer1_cache["time"] = 0.0
     _fallback_layer1_cache["metrics"] = None
 
 
-def get_latest_focusos_state():
-    """Fetches the most recent deterministic workload state snapshot from SQLite workload_events."""
-    global _fallback_state_manager
+@_ttl_cache(ttl=2.0)
+def _cached_focus_overview(db_path: str) -> dict:
+    episodes = sqlite_queries.fetch_focus_episodes(db_path, limit=10)
+    actions = sqlite_queries.fetch_focus_actions(db_path, limit=20)
+    open_episode = next((e for e in episodes if e.get("end_ts") is None), None)
+    for episode in episodes:
+        try:
+            episode["culprits"] = json.loads(episode.get("culprits_json") or "[]")
+        except Exception:
+            episode["culprits"] = []
+    return {"stressed": open_episode is not None, "episodes": episodes, "actions": actions}
 
-    sim = get_active_simulation()
-    if sim:
-        return _simulation_feed.focusos_state(sim)
 
-    telem_db_path = _resolve_db_path()
-    row_dict = sqlite_queries.fetch_latest_workload_event_row(telem_db_path)
-    if row_dict:
-        ts = row_dict.get("timestamp")
-        ts_epoch = to_utc_epoch(ts)
-        is_fresh = ts_epoch is not None and (time.time() - ts_epoch) <= 15.0
-
-        if is_fresh:
-            ev_raw = row_dict.get("evidence_json")
-            try:
-                evidence = json.loads(ev_raw) if ev_raw else []
-            except Exception:
-                evidence = []
-            return {
-                "workload": row_dict.get("workload", "IDLE"),
-                "state": row_dict.get("state", "OBSERVING"),
-                "cpu_attribution": float(row_dict.get("cpu_attribution") or 0.0),
-                "ram_attribution": float(row_dict.get("ram_attribution") or 0.0),
-                "score": float(row_dict.get("workload_score") or 0.0),
-                "system_cpu": float(row_dict.get("system_cpu") or 0.0),
-                "system_memory": float(row_dict.get("system_memory") or 0.0),
-                "top_process": row_dict.get("top_process", "system"),
-                "evidence": evidence,
-                "consecutive_cycles": int(row_dict.get("persistence") or 0),
-            }
-
-    # If no recent row in DB, evaluate live telemetry on the fly (Daemon offline mode)
-    try:
-        from focusos.rules.rule_engine import evaluate
-        from focusos.state_manager import WorkloadStateManager
-
-        if _fallback_state_manager is None:
-            _fallback_state_manager = WorkloadStateManager()
-
-        sys_metrics = _get_throttled_fallback_layer1_metrics()
-
-        sys_metrics_norm = dict(sys_metrics)
-        mem_bytes = sys_metrics_norm.get("memory_used", 0)
-        sys_metrics_norm["memory_used"] = float(mem_bytes) / (1024 * 1024) if mem_bytes > 1024 else float(mem_bytes)
-
-        active_processes = get_top_processes_list(20)
-        if active_processes:
-            for p in active_processes:
-                p["cpu_percent"] = p.get("cpu", 0.0)
-                p["memory_rss_mb"] = p.get("rss_mb", 0.0)
-
-        scores = evaluate(
-            active_processes,
-            sys_metrics_norm,
-            persistence_ratios=_fallback_state_manager.get_persistence_ratios(),
-        )
-        state = _fallback_state_manager.update(scores, sys_metrics_norm)
-
-        return {
-            "workload": state["workload"],
-            "state": state["state"],
-            "cpu_attribution": state["cpu_attribution"],
-            "ram_attribution": state["ram_attribution"],
-            "score": state["score"],
-            "system_cpu": sys_metrics.get("cpu_usage_percent", 0.0),
-            "system_memory": sys_metrics_norm.get("memory_used", 0.0),
-            "top_process": state["top_process"],
-            "evidence": state["evidence"],
-            "consecutive_cycles": state["consecutive_cycles"],
-        }
-    except Exception as e:
-        print(f"[get_latest_focusos_state] fallback live evaluation error: {e}")
-
-    live_cpu = psutil.cpu_percent(interval=None) or 0.0
-    live_mem_mb = psutil.virtual_memory().used / (1024 * 1024)
-    top_p = "system"
-
-    return {
-        "workload": "IDLE",
-        "state": "OBSERVING",
-        "cpu_attribution": 0.0,
-        "ram_attribution": 0.0,
-        "score": 0.0,
-        "system_cpu": float(live_cpu),
-        "system_memory": float(live_mem_mb),
-        "top_process": top_p,
-        "evidence": [{"signal": "Host operating at baseline telemetry"}],
-        "consecutive_cycles": 1,
-    }
+def get_focus_overview() -> dict:
+    """FocusOS state for the dashboard: CALM/STRESSED, recent stress episodes and throttle actions."""
+    return _cached_focus_overview(_resolve_db_path())
 
 
 @_ttl_cache(ttl=1.0)
@@ -976,48 +894,6 @@ def _cached_processor_affinity_matrix() -> dict:
 def get_processor_affinity_matrix():
     """Generates core allocation matrix and live utilization for Performance and Efficiency cores."""
     return _cached_processor_affinity_matrix()
-
-
-@_ttl_cache(ttl=1.0)
-def _cached_focusos_events(db_path: str) -> list[dict]:
-    df = sqlite_queries.fetch_focusos_events_df(db_path)
-    if df is not None and not df.empty:
-        events = []
-        for _, r in df.iterrows():
-            ts = _parse_timestamp(r["timestamp"])
-            p_name = r["process_name"] or "System"
-            pid = r["pid"]
-            act = r["action"]
-            old_v = r["old_value"]
-            new_v = r["new_value"]
-            reason = r["reason"]
-            workload = str(r.get("workload") or "SYSTEM").upper()
-            success = bool(int(r["success"])) if pd.notna(r.get("success")) else True
-
-            msg = f"{p_name} (PID {pid}): {act} [{old_v} -> {new_v}] — {reason}"
-            evt_type = "PRIO" if "nice" in str(act).lower() else ("RESTORE" if "restore" in str(act).lower() else "SCHED")
-
-            events.append({
-                "time": ts,
-                "type": evt_type,
-                "pid": pid,
-                "process_name": p_name,
-                "workload": workload,
-                "action": str(act or ""),
-                "old_value": str(old_v or ""),
-                "new_value": str(new_v or ""),
-                "reason": str(reason or ""),
-                "success": success,
-                "message": msg
-            })
-        return events
-
-    return []
-
-
-def get_focusos_events():
-    """Returns optimization actions log dynamically from optimization_events table."""
-    return _cached_focusos_events(_resolve_db_path())
 
 
 # =====================================================================

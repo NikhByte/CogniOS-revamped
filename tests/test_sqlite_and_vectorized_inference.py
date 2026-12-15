@@ -31,8 +31,6 @@ from config import (
     TELEMETRY_RETENTION_SEC,
 )
 import db
-from focusos.kernel import force_python_fallback
-from focusos.rules import process_vocab
 from os_doctor import alerts_db, featuring, llm_layer
 from os_doctor.featuring import (
     ML_FEATURES,
@@ -283,23 +281,6 @@ class TestOSDoctorFeaturingAndParity(unittest.TestCase):
 class TestFocusOSVectorizationAndParity(unittest.TestCase):
     """Requirements 6, 7, 8, 9 & Acceptance Criteria 2: Feature extraction, regexes, Booster.inplace_predict."""
 
-
-    def test_08_process_vocab_expected_buckets(self):
-        expected = {
-            "gcc": "COMPILATION", "/usr/bin/clang++": "COMPILATION",
-            "google-chrome-stable": "BROWSING", "ffmpeg": "MEDIA_PROCESSING",
-            "systemd": None, "kworker/u16:2": None, "unknown_service": None, "": None,
-        }
-        for name, bucket in expected.items():
-            self.assertEqual(process_vocab.match_process_to_bucket(name), bucket, name)
-        self.assertTrue(process_vocab.is_protected_process("systemd"))
-        self.assertTrue(process_vocab.is_protected_process("kworker/0:1"))
-        self.assertFalse(process_vocab.is_protected_process("google-chrome"))
-
-
-
-class TestDaemonShutdownAndOverheadBenchmark(unittest.TestCase):
-    """Requirements 10, 11, 12 & Acceptance Criteria 4, 5 & Guardrail 4."""
 
     def test_10_flag_anomaly_default_interval_and_daemon_t4_shutdown_under_2s(self):
         from os_doctor import detector
