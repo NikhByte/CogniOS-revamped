@@ -1,5 +1,5 @@
-"""Deterministic parity, lifecycle, TTL caching, and cProfile benchmark tests
-for unified NumPy BlackBox baselines, FocusOS fallback persistence, and OS Doctor fixes.
+"""BlackBox timeline tests (baselines, drift, spikes, crash gaps) and dashboard
+TTL caching checks.
 """
 
 import cProfile

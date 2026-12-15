@@ -28,9 +28,9 @@ jobs:
 
       - name: Verify pruned dependencies are absent
         run: |
-          .venv/bin/python -c "import importlib.util; assert all(importlib.util.find_spec(m) is None for m in ('sqlalchemy', 'matplotlib', 'seaborn', 'umap'))"
+          .venv/bin/python -c "import importlib.util; assert all(importlib.util.find_spec(m) is None for m in ('sqlalchemy', 'matplotlib', 'seaborn', 'umap', 'sklearn', 'scipy', 'xgboost', 'PySide6'))"
 
-      - name: Run full code health, parity, and Rust integration suite
+      - name: Run the test suite
         run: |
           .venv/bin/pytest -v
 

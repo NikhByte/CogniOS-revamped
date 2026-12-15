@@ -236,7 +236,8 @@ class TestOSDoctorBaselines(unittest.TestCase):
 
             with patch.object(config, "ALERTS_DB_PATH", temp_alerts), \
                  patch.object(config, "DB_PATH", temp_telem), \
-                 patch.object(config, "OS_DOCTOR_DB_PATH", temp_osd):
+                 patch.object(config, "OS_DOCTOR_DB_PATH", temp_osd), \
+                 patch.object(config, "OS_DOCTOR_BASELINE_PATH", os.path.join(tmpdir, "missing_baseline.json")):
                 dp.clear_dashboard_caches()
                 warmup_info = dp.get_os_doctor_anomaly_score()
                 self.assertEqual(warmup_info["score"], 0)

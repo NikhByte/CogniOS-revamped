@@ -1,10 +1,6 @@
-"""
-Isolated parity and regression test suite for BlackBox:
-  - `blackbox/recorder.py` (WAL mode, 19-metric persistence, inclusive window fetch,
-    rolling 30-minute pruning, and offline heartbeat anchor protection)
-  - `blackbox/replay.py` (1e-6 baseline Z-score & polyfit slope parity, all 7 anomaly
-    event types, 30s chain deduplication, 25-event severity truncation, `replay()`,
-    and `build_llm_context()`)
+"""BlackBox recorder and replay tests: window reads from layer1_sys, z-score and
+slope event detection against expected values, chain deduplication and truncation,
+`replay()` and `build_llm_context()`.
 """
 
 from __future__ import annotations
