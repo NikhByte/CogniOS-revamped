@@ -1,26 +1,18 @@
 """Parity, regression, rolling IQR, kernel guardrail, and contract tests for OS Doctor."""
 from datetime import datetime, timedelta, timezone
-import io
 import json
 import os
-import sqlite3
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-import warnings
 
 import numpy as np
-import pandas as pd
 
 import config
 import db
 from os_doctor import alerts_db, llm_layer, explain as explain_mod
 from os_doctor.featuring import (
-    CONTINUOUS_LINUX_FEATURES,
     ML_FEATURES,
-    PROC_ML_FEATURES,
-    ZERO_AT_REST_FEATURES,
 )
 
 

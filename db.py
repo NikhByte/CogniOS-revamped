@@ -261,11 +261,6 @@ def _prune_layer1_records(
     )
 
 
-def prune_layer1_records(conn: sqlite3.Connection, now: float | None = None) -> None:
-    """Explicitly run throttled retention pruning on layer1_sys and commit."""
-    _prune_layer1_records(conn, now=now)
-    conn.commit()
-
 def write_layer1(conn, timestamp, cpu_usage_percent, cpu_freq, cpu_user_time, cpu_system_time, cpu_idle_time, cpu_iowait_time, cpu_busy_time, cpu_ctx_switches, memory_percent, memory_used, memory_available, memory_cached, memory_buffers, swap_percent, swap_sin, swap_sout, disk_usage_percent, disk_read_mb_s, disk_write_mb_s, disk_read_time, disk_write_time, load_avg_1, load_avg_5, load_avg_15, total_processes, running_processes, sleeping_processes, zombie_processes, avg_temp, max_temp, battery_percent, net_rate_mb_s, net_bytes_sent, net_bytes_recv, net_packets_sent, net_packets_recv, net_errs, net_drops, process_data, num_threads, **new_columns):
     # new_columns: the OS Doctor values + udp_tcp_ratio, passed by name.
     # Missing ones are stored as NULL. An unknown name is a typo, so fail loudly.

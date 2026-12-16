@@ -8,14 +8,11 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import os
-import sqlite3
 import tempfile
 import threading
-import time
 import unittest
 from unittest.mock import patch
 
-import psutil
 
 import cognios_as_daemon
 import collectors.layer1_system as l1
@@ -23,7 +20,6 @@ from collectors.process_monitor import ProcessSnapshotPublisher
 import dashboard.data_provider as dp
 import db
 from focusos.kernel import get_rust_kernel, is_rust_kernel_active
-import notifier
 from utils.helpers import format_utc_iso
 
 
@@ -410,7 +406,6 @@ class TestLayer1RustSnapshotCache(unittest.TestCase):
         pub.tick(collect_layer1_status=True)
 
         stop_event = threading.Event()
-        seen_sys: list[dict] = []
 
         class SpyDetector:
             state = "CALM"

@@ -393,7 +393,6 @@ print(json.dumps({"sqlite_calls": sqlite_calls, "heavy_after_daemon": heavy_afte
 
     def test_08_dashboard_ro_sqlite_queries_and_no_ad_hoc_connects(self):
         import sqlite3
-        from dashboard import data_provider as dp
         from dashboard import sqlite_queries
 
         dp_src = (REPO_ROOT / "dashboard" / "data_provider.py").read_text(encoding="utf-8")
