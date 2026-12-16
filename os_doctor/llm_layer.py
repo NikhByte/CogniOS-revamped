@@ -9,6 +9,7 @@ from typing import Dict, Optional
 from os_doctor.alerts_db import create_connection, ensure_wal_mode, import_legacy_alerts, init_alerts_db
 from os_doctor.explain import explain
 import config
+from logging_utils import get_layer_logger
 from config import ALERTS_DB_PATH, ALERTS_TABLE_NAME
 from utils.llm_client import LLMConfig, generate_text
 
@@ -16,6 +17,10 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from notifier import notify_critical
+
+
+def _log():
+    return get_layer_logger("os_doctor")
 
 # ---------------------------------------------------------------------------
 # Config
@@ -484,7 +489,7 @@ def process_alert(conn, alert_id, metadata_json, data_json):
         except (TypeError, ValueError):
             anomaly_score = None
     except (json.JSONDecodeError, KeyError, TypeError) as e:
-        print(f"[llm_layer] alert {alert_id}: malformed row, skipping ({e})")
+        _log().warning(f"alert {alert_id}: malformed row, skipping ({e})")
         return
 
     process_table = build_process_table(metadata_row, raw_row)
@@ -506,7 +511,7 @@ def process_alert(conn, alert_id, metadata_json, data_json):
     cached_fields = _get_cached_explanation(fingerprint)
 
     if cached_fields is not None:
-        print(f"[llm_layer] alert {alert_id}: reusing recent explanation (cooldown active)")
+        _log().info(f"alert {alert_id}: reusing recent explanation (cooldown active)")
         explanation_fields.update({
             key: value
             for key, value in cached_fields.items()
@@ -535,12 +540,12 @@ def process_alert(conn, alert_id, metadata_json, data_json):
     }
 
     write_diagnosis(conn, alert_id, diagnosis)
-    print(f"[llm_layer] alert {alert_id} -> {issue} | {severity} ({confidence}%): {diagnosis['cause']}")
+    _log().info(f"alert {alert_id} -> {issue} | {severity} ({confidence}%): {diagnosis['cause']}")
 
 
 def run_llm_daemon(poll_interval=POLL_INTERVAL_S, stop_event=None):
     conn = None
-    print("[llm_layer] Listening for new alerts...")
+    _log().info("Listening for new alerts")
     try:
         ensure_wal_mode(ALERTS_DB_PATH)
         conn = create_connection(ALERTS_DB_PATH)
@@ -555,14 +560,14 @@ def run_llm_daemon(poll_interval=POLL_INTERVAL_S, stop_event=None):
                         break
                     process_alert(conn, alert_id, metadata_json, data_json)
             except sqlite3.Error as e:
-                print(f"[llm_layer] DB error: {e}")
+                _log().warning(f"DB error: {e}")
             if stop_event is not None:
                 if stop_event.wait(timeout=poll_interval):
                     break
             else:
                 time.sleep(poll_interval)
     except KeyboardInterrupt:
-        print("\n[llm_layer] Stopped.")
+        _log().info("Stopped")
     finally:
         if conn is not None:
             conn.close()
