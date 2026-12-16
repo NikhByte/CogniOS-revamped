@@ -1,8 +1,12 @@
 """Shared pytest configuration."""
 
 import os
+import tempfile
 
 import pytest
+
+# Tests never write into the real logs/ folder.
+os.environ.setdefault("COGNIOS_LOG_DIR", tempfile.mkdtemp(prefix="cognios-test-logs-"))
 
 
 def pytest_collection_modifyitems(config, items):

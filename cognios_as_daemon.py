@@ -1,5 +1,6 @@
 """Daemon entry point for CogniOS — runs Layer 1 and Layer 2 collection concurrently."""
 import ctypes
+import logging
 import math
 import os
 import sys
@@ -296,7 +297,7 @@ def run_layer1_loop(stop_event, publisher=None, poll_interval: float = 1.0, ring
                 update_heartbeat(bb_conn)
                 update_metrics(metrics)
 
-                logger.info(f"Successfully saved metrics for timestamp: {metrics['timestamp']}")
+                logger.debug(f"Saved metrics for {metrics['timestamp']}")
 
             except Exception as e:
                 logger.error(f"Error collecting or writing metrics: {e}")
@@ -352,21 +353,10 @@ def run_layer2_loop(
                 if ring_buffer is not None:
                     ring_buffer.append_layer2(top_cpu, top_mem)
                 write_layer2(conn, top_cpu, top_mem)
-                top_cpu_desc = (
-                    f"{top_cpu[0]['name']} score={top_cpu[0]['cpu_score']}"
-                    if top_cpu
-                    else "none"
-                )
-                top_ram_desc = (
-                    f"{top_mem[0]['name']} score={top_mem[0]['ram_score']}"
-                    if top_mem
-                    else "none"
-                )
-                logger.info(
-                    f"Snapshot committed at t={time.time():.0f} | "
-                    f"top_cpu={top_cpu_desc} | "
-                    f"top_ram={top_ram_desc}"
-                )
+                if logger.isEnabledFor(logging.DEBUG):
+                    top_cpu_desc = f"{top_cpu[0]['name']} score={top_cpu[0]['cpu_score']}" if top_cpu else "none"
+                    top_ram_desc = f"{top_mem[0]['name']} score={top_mem[0]['ram_score']}" if top_mem else "none"
+                    logger.debug(f"Snapshot committed | top_cpu={top_cpu_desc} | top_ram={top_ram_desc}")
             except Exception as e:
                 logger.warning(f"Layer 2 cycle error (retrying in {retry_delay}s): {e}")
                 if conn is not None:

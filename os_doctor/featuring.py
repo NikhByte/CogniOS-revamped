@@ -8,8 +8,14 @@ import time
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
+from logging_utils import get_layer_logger
 from focusos.kernel import require_rust_kernel
 from utils.helpers import ReadOnlySqlitePool, contiguous_suffix_start_index, to_utc_epoch
+
+
+def _log():
+    return get_layer_logger("os_doctor")
+
 
 MAX_SYS_GAP_SEC = 5.0
 MAX_PROC_GAP_SEC = 15.0
@@ -567,21 +573,20 @@ def get_inference_payload_predict(db_path, now=None):
         )
         if warmup_counts is not None:
             row_count_layer1, row_count_layer2 = warmup_counts
-            print(f"Pipeline Warm-up Phase: {row_count_layer1}/{req_sys} records collected. Skipping tick.")
-            print(f"Pipeline Warm-up Phase: {row_count_layer2}/{req_proc} records collected. Skipping tick.")
+            _log().debug(f"OS Doctor warming up: {row_count_layer1}/{req_sys} system and {row_count_layer2}/{req_proc} process records")
             return None, None, None
     except sqlite3.Error as e:
-        print(f"Database error during warm-up check: {e}")
+        _log().warning(f"Database error during warm-up check: {e}")
         return None, None, None
 
     try:
         if not ml_features_raw_df:
-            print("Warning: System feature vector returned an empty frame. Skipping inference.")
+            _log().warning("System feature vector was empty; skipping inference.")
             return None, None, None
 
         return ml_features_raw_df, None, metadata
     except Exception as e:
-        print(f"Critical error during feature engineering pipeline orchestration: {e}")
+        _log().error(f"Feature engineering failed: {e}")
         return None, None, None
 
 
@@ -637,8 +642,7 @@ def get_inference_payload_from_frames(layer1_rows, layer2_rows, now=None):
                     proc_count = len(active_proc)
 
         if sys_count < req_sys or proc_count < req_proc:
-            print(f"Pipeline Warm-up Phase: {sys_count}/{req_sys} records collected. Skipping tick.")
-            print(f"Pipeline Warm-up Phase: {proc_count}/{req_proc} records collected. Skipping tick.")
+            _log().debug(f"OS Doctor warming up: {sys_count}/{req_sys} system and {proc_count}/{req_proc} process records")
             return None, None, None
 
         cols = ("id", "timestamp", *_SYS_SOURCE_COLS)
@@ -650,7 +654,7 @@ def get_inference_payload_from_frames(layer1_rows, layer2_rows, now=None):
             max_gap_sec=MAX_SYS_GAP_SEC,
         )
         if computed is None:
-            print("Warning: System feature vector returned an empty frame. Skipping inference.")
+            _log().warning("System feature vector was empty; skipping inference.")
             return None, None, None
 
         row_values, latest_ts, sys_id = computed
@@ -671,5 +675,5 @@ def get_inference_payload_from_frames(layer1_rows, layer2_rows, now=None):
 
         return raw, None, metadata
     except Exception as e:
-        print(f"Critical error during in-memory feature engineering: {e}")
+        _log().error(f"In-memory feature engineering failed: {e}")
         return None, None, None
