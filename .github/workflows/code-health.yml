@@ -30,6 +30,11 @@ jobs:
         run: |
           .venv/bin/python -c "import importlib.util; assert all(importlib.util.find_spec(m) is None for m in ('sqlalchemy', 'matplotlib', 'seaborn', 'umap', 'sklearn', 'scipy', 'xgboost', 'PySide6'))"
 
+      - name: Lint (unused imports, undefined names)
+        run: |
+          uv pip install pyflakes
+          .venv/bin/pyflakes $(git ls-files '*.py')
+
       - name: Run the test suite
         run: |
           .venv/bin/pytest -v

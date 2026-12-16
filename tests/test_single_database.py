@@ -4,7 +4,6 @@ import os
 import sqlite3
 import tempfile
 import unittest
-from unittest.mock import patch
 
 import config
 from os_doctor import alerts_db

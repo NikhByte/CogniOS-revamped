@@ -15,7 +15,7 @@ import numpy as np
 
 import config
 import blackbox_seed as bb_seed
-from blackbox import heartbeat, recorder, replay
+from blackbox import recorder, replay
 
 
 def _snapshot_file(path: str) -> tuple[bool, int | None, str | None]:

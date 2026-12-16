@@ -5,23 +5,21 @@ import os
 import subprocess
 import sys
 import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
 import config
 import dashboard.data_provider as dp
 from blackbox import nl_query
-from os_doctor import alerts_db, llm_layer
-from os_doctor.featuring import ML_FEATURES, build_unified_vector
-import pandas as pd
+from os_doctor import llm_layer
+from os_doctor.featuring import ML_FEATURES
 
 
 class TestOSDoctorLLMLayerAndDefaults(unittest.TestCase):
     """Covers metadata attribution, legacy raw_row fallback, all 24 ML_FEATURES, bounded chat history, provider detection, and daemon imports."""
 
     def test_01_metadata_process_attribution_and_fingerprint(self):
-        """build_process_table reads process peaks, gradients, and open_fds from metadata_row produced by build_unified_vector."""
+        """build_process_table reads process peaks, gradients, and open_fds from the payload metadata."""
         sys_row = {feat: 1.0 for feat in ML_FEATURES}
         sys_row["cpu_usage_percent"] = 92.4
         sys_row["timestamp"] = "2026-12-05T10:00:00+00:00"
@@ -44,8 +42,10 @@ class TestOSDoctorLLMLayerAndDefaults(unittest.TestCase):
             "timestamp": "2026-12-05T10:00:00+00:00",
         })
 
-        ml_df, metadata_row = build_unified_vector(sys_df, proc_df)
-        raw_row = dict(ml_df)
+        # Same split as featuring._extract_active_payload: features vs. metadata
+        raw_row = {name: float(sys_df[name]) for name in ML_FEATURES}
+        metadata_row = {"timestamp": sys_df["timestamp"], "sys_id": sys_df["sys_id"]}
+        metadata_row.update(proc_df)
 
         # Confirm per-process columns live exclusively in metadata_row, not raw_row
         self.assertNotIn("cpu_1_cpu_peak", raw_row)

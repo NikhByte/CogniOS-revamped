@@ -5,7 +5,6 @@ import tempfile
 import unittest
 
 import numpy as np
-import pandas as pd
 
 from os_doctor.detector import Detector, HostBaseline, flag_anomaly, read_baseline_progress
 from os_doctor.featuring import ML_FEATURES

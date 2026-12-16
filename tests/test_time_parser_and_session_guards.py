@@ -1,8 +1,6 @@
 """Unit and numerical parity tests for shared UTC timestamp parsing and session guards."""
 
 from datetime import datetime, timedelta, timezone
-import inspect
-import io
 import json
 import os
 import sqlite3
@@ -14,118 +12,21 @@ import time
 import unittest
 from unittest.mock import patch
 
-import numpy as np
-import pandas as pd
 
 import cognios_as_daemon
 import config
-import blackbox_seed as bb_seed
 import dashboard.data_provider as dp
 import db
-from os_doctor import alerts_db, featuring, llm_layer
+from os_doctor import alerts_db, llm_layer
 from os_doctor.detector import flag_anomaly
 from os_doctor.featuring import (
-    ML_FEATURES as OS_DOCTOR_FEATURES,
-    build_unified_vector,
-    extract_and_engineer_processes,
-    extract_and_engineer_sys,
+    _extract_active_payload,
     get_inference_payload_predict,
 )
 from utils.helpers import (
     format_local_hms,
     format_utc_iso,
-    parse_utc_timestamp,
-    to_utc_epoch,
 )
-
-
-def _reference_legacy_focusos_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Reference pre-consolidation FocusOS steady-state feature calculation for parity checks."""
-    cpu_cores = os.cpu_count() or 4
-    t_series = pd.to_datetime(df["timestamp"])
-    dt = max(1.0, float((t_series.iloc[-1] - t_series.iloc[0]).total_seconds()))
-
-    cpu_mean = float(df["cpu_usage_percent"].mean())
-    cpu_max = float(df["cpu_usage_percent"].max())
-    cpu_variance = float(df["cpu_usage_percent"].var(ddof=0))
-    ram_mean = float(df["memory_percent"].mean())
-    ram_growth_rate = float(df["memory_percent"].iloc[-1] - df["memory_percent"].iloc[0])
-    swap_percent = float(df["swap_percent"].mean())
-
-    sent_delta = float(max(0, df["net_bytes_sent"].iloc[-1] - df["net_bytes_sent"].iloc[0]))
-    recv_delta = float(max(0, df["net_bytes_recv"].iloc[-1] - df["net_bytes_recv"].iloc[0]))
-    sent_rate_mb = sent_delta / (1024 * 1024 * dt)
-    recv_rate_mb = recv_delta / (1024 * 1024 * dt)
-    net_mean = sent_rate_mb + recv_rate_mb
-    net_var = float(df["net_rate_mb_s"].var(ddof=0))
-    if net_mean > 0.02 and (sent_rate_mb > 0.005 and recv_rate_mb > 0.005):
-        net_symmetry = float(min(sent_rate_mb, recv_rate_mb) / (max(sent_rate_mb, recv_rate_mb) + 1e-5))
-    else:
-        net_symmetry = 0.03
-
-    disk_io_mean = float((df["disk_write_mb_s"] + df["disk_read_mb_s"]).mean())
-    process_count_mean = float(df["total_processes"].mean())
-    thread_count_mean = (
-        float(df["num_threads"].dropna().mean())
-        if ("num_threads" in df.columns and not df["num_threads"].isna().all())
-        else float(process_count_mean * 2.5)
-    )
-    load_avg = float(df["load_avg_1"].mean() / cpu_cores)
-    ctx_delta = float(max(0, df["cpu_ctx_switches"].iloc[-1] - df["cpu_ctx_switches"].iloc[0]))
-    ctx_switches = float(ctx_delta / (dt * cpu_cores))
-
-    u_delta = float(max(0, df["cpu_user_time"].iloc[-1] - df["cpu_user_time"].iloc[0]))
-    s_delta = float(max(0, df["cpu_system_time"].iloc[-1] - df["cpu_system_time"].iloc[0]))
-    cpu_user_system_ratio = float(u_delta / (s_delta + 1e-5)) if (u_delta > 0 or s_delta > 0) else 10.0
-
-    psi_cpu_some = (
-        float(df["cpu_psi_some_avg10"].dropna().mean())
-        if ("cpu_psi_some_avg10" in df.columns and not df["cpu_psi_some_avg10"].isna().all())
-        else 0.0
-    )
-    if "memory_psi_some_avg10" in df.columns and not df["memory_psi_some_avg10"].isna().all():
-        psi_mem_some = float(df["memory_psi_some_avg10"].dropna().mean())
-    elif "memory_psi_full_avg10" in df.columns and not df["memory_psi_full_avg10"].isna().all():
-        psi_mem_some = float(df["memory_psi_full_avg10"].dropna().mean())
-    else:
-        psi_mem_some = 0.0
-    psi_io_some = (
-        float(df["io_psi_some_avg10"].dropna().mean())
-        if ("io_psi_some_avg10" in df.columns and not df["io_psi_some_avg10"].isna().all())
-        else 0.0
-    )
-    udp_tcp = float(df["udp_tcp_ratio"].mean())
-
-    process_col = df["process_data"].fillna("").astype(str).str.lower()
-    vscode_active = int(process_col.str.contains("code|code-insiders|vsls-agent|antigravity|sublime|pycharm|cursor", regex=True).any())
-    browser_active = int(process_col.str.contains("chrome|chromium|firefox|brave|msedge|opera", regex=True).any())
-    compiler_active = 0
-
-    row = {
-        "cpu_mean": cpu_mean,
-        "cpu_max": cpu_max,
-        "cpu_variance": cpu_variance,
-        "ram_mean": ram_mean,
-        "ram_growth_rate": ram_growth_rate,
-        "swap_percent": swap_percent,
-        "network_mean": net_mean,
-        "network_symmetry": net_symmetry,
-        "net_variance": net_var,
-        "udp_tcp_ratio": udp_tcp,
-        "disk_io_mean": disk_io_mean,
-        "process_count_mean": process_count_mean,
-        "thread_count_mean": thread_count_mean,
-        "load_avg": load_avg,
-        "ctx_switches_per_core": ctx_switches,
-        "cpu_user_system_ratio": cpu_user_system_ratio,
-        "psi_cpu_some": psi_cpu_some,
-        "psi_mem_some": psi_mem_some,
-        "psi_io_some": psi_io_some,
-        "vscode_active": vscode_active,
-        "browser_active": browser_active,
-        "compiler_active": compiler_active,
-    }
-    return pd.DataFrame([row], columns=FOCUSOS_FEATURES)
 
 
 def _write_layer1_row(
@@ -292,28 +193,23 @@ class TestTimeParserAndSessionGuards(unittest.TestCase):
                 self.assertEqual(res_stale, [])
                 self.assertFalse(os.path.exists(temp_alerts_db))
 
-            # 2. Append 1 post-gap row -> extract_and_engineer_sys returns empty (cannot take 2-row gradient across >5s gap)
+            # 2. A new session after the gap: the 3-hour-old rows never leak into it
             conn = db.create_connection(telem_db)
             now_dt = datetime.now(timezone.utc)
-            _write_layer1_row(conn, format_utc_iso(now_dt - timedelta(seconds=9)), 200, freq=3600.0, d_state=0)
+            for k in range(35):
+                _write_layer1_row(conn, format_utc_iso(now_dt - timedelta(seconds=34 - k)), 200 + k, freq=3600.0, d_state=0)
             conn.close()
-            self.assertFalse(extract_and_engineer_sys(telem_db))
-
-            # Append 9 more contiguous rows at 3600 MHz -> rolling cpu_freq baseline stays strictly in new session (dev == 0.0)
-            conn = db.create_connection(telem_db)
-            for k in range(1, 10):
-                _write_layer1_row(conn, format_utc_iso(now_dt - timedelta(seconds=9 - k)), 200 + k, freq=3600.0, d_state=0)
-            conn.close()
-            sys_post_gap = extract_and_engineer_sys(telem_db)
-            self.assertTrue(sys_post_gap)
-            self.assertAlmostEqual(float(sys_post_gap["cpu_frequency_deviation"]), 0.0, places=6)
-
-            # Stale layer2_proc (3 hours behind layer1_sys) -> build_unified_vector omits process metadata
-            proc_stale = extract_and_engineer_processes(telem_db)
-            _, unified_meta = build_unified_vector(sys_post_gap, proc_stale)
-            self.assertIn("timestamp", unified_meta)
-            self.assertNotIn("cpu_1_name", unified_meta)
-            self.assertNotIn("ram_1_name", unified_meta)
+            # Process rows are all from the old session -> still warming up, no payload
+            self.assertEqual(get_inference_payload_predict(telem_db), (None, None, None))
+            with patch.object(config, "OS_DOCTOR_L2_WINDOW", 0):
+                features, meta, warmup = _extract_active_payload(telem_db, coerce_nulls=True)
+            self.assertIsNone(warmup)
+            # cpu_freq baseline only uses the new session (all 3600 MHz), not the old 1200 MHz rows
+            self.assertAlmostEqual(float(features["cpu_frequency_deviation"]), 0.0, places=6)
+            # Stale layer2_proc (3 hours behind layer1_sys) is left out of the metadata
+            self.assertIn("timestamp", meta)
+            self.assertNotIn("cpu_1_name", meta)
+            self.assertNotIn("ram_1_name", meta)
 
             # 3. Full active session with anomalous newest row -> scores once and deduplicates across ticks AND restarts
             active_db = os.path.join(tmpdir, "active_dedup.db")

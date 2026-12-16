@@ -3,7 +3,6 @@ TTL caching checks.
 """
 
 import cProfile
-import gc
 import inspect
 import io
 import multiprocessing
@@ -14,7 +13,6 @@ import tempfile
 import time
 import unittest
 import warnings
-from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np

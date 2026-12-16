@@ -6,39 +6,24 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import inspect
-import io
 import json
 import os
-import re
 import sqlite3
 import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
-import contextlib
 
-import numpy as np
-import pandas as pd
 
 import cognios_as_daemon
-import config
 from config import (
     ANOMALY_CHECK_INTERVAL_SEC,
     TELEMETRY_PRUNE_INTERVAL_SEC,
     TELEMETRY_RETENTION_SEC,
 )
 import db
-from os_doctor import alerts_db, featuring, llm_layer
 from os_doctor.featuring import (
-    ML_FEATURES,
-    _has_bounded_offset_row,
-    build_unified_vector,
     close_cached_os_doctor_connections,
-    extract_and_engineer_processes,
-    extract_and_engineer_sys,
-    get_cached_os_doctor_connection,
-    get_inference_payload_predict,
 )
 from utils.helpers import format_utc_iso
 
@@ -238,7 +223,7 @@ class TestSQLiteIndexingAndRetention(unittest.TestCase):
             self.assertIn(expired_iso_2, throttled_ts)
 
             # Advance past TELEMETRY_PRUNE_INTERVAL_SEC -> expired_iso_2 is pruned
-            db.prune_layer1_records(
+            db._prune_layer1_records(
                 conn, now=time.time() + TELEMETRY_PRUNE_INTERVAL_SEC + 5.0
             )
             post_prune_ts = [

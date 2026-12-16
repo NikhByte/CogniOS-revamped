@@ -12,35 +12,23 @@ Verification suite for unified 1 Hz Python process polling (ProcessSnapshotPubli
 
 from __future__ import annotations
 
-import cProfile
 from collections import namedtuple
-import inspect
-import logging
 import os
-import pstats
 import socket
 import sqlite3
-import subprocess
-import sys
 import tempfile
-import threading
 import time
 import unittest
 from unittest.mock import patch
 
 import psutil
 
-import cognios_as_daemon
 import collectors.layer1_system as layer1_system
-import collectors.layer2_process as layer2_process
 from collectors.process_monitor import (
-    ProcessMonitor,
-    ProcessSnapshotPublisher,
     get_process_publisher,
 )
 import dashboard.data_provider as dp
 import db
-import notifier
 
 
 _CpuTimes = namedtuple("pcputimes", ["user", "system", "children_user", "children_system", "iowait"])
