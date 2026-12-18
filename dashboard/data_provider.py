@@ -544,16 +544,19 @@ def get_resource_hogs_heatmap():
         except Exception:
             source_procs = []
 
+    cores = os.cpu_count() or 1
     hogs = []
     for p in source_procs:
         cpu = float(p.get("cpu") or p.get("cpu_percent") or 0.0)
         ram = float(p.get("ram") or p.get("memory_percent") or 0.0)
-        total_impact = cpu + ram
+        # cpu is % of one core; risk uses % of the whole machine so a busy browser tab isn't "critical".
+        cpu_share = cpu / cores
+        impact = round(cpu_share + ram, 1)
 
         color = "#00f5c4"  # Normal
-        if total_impact > 30:
+        if impact > 30:
             color = "#ef4444"  # High risk
-        elif total_impact > 15:
+        elif impact > 15:
             color = "#f59e0b"  # Elevated
 
         pid = p.get("pid", 0)
@@ -562,7 +565,7 @@ def get_resource_hogs_heatmap():
             "name": p.get("name") or f"proc_{pid}",
             "cpu": round(cpu, 1),
             "ram": round(ram, 1),
-            "impact": round(total_impact, 1),
+            "impact": impact,
             "color": color,
         })
 
