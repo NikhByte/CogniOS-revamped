@@ -395,6 +395,20 @@ class TestRustProcScanner(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 burner.kill()
 
+    def test_05_sample_enforces_min_interval_when_top_n_grows(self):
+        """Increasing top_n right after a smaller sample waits for min_interval_sec instead of dividing by ~0 ms."""
+        pm = ProcessMonitor()
+        pm.sample(top_n=6, min_interval_sec=0.2)
+
+        t0 = time.monotonic()
+        rows = pm.sample(top_n=20, min_interval_sec=0.2)
+        elapsed = time.monotonic() - t0
+
+        self.assertGreaterEqual(elapsed, 0.15)
+        max_cpu = 100 * (os.cpu_count() or 1)
+        for row in rows:
+            self.assertLessEqual(row["cpu"], max_cpu)
+
 
 if __name__ == "__main__":
     unittest.main()
