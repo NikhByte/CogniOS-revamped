@@ -29,6 +29,7 @@ OS_DOCTOR_Z_THRESHOLD = 6.0
 OS_DOCTOR_Z_PERSISTENCE_CHECKS = 3
 OS_DOCTOR_BASELINE_PATH = os.path.join(BASE_DIR, "os_doctor", "baseline.json")
 OS_DOCTOR_GUARDRAIL_DVFS_THERMAL_COOLDOWN = 3
+OS_DOCTOR_GAUGE_MAX_AGE_SEC = 300  # dashboard gauge ignores alerts older than this
 
 # FocusOS Rule Engine Config
 # FocusOS pressure detector (focusos/pressure.py)
