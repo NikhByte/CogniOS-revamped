@@ -248,9 +248,15 @@ class TestUnifiedProcessPublisher(unittest.TestCase):
             self.assertAlmostEqual(procs[0]["cpu"], 88.4, places=1)
             self.assertAlmostEqual(procs[0]["rss_mb"], 1024.0, places=1)
 
+            cores = os.cpu_count() or 1
+            expected_impact = round(88.4 / cores + hogs[0]["ram"], 1)
+            expected_color = (
+                "#ef4444" if expected_impact > 30 else ("#f59e0b" if expected_impact > 15 else "#00f5c4")
+            )
             self.assertEqual(len(hogs), 3)
             self.assertEqual(hogs[0]["name"], "rustc")
-            self.assertEqual(hogs[0]["color"], "#ef4444")
+            self.assertAlmostEqual(hogs[0]["impact"], expected_impact, places=1)
+            self.assertEqual(hogs[0]["color"], expected_color)
 
             # 2. Stale DB (>15s old, daemon offline): falls back cleanly to sample_top_processes (ProcessMonitor)
             conn = sqlite3.connect(temp_db)
@@ -283,7 +289,7 @@ class TestUnifiedProcessPublisher(unittest.TestCase):
             self.assertEqual(mock_fallback.call_count, 2)
             self.assertEqual(offline_procs[0]["name"], "offline_vim")
             self.assertEqual(offline_hogs[0]["name"], "offline_vim")
-            self.assertAlmostEqual(offline_hogs[0]["impact"], 9.0, places=1)
+            self.assertAlmostEqual(offline_hogs[0]["impact"], round(6.5 / cores + 2.5, 1), places=1)
 
     def test_08_extended_process_table_matches_label_and_count(self):
         """Extended process table returns live Top-20 snapshot cleanly and header label matches row count."""
@@ -318,6 +324,34 @@ class TestUnifiedProcessPublisher(unittest.TestCase):
             system_overview.format_extended_process_label([]),
             "🔍 View Extended Process Table (Top Active Processes)",
         )
+
+    def test_09_resource_hogs_uses_machine_share_cpu(self):
+        """Top Resource Hogs impact uses machine-share CPU (cpu / cores) while preserving per-core cpu."""
+        with patch("os.cpu_count", return_value=16), \
+             patch.object(dp, "_read_fresh_sqlite_processes", return_value=[]):
+            with patch.object(
+                dp,
+                "sample_top_processes",
+                return_value=[{"pid": 1, "name": "chrome", "cpu": 31.0, "ram": 1.6}],
+            ):
+                chrome_hogs = dp.get_resource_hogs_heatmap()
+
+            self.assertEqual(len(chrome_hogs), 1)
+            self.assertEqual(chrome_hogs[0]["cpu"], 31.0)
+            self.assertEqual(chrome_hogs[0]["impact"], 3.5)
+            self.assertEqual(chrome_hogs[0]["color"], "#00f5c4")
+
+            with patch.object(
+                dp,
+                "sample_top_processes",
+                return_value=[{"pid": 2, "name": "heavy_job", "cpu": 800.0, "ram": 2.0}],
+            ):
+                heavy_hogs = dp.get_resource_hogs_heatmap()
+
+            self.assertEqual(len(heavy_hogs), 1)
+            self.assertEqual(heavy_hogs[0]["cpu"], 800.0)
+            self.assertGreater(heavy_hogs[0]["impact"], 30)
+            self.assertEqual(heavy_hogs[0]["color"], "#ef4444")
 
 
 if __name__ == "__main__":
