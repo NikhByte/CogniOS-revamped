@@ -484,6 +484,7 @@ def _cached_os_doctor_anomaly_score(
     score, has_alert, l1_rows, l2_rows = sqlite_queries.fetch_os_doctor_anomaly_inputs(
         alerts_db_path,
         telem_db_path,
+        max_age_sec=float(getattr(config, "OS_DOCTOR_GAUGE_MAX_AGE_SEC", 300)),
     )
 
     warming_up = (

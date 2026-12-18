@@ -138,18 +138,31 @@ def fetch_latest_layer2_row(db_path: str) -> dict | None:
         return None
 
 
-def fetch_os_doctor_anomaly_inputs(alerts_db_path: str, telem_db_path: str) -> tuple[int, bool, int, int]:
+def fetch_os_doctor_anomaly_inputs(
+    alerts_db_path: str,
+    telem_db_path: str,
+    max_age_sec: float = 300.0,
+    now: float | None = None,
+) -> tuple[int, bool, int, int]:
     """Return `(score, has_alert, l1_rows, l2_rows)` from alerts and telemetry DBs."""
     score = 0
     has_alert = False
     l1_rows = 0
     l2_rows = 0
+    ref_now = time.time() if now is None else float(now)
     try:
         if alerts_db_path and os.path.exists(alerts_db_path):
             with open_ro_sqlite(alerts_db_path, timeout=2.0) as conn:
                 if table_exists(conn, "alerts"):
-                    row = conn.execute("SELECT data FROM alerts ORDER BY id DESC LIMIT 1").fetchone()
-                    if row and row[0]:
+                    row = conn.execute(
+                        "SELECT data, timestamp FROM alerts ORDER BY id DESC LIMIT 1"
+                    ).fetchone()
+                    if (
+                        row
+                        and row[0]
+                        and row[1] is not None
+                        and (ref_now - float(row[1])) <= max_age_sec
+                    ):
                         data_obj = json.loads(row[0])
                         anom_score = data_obj.get("anomaly_score") if isinstance(data_obj, dict) else None
                         if anom_score is not None:
