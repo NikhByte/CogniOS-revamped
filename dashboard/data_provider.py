@@ -436,7 +436,7 @@ def get_top_processes_list(limit=10):
         return db_procs[:limit]
 
     try:
-        return sample_top_processes(top_n=limit)
+        return sample_top_processes(top_n=limit, min_interval_sec=0.5)
     except Exception:
         return []
 
@@ -445,7 +445,7 @@ def get_top_processes_list(limit=10):
 def _cached_extended_processes_list(limit: int) -> list[dict]:
     live_procs = []
     try:
-        live_procs = sample_top_processes(top_n=limit) or []
+        live_procs = sample_top_processes(top_n=limit, min_interval_sec=0.5) or []
     except Exception:
         live_procs = []
 
@@ -540,7 +540,7 @@ def get_resource_hogs_heatmap():
     source_procs = _read_fresh_sqlite_processes()
     if not source_procs:
         try:
-            source_procs = sample_top_processes(top_n=18)
+            source_procs = sample_top_processes(top_n=18, min_interval_sec=0.5)
         except Exception:
             source_procs = []
 

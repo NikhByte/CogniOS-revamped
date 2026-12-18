@@ -83,9 +83,11 @@ class ProcessMonitor:
             dt_since_last = mono_now - self._last_sample_time
 
             scanner = self._get_rust_scanner()
+            just_primed = False
             if not self._rust_primed or dt_since_last > 10.0:
                 scanner.prime(now=mono_now)
                 self._rust_primed = True
+                just_primed = True
                 if min_interval_sec > 0:
                     time.sleep(min_interval_sec)
                 mono_now = time.monotonic()
@@ -111,6 +113,13 @@ class ProcessMonitor:
                                 item.setdefault("num_threads", 1)
                                 merged.append(item)
                         return merged
+
+            # Never measure CPU over a window shorter than min_interval_sec: with 10 ms
+            # clock ticks a few-ms window turns one tick into numbers like 158.8%.
+            if not just_primed and self._rust_primed and 0.0 <= dt_since_last < min_interval_sec:
+                time.sleep(min_interval_sec - dt_since_last)
+                mono_now = time.monotonic()
+                iso_now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
             self._last_sample_time = mono_now
             selected, all_candidates = scanner.sample_monitor(
@@ -388,6 +397,6 @@ def get_process_publisher() -> ProcessSnapshotPublisher:
     return _GLOBAL_PROCESS_PUBLISHER
 
 
-def sample_top_processes(top_n: int = 15) -> List[dict]:
+def sample_top_processes(top_n: int = 15, min_interval_sec: float = 0.1) -> List[dict]:
     """Convenience helper to sample the top active system processes."""
-    return _GLOBAL_PROCESS_MONITOR.sample(top_n=top_n)
+    return _GLOBAL_PROCESS_MONITOR.sample(top_n=top_n, min_interval_sec=min_interval_sec)
