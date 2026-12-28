@@ -10,16 +10,11 @@ import time
 from urllib.parse import urlparse
 import pandas as pd
 import psutil
+import streamlit as st
 
 from dashboard import daemon_control, sqlite_queries, telemetry_helpers, ui_helpers
 
-try:
-    import streamlit as st
-    logging.getLogger("streamlit.runtime.caching.cache_data_api").setLevel(logging.ERROR)
-    _HAS_STREAMLIT_CACHE = True
-except Exception:
-    st = None
-    _HAS_STREAMLIT_CACHE = False
+logging.getLogger("streamlit.runtime.caching.cache_data_api").setLevel(logging.ERROR)
 
 # Ensure root workspace directory is on python path
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -45,37 +40,16 @@ _INIT_ALERTS_DB_PATH = ALERTS_DB_PATH
 _INIT_OS_DOCTOR_DB_PATH = OS_DOCTOR_DB_PATH
 
 
-# Subsystem Imports with Safe Fallbacks
 from blackbox.recorder import get_blackbox_conn, get_window_rows
-try:
-    from blackbox.replay import (
-        replay,
-        build_llm_context,
-        analyze_window_numpy,
-        get_last_replay_analytics,
-    )
-except ImportError:
-    analyze_window_numpy = None
-    get_last_replay_analytics = None
-    try:
-        from blackbox.replay import replay
-        try:
-            from blackbox.replay import generate_llm_context
-            def build_llm_context(conn, crash_time=None, **kwargs):
-                rep = kwargs.get("replay_result") or replay(conn, crash_time=crash_time)
-                res = generate_llm_context(rep)
-                return res.get("prompt", str(res)) if isinstance(res, dict) else str(res)
-        except ImportError:
-            def build_llm_context(conn, *args, **kwargs):
-                return "BlackBox context unavailable."
-    except Exception:
-        def replay(conn, *args, **kwargs): return {}
-        def build_llm_context(conn, *args, **kwargs): return "BlackBox context unavailable."
-
+from blackbox.replay import (
+    analyze_window_numpy,
+    build_llm_context,
+    get_last_replay_analytics,
+    replay,
+)
 from blackbox.nl_query import ask_groq
 
 from utils.helpers import get_active_network_interface
-HAS_FOCUSOS = True
 
 from collectors.layer1_system import get_cached_layer1_snapshot
 from collectors.system_cpu import sample_system_cpu
@@ -98,13 +72,11 @@ _CACHED_FUNCTIONS = []
 def _ttl_cache(ttl: float):
     """Wraps a function in @st.cache_data(ttl=...) and registers it for explicit invalidation."""
     def _decorator(fn):
-        if _HAS_STREAMLIT_CACHE and st is not None:
-            # Never expire sooner than the refresh interval: each refresh then reads the DB at most once.
-            effective_ttl = max(float(ttl), float(getattr(config, "AUTO_REFRESH", 5)))
-            wrapped = st.cache_data(ttl=effective_ttl, show_spinner=False)(fn)
-            _CACHED_FUNCTIONS.append(wrapped)
-            return wrapped
-        return fn
+        # Never expire sooner than the refresh interval: each refresh then reads the DB at most once.
+        effective_ttl = max(float(ttl), float(getattr(config, "AUTO_REFRESH", 5)))
+        wrapped = st.cache_data(ttl=effective_ttl, show_spinner=False)(fn)
+        _CACHED_FUNCTIONS.append(wrapped)
+        return wrapped
     return _decorator
 
 
@@ -159,11 +131,10 @@ def clear_dashboard_caches() -> None:
             cached_fn.clear()
         except Exception:
             pass
-    if _HAS_STREAMLIT_CACHE and st is not None:
-        try:
-            st.cache_data.clear()
-        except Exception:
-            pass
+    try:
+        st.cache_data.clear()
+    except Exception:
+        pass
 
 
 
@@ -177,9 +148,6 @@ def render_live_fragment(body_fn, *, min_interval: int = 1) -> None:
     lo = max(int(min_interval), int(getattr(config, "AUTO_REFRESH_MIN", 2)))
     hi = int(getattr(config, "AUTO_REFRESH_MAX", 30))
     interval = min(hi, max(lo, int(getattr(config, "AUTO_REFRESH", 5) or 5)))
-    if not _HAS_STREAMLIT_CACHE or st is None:
-        body_fn()
-        return
     key = (id(body_fn), interval)
     frag = _LIVE_FRAGMENTS.get(key)
     if frag is None:
@@ -249,11 +217,10 @@ def _get_cached_active_interface() -> str:
     if _cached_active_iface["time"] > 0.0 and (now - _cached_active_iface["time"]) < 30.0:
         return _cached_active_iface["name"]
     iface = "eth0"
-    if HAS_FOCUSOS:
-        try:
-            iface = get_active_network_interface() or "eth0"
-        except Exception:
-            pass
+    try:
+        iface = get_active_network_interface() or "eth0"
+    except Exception:
+        pass
     _cached_active_iface["name"] = iface
     _cached_active_iface["time"] = now
     return iface
@@ -334,11 +301,10 @@ def _cached_live_system_metrics(db_path: str) -> dict:
     running_procs = len(psutil.pids())
 
     active_iface = "eth0"
-    if HAS_FOCUSOS:
-        try:
-            active_iface = get_active_network_interface() or "eth0"
-        except Exception:
-            pass
+    try:
+        active_iface = get_active_network_interface() or "eth0"
+    except Exception:
+        pass
 
     mem_used_gb = round(mem.used / (1024**3), 2)
     mem_total_gb = round(mem.total / (1024**3), 1)
@@ -877,7 +843,6 @@ def _format_zscore_series_from_analytics(analytics: dict | None, end_time: float
 def _cached_blackbox_snapshot(
     scrub_minutes: int,
     bb_db_path: str,
-    telem_db_path: str,
     config_sig: tuple,
 ) -> dict:
     """
@@ -904,12 +869,8 @@ def _cached_blackbox_snapshot(
         try:
             conn = get_blackbox_conn(bb_db_path)
             rep = replay(conn, crash_time=end_time, window_minutes=window_minutes)
-            analytics = (
-                get_last_replay_analytics(end_time, window_minutes)
-                if get_last_replay_analytics is not None
-                else None
-            )
-            if analytics is None and analyze_window_numpy is not None:
+            analytics = get_last_replay_analytics(end_time, window_minutes)
+            if analytics is None:
                 rows = get_window_rows(conn, start_time, end_time)
                 analytics = analyze_window_numpy(rows)
         except Exception:
@@ -964,27 +925,13 @@ def _cached_blackbox_snapshot(
                 "zscore_series": zscore_series,
             }
 
-    # Fallback Z-score series from layer1_sys only when blackbox.db does not exist
-    zscore_series = _empty_zscore_series(end_time)
-    if not os.path.exists(bb_db_path) and os.path.exists(telem_db_path) and analyze_window_numpy is not None:
-        raw_rows = sqlite_queries.fetch_fallback_layer1_rows(telem_db_path, limit=1800)
-        filtered = []
-        for r in raw_rows:
-            ep = to_utc_epoch(r.get("timestamp"))
-            if ep is not None and start_time <= ep <= end_time:
-                r_copy = dict(r)
-                r_copy["timestamp"] = ep
-                filtered.append(r_copy)
-        if len(filtered) >= 3:
-            zscore_series = _format_zscore_series_from_analytics(analyze_window_numpy(filtered), end_time)
-
     return {
         "exists": False,
         "end_time": end_time,
         "replay": None,
         "incident_status": default_incident_status,
         "forensic_chain": [],
-        "zscore_series": zscore_series,
+        "zscore_series": _empty_zscore_series(end_time),
     }
 
 
@@ -992,7 +939,6 @@ def _get_blackbox_snapshot(scrub_minutes: int = 0) -> dict:
     return _cached_blackbox_snapshot(
         int(scrub_minutes),
         _resolve_blackbox_db_path(),
-        _resolve_db_path(),
         _blackbox_config_signature(),
     )
 

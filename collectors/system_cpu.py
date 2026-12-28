@@ -73,72 +73,39 @@ class SystemCpuMonitor:
         parsed = self._read_proc_stat()
         now = time.time()
 
-        if parsed:
-            host_raw, cores_raw = parsed
-            # user(0), nice(1), system(2), idle(3), iowait(4), irq(5), softirq(6), steal(7)
-            user = host_raw[0] + (host_raw[1] if len(host_raw) > 1 else 0.0)
-            system = host_raw[2] + (host_raw[5] if len(host_raw) > 5 else 0.0) + (host_raw[6] if len(host_raw) > 6 else 0.0)
-            idle = host_raw[3] if len(host_raw) > 3 else 0.0
-            iowait = host_raw[4] if len(host_raw) > 4 else 0.0
-            busy = user + system + (host_raw[7] if len(host_raw) > 7 else 0.0)
-            total = idle + iowait + busy
+        if parsed is None:
+            return None
 
-            cores_total = []
-            cores_busy = []
-            for c in cores_raw:
-                c_user = c[0] + (c[1] if len(c) > 1 else 0.0)
-                c_sys = c[2] + (c[5] if len(c) > 5 else 0.0) + (c[6] if len(c) > 6 else 0.0)
-                c_idle = (c[3] if len(c) > 3 else 0.0) + (c[4] if len(c) > 4 else 0.0)
-                c_busy = c_user + c_sys + (c[7] if len(c) > 7 else 0.0)
-                cores_total.append(c_idle + c_busy)
-                cores_busy.append(c_busy)
+        host_raw, cores_raw = parsed
+        # user(0), nice(1), system(2), idle(3), iowait(4), irq(5), softirq(6), steal(7)
+        user = host_raw[0] + (host_raw[1] if len(host_raw) > 1 else 0.0)
+        system = host_raw[2] + (host_raw[5] if len(host_raw) > 5 else 0.0) + (host_raw[6] if len(host_raw) > 6 else 0.0)
+        idle = host_raw[3] if len(host_raw) > 3 else 0.0
+        iowait = host_raw[4] if len(host_raw) > 4 else 0.0
+        busy = user + system + (host_raw[7] if len(host_raw) > 7 else 0.0)
+        total = idle + iowait + busy
 
-            return CpuReading(
-                timestamp=now,
-                total=total,
-                idle=idle + iowait,
-                busy=busy,
-                user=user,
-                system=system,
-                iowait=iowait,
-                cores_total=cores_total,
-                cores_busy=cores_busy
-            )
-        else:
-            # Fallback to psutil if /proc/stat is unavailable
-            try:
-                import psutil
-                times = psutil.cpu_times()
-                user = times.user + getattr(times, "nice", 0.0)
-                system = times.system + getattr(times, "irq", 0.0) + getattr(times, "softirq", 0.0)
-                idle = times.idle
-                iowait = getattr(times, "iowait", 0.0)
-                busy = user + system + getattr(times, "steal", 0.0)
-                total = idle + iowait + busy
+        cores_total = []
+        cores_busy = []
+        for c in cores_raw:
+            c_user = c[0] + (c[1] if len(c) > 1 else 0.0)
+            c_sys = c[2] + (c[5] if len(c) > 5 else 0.0) + (c[6] if len(c) > 6 else 0.0)
+            c_idle = (c[3] if len(c) > 3 else 0.0) + (c[4] if len(c) > 4 else 0.0)
+            c_busy = c_user + c_sys + (c[7] if len(c) > 7 else 0.0)
+            cores_total.append(c_idle + c_busy)
+            cores_busy.append(c_busy)
 
-                cores_total = []
-                cores_busy = []
-                for ct in psutil.cpu_times(percpu=True):
-                    cu = ct.user + getattr(ct, "nice", 0.0)
-                    cs = ct.system + getattr(ct, "irq", 0.0) + getattr(ct, "softirq", 0.0)
-                    ci = ct.idle + getattr(ct, "iowait", 0.0)
-                    cb = cu + cs + getattr(ct, "steal", 0.0)
-                    cores_total.append(ci + cb)
-                    cores_busy.append(cb)
-
-                return CpuReading(
-                    timestamp=now,
-                    total=total,
-                    idle=idle + iowait,
-                    busy=busy,
-                    user=user,
-                    system=system,
-                    iowait=iowait,
-                    cores_total=cores_total,
-                    cores_busy=cores_busy
-                )
-            except Exception:
-                return None
+        return CpuReading(
+            timestamp=now,
+            total=total,
+            idle=idle + iowait,
+            busy=busy,
+            user=user,
+            system=system,
+            iowait=iowait,
+            cores_total=cores_total,
+            cores_busy=cores_busy
+        )
 
     def sample(self, min_interval_sec: float = 0.05) -> dict:
         """

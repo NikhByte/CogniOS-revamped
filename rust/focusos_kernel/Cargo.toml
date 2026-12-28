@@ -2,19 +2,15 @@
 name = "focusos_kernel"
 version = "0.1.0"
 edition = "2021"
-description = "Rust PyO3 acceleration kernel for FocusOS 22-feature window reduction, RegexSet process matching, and attribution math"
+description = "CogniOS native kernel: /proc telemetry, process scanning, OS Doctor rules and BlackBox analysis"
 
 [lib]
 name = "focusos_kernel"
 crate-type = ["cdylib"]
 
 [dependencies]
-libc = "0.2"
 once_cell = "1.20"
 pyo3 = { version = "0.24", features = ["extension-module", "abi3-py310"] }
-regex = "1.11"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
 
 [profile.release]
 lto = true

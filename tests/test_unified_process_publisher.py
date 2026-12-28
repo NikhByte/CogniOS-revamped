@@ -2,116 +2,27 @@
 Verification suite for unified 1 Hz Python process polling (ProcessSnapshotPublisher):
   1. cProfile verification of zero io_counters / per-PID net_connections / cpu_percent calls
      and top-5-RAM-only num_fds() calls during Layer 2 snapshot generation
-  2. Direct /proc/net/{tcp,tcp6,udp,udp6} parsing parity (within 1e-4) against psutil.net_connections(kind='inet')
-  3. (pid, create_time) PID reuse CPU baseline and rolling 5-tick window reset tests
-  4. Layer 1 single-pass merge, self-noise exclusion parity, and schema preservation
-  5. Concurrent daemon threads: ~5 /proc sweeps per 5s and 95%-105% cpu_peak on a 1-core burner (no 2x aliasing)
-  6. FocusOS run_focus_loop 2.0s (+/- 0.3s) evaluation cadence and cpu_percent / memory_rss_mb attribution
-  7. Dashboard fresh SQLite telemetry read before offline ProcessMonitor fallback
+  2. (pid, create_time) PID reuse CPU baseline and rolling 5-tick window reset tests
+  3. Layer 1 single-pass merge, self-noise exclusion parity, and schema preservation
+  4. Concurrent daemon threads: ~5 /proc sweeps per 5s and 95%-105% cpu_peak on a 1-core burner (no 2x aliasing)
+  5. FocusOS run_focus_loop 2.0s (+/- 0.3s) evaluation cadence and cpu_percent / memory_rss_mb attribution
+  6. Dashboard fresh SQLite telemetry read before offline ProcessMonitor fallback
 """
 
 from __future__ import annotations
 
-from collections import namedtuple
 import os
-import socket
 import sqlite3
 import tempfile
 import time
 import unittest
 from unittest.mock import patch
 
-import psutil
-
-import collectors.layer1_system as layer1_system
 from collectors.process_monitor import (
     get_process_publisher,
 )
 import dashboard.data_provider as dp
 import db
-
-
-_CpuTimes = namedtuple("pcputimes", ["user", "system", "children_user", "children_system", "iowait"])
-_MemInfo = namedtuple("pmem", ["rss", "vms"])
-_CtxSw = namedtuple("pctxsw", ["voluntary", "involuntary"])
-
-
-class _FakeProc:
-    """Lightweight deterministic psutil.Process double for PID reuse and syscall accounting tests."""
-
-    def __init__(
-        self,
-        pid: int,
-        name: str,
-        create_time: float,
-        user_time: float,
-        sys_time: float = 0.0,
-        rss_mb: float = 64.0,
-        status: str = psutil.STATUS_RUNNING,
-        ppid: int = 1,
-        num_threads: int = 2,
-        invol_ctx: int = 10,
-        fds: int = 12,
-    ):
-        self.pid = pid
-        self._name = name
-        self._create_time = create_time
-        self._user_time = user_time
-        self._sys_time = sys_time
-        self._rss_bytes = int(rss_mb * 1024 * 1024)
-        self._status = status
-        self._ppid = ppid
-        self._num_threads = num_threads
-        self._invol_ctx = invol_ctx
-        self._fds = fds
-        self.fds_calls = 0
-
-    def create_time(self):
-        return self._create_time
-
-    def cpu_times(self):
-        return _CpuTimes(self._user_time, self._sys_time, 0.0, 0.0, 0.0)
-
-    def memory_info(self):
-        return _MemInfo(self._rss_bytes, self._rss_bytes * 2)
-
-    def name(self):
-        return self._name
-
-    def status(self):
-        return self._status
-
-    def ppid(self):
-        return self._ppid
-
-    def num_threads(self):
-        return self._num_threads
-
-    def num_ctx_switches(self):
-        return _CtxSw(5, self._invol_ctx)
-
-    def num_fds(self):
-        self.fds_calls += 1
-        return self._fds
-
-    def nice(self):
-        return 0
-
-    def cpu_affinity(self):
-        return [0]
-
-    # Poison discarded / aliased APIs so any accidental invocation fails loudly
-    def io_counters(self):
-        raise AssertionError("io_counters() must not be called")
-
-    def net_connections(self, *args, **kwargs):
-        raise AssertionError("per-PID net_connections() must not be called")
-
-    def memory_percent(self, *args, **kwargs):
-        raise AssertionError("per-PID memory_percent() must not be called")
-
-    def cpu_percent(self, *args, **kwargs):
-        raise AssertionError("shared psutil._pmap cpu_percent() must not be called")
 
 
 class TestUnifiedProcessPublisher(unittest.TestCase):
@@ -120,102 +31,6 @@ class TestUnifiedProcessPublisher(unittest.TestCase):
         pub = get_process_publisher()
         pub.stop(timeout=1.0)
         pub.reset()
-
-
-    def test_02_proc_net_udp_tcp_ratio_parity_1e4(self):
-        """Direct /proc/net/{tcp,tcp6,udp,udp6} parsing matches psutil.net_connections(kind='inet') within 1e-4."""
-        tcp_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        tcp_srv.bind(("127.0.0.1", 0))
-        tcp_srv.listen(1)
-        udp_s1 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        udp_s1.bind(("127.0.0.1", 0))
-        udp_s2 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        udp_s2.bind(("127.0.0.1", 0))
-        try:
-            # Verify live /proc/net ratio succeeds without calling psutil.net_connections
-            with patch("psutil.net_connections", side_effect=AssertionError("net_connections should not be called")):
-                live_ratio = layer1_system._read_udp_tcp_ratio("/proc/net")
-                metrics = layer1_system.collect_layer1_metrics()
-            self.assertGreaterEqual(live_ratio, 0.0)
-            self.assertIn("udp_tcp_ratio", metrics)
-        finally:
-            tcp_srv.close()
-            udp_s1.close()
-            udp_s2.close()
-
-        # Verify exact 1e-4 parity with psutil.net_connections on a deterministic procfs snapshot
-        # (Live /proc/net can contain root-owned SO_REUSEPORT sockets that psutil deduplicates when unprivileged.)
-        with tempfile.TemporaryDirectory() as tmp_proc:
-            net_dir = os.path.join(tmp_proc, "net")
-            os.makedirs(net_dir, exist_ok=True)
-            header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
-            with open(os.path.join(net_dir, "tcp"), "w") as f:
-                f.write(
-                    header
-                    + "".join(
-                        f"   {i}: 0100007F:{0x1F90 + i:04X} 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 {100 + i} 1 0\n"
-                        for i in range(5)
-                    )
-                )
-            with open(os.path.join(net_dir, "tcp6"), "w") as f:
-                f.write(
-                    header
-                    + "".join(
-                        f"   {i}: 00000000000000000000000001000000:{0x2000 + i:04X} 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 {200 + i} 1 0\n"
-                        for i in range(3)
-                    )
-                )
-            with open(os.path.join(net_dir, "udp"), "w") as f:
-                f.write(
-                    header
-                    + "".join(
-                        f"   {i}: 0100007F:{0x3000 + i:04X} 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 {300 + i} 1 0\n"
-                        for i in range(2)
-                    )
-                )
-            with open(os.path.join(net_dir, "udp6"), "w") as f:
-                f.write(
-                    header
-                    + "   0: 00000000000000000000000001000000:4000 00000000000000000000000000000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 400 1 0\n"
-                )
-
-            old_procfs = psutil.PROCFS_PATH
-            try:
-                psutil.PROCFS_PATH = tmp_proc
-                conns = psutil.net_connections(kind="inet")
-            finally:
-                psutil.PROCFS_PATH = old_procfs
-            tcp_count = sum(1 for c in conns if c.type == socket.SOCK_STREAM)
-            udp_count = sum(1 for c in conns if c.type == socket.SOCK_DGRAM)
-            expected_ratio = float(round(udp_count / max(1, tcp_count), 4))
-            actual_ratio = layer1_system._read_udp_tcp_ratio(net_dir)
-            self.assertLessEqual(abs(actual_ratio - expected_ratio), 1e-4)
-            self.assertAlmostEqual(actual_ratio, 0.375, places=4)
-
-        # Synthetic /proc/net fixture test (IPv4 + IPv6 + missing IPv6)
-        with tempfile.TemporaryDirectory() as tmpdir:
-            header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
-            entry = "   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12345 1 0000000000000000 100 0 0 10 0\n"
-            with open(os.path.join(tmpdir, "tcp"), "w") as f:
-                f.write(header + entry * 5)
-            with open(os.path.join(tmpdir, "tcp6"), "w") as f:
-                f.write(header + entry * 3)
-            with open(os.path.join(tmpdir, "udp"), "w") as f:
-                f.write(header + entry * 2)
-            with open(os.path.join(tmpdir, "udp6"), "w") as f:
-                f.write(header + entry * 1)
-
-            # 3 UDP / 8 TCP = 0.375
-            self.assertAlmostEqual(layer1_system._read_udp_tcp_ratio(tmpdir), 0.375, places=4)
-
-            # Zero TCP sockets -> denominator clamped to max(1, 0) == 1 -> 3.0
-            with open(os.path.join(tmpdir, "tcp"), "w") as f:
-                f.write(header)
-            os.remove(os.path.join(tmpdir, "tcp6"))
-            self.assertAlmostEqual(layer1_system._read_udp_tcp_ratio(tmpdir), 3.0, places=4)
-
-
-
 
 
     def test_07_dashboard_reads_fresh_sqlite_before_process_monitor_fallback(self):

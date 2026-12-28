@@ -19,7 +19,7 @@ import collectors.layer1_system as l1
 from collectors.process_monitor import ProcessSnapshotPublisher
 import dashboard.data_provider as dp
 import db
-from focusos.kernel import get_rust_kernel, is_rust_kernel_active
+from focusos.kernel import require_rust_kernel, is_rust_kernel_active
 from utils.helpers import format_utc_iso
 
 
@@ -192,7 +192,7 @@ class TestLayer1RustSnapshotCache(unittest.TestCase):
     def test_01_rust_fixture_1e6_parity_and_counter_reset_clamping(self):
         """RustLayer1Collector matches Python reference formulas within 1e-6 across multi-tick /proc + /sys fixtures."""
         self.assertTrue(is_rust_kernel_active(), "focusos_kernel Rust extension must be active")
-        kernel = get_rust_kernel()
+        kernel = require_rust_kernel()
 
         with tempfile.TemporaryDirectory() as tmpdir:
             proc_root = os.path.join(tmpdir, "proc")
@@ -328,12 +328,6 @@ class TestLayer1RustSnapshotCache(unittest.TestCase):
             ):
                 self.assertEqual(t2[rate_key], 0.0, f"Reset counter {rate_key} must clamp to 0.0")
 
-            # Cached snapshot freshness check
-            cached_fresh = collector.get_cached(max_age_sec=5.0, now_mono=16.0)
-            self.assertIsNotNone(cached_fresh)
-            self.assertEqual(cached_fresh["seq"], 3)
-            self.assertIsNone(collector.get_cached(max_age_sec=1.0, now_mono=16.0))
-
     def test_02_exact_public_dict_keys_match_cached_snapshot(self):
         """collect_layer1_metrics returns identical public dict keys under Rust and pure-Python fallback."""
         pub = ProcessSnapshotPublisher(interval_sec=1.0, window_ticks=5)
@@ -341,15 +335,10 @@ class TestLayer1RustSnapshotCache(unittest.TestCase):
 
         rs_metrics = l1.collect_layer1_metrics(process_snapshot=snap)
 
-        # Both Rust atomic store and Python snapshot cache are populated
+        # The Python snapshot cache is populated
         cached_py = l1.get_cached_layer1_snapshot(max_age_sec=5.0)
         self.assertIsNotNone(cached_py)
         self.assertEqual(set(cached_py.keys()), set(rs_metrics.keys()))
-
-        kernel = get_rust_kernel()
-        cached_rs = kernel.get_cached_linux_layer1_rs(max_age_sec=5.0)
-        self.assertIsNotNone(cached_rs)
-        self.assertGreaterEqual(cached_rs["seq"], 1)
 
     def test_03_concurrent_threads_mutex_and_atomic_snapshot_safety(self):
         """Concurrent threads calling collect_layer1_metrics and get_cached_layer1_snapshot remain thread-safe."""

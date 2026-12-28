@@ -383,20 +383,3 @@ def fetch_blackbox_heartbeat_row(bb_db_path: str, telem_db_path: str) -> tuple[f
         return (float(row[0]), int(row[1])) if row and row[0] is not None else None
     except Exception:
         return None
-
-
-def fetch_fallback_layer1_rows(telem_db_path: str, limit: int = 1800) -> list[dict]:
-    """Return ascending-time `layer1_sys` metric dicts when `blackbox.db` does not exist."""
-    if not telem_db_path or not os.path.exists(telem_db_path):
-        return []
-    try:
-        with open_ro_sqlite(telem_db_path, timeout=2.0) as conn:
-            cur = conn.execute(
-                "SELECT timestamp, cpu_usage_percent, memory_percent, swap_percent "
-                "FROM layer1_sys ORDER BY id DESC LIMIT ?",
-                (int(limit),),
-            )
-            cols = [d[0] for d in cur.description]
-            return [dict(zip(cols, r)) for r in cur.fetchall()][::-1]
-    except Exception:
-        return []

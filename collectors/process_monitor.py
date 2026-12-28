@@ -215,11 +215,6 @@ class ProcessSnapshotPublisher:
             )
 
     @property
-    def tick_count(self) -> int:
-        with self._lock:
-            return self._tick_seq
-
-    @property
     def delta_tick_count(self) -> int:
         with self._lock:
             return self._delta_tick_count

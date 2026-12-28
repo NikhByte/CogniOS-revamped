@@ -41,11 +41,6 @@ def is_rust_kernel_active() -> bool:
     return True
 
 
-def get_rust_kernel():
-    """Return the loaded focusos_kernel extension module."""
-    return _rust_kernel
-
-
 def require_rust_kernel():
     """Return the loaded focusos_kernel extension module."""
     return _rust_kernel

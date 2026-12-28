@@ -132,9 +132,6 @@ class StatefulKernelGuardrails:
     def reset(self) -> None:
         self._rust_eval.reset()
 
-    def get_persistence_counts(self) -> dict[str, int]:
-        return dict(self._rust_eval.get_persistence_counts())
-
     def evaluate(self, raw_features) -> dict:
         return dict(self._rust_eval.evaluate(_row_dict_to_ml_vector(_extract_raw_feature_row_dict(raw_features))))
 
@@ -175,10 +172,7 @@ _DEVIATION_FEATURES = {
     "cpu_freq": "cpu_frequency_deviation",
 }
 
-# NOTE: On macOS many Linux-only columns (nr_running_per_core, PSI, vmstat,
-# etc.) are always NULL.  We no longer filter rows by a "ready marker"
-# column because that would exclude every row on non-Linux platforms.
-# NULLs are safely coerced to 0.0.
+# NULL columns are safely coerced to 0.0.
 
 
 _OSD_READ_POOL = ReadOnlySqlitePool(max_handles_per_thread=4)

@@ -9,7 +9,7 @@ import os
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from utils.helpers import format_utc_iso
 from collectors.process_monitor import get_process_publisher
-from focusos.kernel import get_rust_kernel, require_rust_kernel
+from focusos.kernel import require_rust_kernel
 
 try:
     _CLK_TCK = float(os.sysconf("SC_CLK_TCK"))
@@ -21,63 +21,10 @@ try:
 except (AttributeError, ValueError, OSError):
     _PAGE_SIZE = 4096
 
-# ---------------------------------------------------------------------------
-# CogniOS internal self-telemetry noise suppression
-# Exclude the background daemon and dashboard runner so internal scripts
-# do not inflate CPU readings. Real user browsers (Chrome/Chromium/Firefox)
-# and development tools are preserved.
-# ---------------------------------------------------------------------------
-_EXCLUDE_EXACT_NAMES: frozenset = frozenset({
-    "chrome_crashpad_handler", "nacl_helper",
-    "chrome_sandbox",
-})
-_EXCLUDE_SUBSTRINGS: tuple = (
-    "cognios",          # any cognios_as_daemon / cognios_* variant
-    "streamlit",        # dashboard runner itself
-)
-
-
-
 logger = logging.getLogger(__name__)
 
 _SNAPSHOT_LOCK = threading.Lock()
 _LATEST_SNAPSHOT = None  # tuple[float, dict, dict] | None
-
-
-def _count_proc_net_sockets(path):
-    """Counts active socket entries in a /proc/net/{tcp,tcp6,udp,udp6} table (excluding header)."""
-    try:
-        with open(path, "rb") as f:
-            non_empty = sum(1 for line in f if line.strip())
-            return max(0, non_empty - 1)
-    except OSError:
-        return None
-
-
-def _read_udp_tcp_ratio(proc_net_dir="/proc/net"):
-    """Computes UDP/TCP socket ratio directly from /proc/net/{tcp,tcp6,udp,udp6} line counts."""
-    tcp_counts = [
-        _count_proc_net_sockets(os.path.join(proc_net_dir, proto))
-        for proto in ("tcp", "tcp6")
-    ]
-    udp_counts = [
-        _count_proc_net_sockets(os.path.join(proc_net_dir, proto))
-        for proto in ("udp", "udp6")
-    ]
-    if any(c is not None for c in tcp_counts + udp_counts):
-        tcp_count = sum(c for c in tcp_counts if c is not None)
-        udp_count = sum(c for c in udp_counts if c is not None)
-        return float(round(udp_count / max(1, tcp_count), 4))
-
-    # Fallback for non-Linux platforms without /proc/net
-    import socket
-    try:
-        conns = psutil.net_connections(kind="inet")
-        tcp_count = sum(1 for c in conns if c.type == socket.SOCK_STREAM)
-        udp_count = sum(1 for c in conns if c.type == socket.SOCK_DGRAM)
-        return float(round(udp_count / max(1, tcp_count), 4))
-    except (psutil.AccessDenied, PermissionError, OSError):
-        return 0.10
 
 
 def _copy_layer1_metrics(metrics: dict) -> dict:
@@ -120,12 +67,7 @@ def clear_layer1_snapshot_cache() -> None:
     global _LATEST_SNAPSHOT
     with _SNAPSHOT_LOCK:
         _LATEST_SNAPSHOT = None
-    kernel = get_rust_kernel()
-    if kernel is not None and hasattr(kernel, "reset_linux_layer1_state_rs"):
-        try:
-            kernel.reset_linux_layer1_state_rs()
-        except Exception:
-            pass
+    require_rust_kernel().reset_linux_layer1_state_rs()
 
 
 def _extract_process_snapshot_fields(snap):
@@ -198,10 +140,6 @@ def _collect_layer1_rust(snap):
     )
     timestamp = format_utc_iso(datetime.now(timezone.utc))
     disk_usage, temp_avg, temp_max, battery_percent = _read_non_proc_sensors()
-
-    udp_tcp_ratio = rs.get("udp_tcp_ratio")
-    if udp_tcp_ratio is None:
-        udp_tcp_ratio = _read_udp_tcp_ratio()
 
     net_bytes_sent = rs.get("net_bytes_sent")
     net_bytes_received = rs.get("net_bytes_received")
@@ -277,7 +215,7 @@ def _collect_layer1_rust(snap):
         "system_open_fds": rs.get("system_open_fds"),
         "thermal_throttling_events": rs.get("thermal_throttling_events"),
         "tcp_retrans_rate": rs.get("tcp_retrans_rate"),
-        "udp_tcp_ratio": udp_tcp_ratio,
+        "udp_tcp_ratio": rs.get("udp_tcp_ratio"),
     }
     meta = {
         "memory_total": rs.get("memory_total"),

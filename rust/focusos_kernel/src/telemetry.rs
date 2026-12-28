@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -180,7 +180,6 @@ struct Layer1DeltaState {
 
 struct SnapshotStore {
     state: Mutex<Layer1DeltaState>,
-    latest: RwLock<Option<Arc<Layer1ProcSnapshot>>>,
     seq: AtomicU64,
 }
 
@@ -188,7 +187,6 @@ impl SnapshotStore {
     fn new() -> Self {
         Self {
             state: Mutex::new(Layer1DeltaState::default()),
-            latest: RwLock::new(None),
             seq: AtomicU64::new(0),
         }
     }
@@ -197,30 +195,11 @@ impl SnapshotStore {
         if let Ok(mut guard) = self.state.lock() {
             *guard = Layer1DeltaState::default();
         }
-        if let Ok(mut snap_guard) = self.latest.write() {
-            *snap_guard = None;
-        }
     }
 
-    fn get_cached(&self, max_age_sec: Option<f64>, now_mono: f64) -> Option<Arc<Layer1ProcSnapshot>> {
-        let guard = self.latest.read().ok()?;
-        let arc = guard.as_ref()?.clone();
-        if let Some(max_age) = max_age_sec {
-            if (now_mono - arc.captured_mono) > max_age {
-                return None;
-            }
-        }
-        Some(arc)
-    }
-
-    fn publish(&self, mut snap: Layer1ProcSnapshot) -> Arc<Layer1ProcSnapshot> {
-        let next_seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
-        snap.seq = next_seq;
-        let arc = Arc::new(snap);
-        if let Ok(mut guard) = self.latest.write() {
-            *guard = Some(arc.clone());
-        }
-        arc
+    fn publish(&self, mut snap: Layer1ProcSnapshot) -> Layer1ProcSnapshot {
+        snap.seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
+        snap
     }
 }
 
@@ -714,7 +693,7 @@ fn collect_into_store(
     cores_override: Option<usize>,
     clk_tck: f64,
     swap_page_bytes: u64,
-) -> Arc<Layer1ProcSnapshot> {
+) -> Layer1ProcSnapshot {
     let mut guard = store.state.lock().unwrap_or_else(|e| e.into_inner());
 
     let mut now_mono = now_mono_override.unwrap_or_else(monotonic_now_sec);
@@ -1145,21 +1124,6 @@ pub fn sample_linux_layer1_rs(
 }
 
 #[pyfunction]
-#[pyo3(signature = (max_age_sec=Some(5.0), now_mono=None))]
-pub fn get_cached_linux_layer1_rs(
-    py: Python<'_>,
-    max_age_sec: Option<f64>,
-    now_mono: Option<f64>,
-) -> PyResult<Option<Py<PyDict>>> {
-    let now = now_mono.unwrap_or_else(monotonic_now_sec);
-    let cached = py.allow_threads(|| GLOBAL_STORE.get_cached(max_age_sec, now));
-    match cached {
-        Some(snap) => Ok(Some(snapshot_to_pydict(py, &snap)?)),
-        None => Ok(None),
-    }
-}
-
-#[pyfunction]
 pub fn reset_linux_layer1_state_rs(py: Python<'_>) {
     py.allow_threads(|| GLOBAL_STORE.reset());
 }
@@ -1218,21 +1182,6 @@ impl RustLayer1Collector {
             )
         });
         snapshot_to_pydict(py, &snap)
-    }
-
-    #[pyo3(signature = (max_age_sec=Some(5.0), now_mono=None))]
-    fn get_cached(
-        &self,
-        py: Python<'_>,
-        max_age_sec: Option<f64>,
-        now_mono: Option<f64>,
-    ) -> PyResult<Option<Py<PyDict>>> {
-        let now = now_mono.unwrap_or_else(monotonic_now_sec);
-        let cached = py.allow_threads(|| self.store.get_cached(max_age_sec, now));
-        match cached {
-            Some(snap) => Ok(Some(snapshot_to_pydict(py, &snap)?)),
-            None => Ok(None),
-        }
     }
 
     fn reset(&self, py: Python<'_>) {
@@ -1386,7 +1335,7 @@ mod tests {
     }
 
     #[test]
-    fn test_proc_sys_parsing_monotonic_deltas_and_atomic_cache() {
+    fn test_proc_sys_parsing_monotonic_deltas() {
         let base = make_temp_dir("deltas");
         let proc_root = base.join("proc");
         let sys_root = base.join("sys");
@@ -1448,11 +1397,6 @@ mod tests {
         assert!((s1.io_latency.unwrap() - 5.0).abs() < 1e-6);
         // net: +1.5 MB over 2s -> 0.75 MB/s
         assert!((s1.net_rate_mb_s.unwrap() - 0.75).abs() < 1e-6);
-
-        // Atomic cached snapshot read
-        let cached = store.get_cached(Some(5.0), 14.0).unwrap();
-        assert_eq!(cached.seq, 2);
-        assert!(store.get_cached(Some(1.0), 14.0).is_none());
 
         let _ = fs::remove_dir_all(&base);
     }

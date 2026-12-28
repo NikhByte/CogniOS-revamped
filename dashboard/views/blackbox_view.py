@@ -2,15 +2,11 @@
 
 import os
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 import dashboard.data_provider as dp
 import config
 
-try:
-    import plotly.graph_objects as go
-    HAS_PLOTLY = True
-except ImportError:
-    HAS_PLOTLY = False
 
 
 def _on_scrub_preset(offset_minutes: int):
@@ -454,7 +450,7 @@ def _render_fragment():
                 </div>
             """, unsafe_allow_html=True)
 
-            if HAS_PLOTLY and len(x_vals) > 0:
+            if len(x_vals) > 0:
                 fig = go.Figure()
 
                 # CPU Z-Score line

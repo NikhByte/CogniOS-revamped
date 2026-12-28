@@ -167,7 +167,6 @@ _DASHBOARD_CSS = """
     i.fa-list-check::before { content: 'checklist'; }
     i.fa-heart-pulse::before { content: 'monitor_heart'; }
     i.fa-hard-drive::before { content: 'hard_drive'; }
-    i.fa-gauge-high::before { content: 'speed'; }
     i.fa-fire-flame-curved::before { content: 'local_fire_department'; }
     i.fa-circle::before { content: 'circle'; }
     i.fa-chart-line::before { content: 'show_chart'; }
@@ -552,21 +551,6 @@ _DASHBOARD_CSS = """
         box-shadow: 0 0 20px rgba(239, 68, 68, 0.5) !important;
     }
 
-    /* Synthesize Diagnosis Button Wrapper */
-    .synth-btn-box div.stButton > button {
-        background: linear-gradient(135deg, rgba(0, 245, 196, 0.2) 0%, rgba(14, 165, 233, 0.15) 100%) !important;
-        color: #00f5c4 !important;
-        border: 1px solid rgba(0, 245, 196, 0.4) !important;
-        font-weight: 700 !important;
-        font-family: 'Plus Jakarta Sans', system-ui, -apple-system, 'Segoe UI', 'Noto Sans', sans-serif !important;
-    }
-    .synth-btn-box div.stButton > button:hover {
-        background: linear-gradient(135deg, rgba(0, 245, 196, 0.35) 0%, rgba(14, 165, 233, 0.28) 100%) !important;
-        color: #ffffff !important;
-        border-color: #00f5c4 !important;
-        box-shadow: 0 0 20px rgba(0, 245, 196, 0.4) !important;
-    }
-
     /* --- AI Response Terminal Container Styling --- */
     .ai-response-container {
         background: linear-gradient(180deg, #090f19 0%, #060a12 100%) !important;
@@ -631,24 +615,6 @@ _DASHBOARD_CSS = """
 
     .ai-response-container p {
         margin-bottom: 10px !important;
-    }
-
-    /* PID Heatmap Tile Buttons in OS Doctor */
-    .pid-tile-box div.stButton > button {
-        background: #0e1522 !important;
-        color: #00f5c4 !important;
-        border: 1px solid #1a273b !important;
-        border-radius: 8px !important;
-        padding: 10px 4px !important;
-        font-family: 'JetBrains Mono', ui-monospace, 'DejaVu Sans Mono', 'Liberation Mono', monospace !important;
-        font-size: 13px !important;
-        font-weight: 700 !important;
-        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25) !important;
-    }
-    .pid-tile-box div.stButton > button:hover {
-        background: #162134 !important;
-        border-color: #00f5c4 !important;
-        box-shadow: 0 0 14px rgba(0, 245, 196, 0.4) !important;
     }
 
     /* Status Card Footer */
@@ -1063,13 +1029,6 @@ _DASHBOARD_CSS = """
         width: 100% !important;
     }
 
-    /* FocusOS & Metrics 4-quad grid */
-    .cognios-metrics-quad {
-        display: grid;
-        grid-template-columns: repeat(4, 1fr);
-        gap: 12px;
-    }
-
     /* ==========================================================================
        CONTAINER QUERIES on main content block (reacts to sidebar open/close)
        ========================================================================== */
@@ -1136,10 +1095,6 @@ _DASHBOARD_CSS = """
             width: auto !important;
             min-width: 0 !important;
             flex: 1 1 0% !important;
-        }
-
-        .cognios-metrics-quad {
-            grid-template-columns: repeat(2, 1fr) !important;
         }
     }
 
@@ -1226,10 +1181,6 @@ _DASHBOARD_CSS = """
             width: auto !important;
             min-width: 0 !important;
             flex: 1 1 0% !important;
-        }
-
-        .cognios-metrics-quad {
-            grid-template-columns: repeat(2, 1fr) !important;
         }
     }
 
@@ -1322,9 +1273,6 @@ _DASHBOARD_CSS = """
         }
         .cognios-metric-val {
             font-size: 22px !important;
-        }
-        .cognios-metrics-quad {
-            grid-template-columns: 1fr !important;
         }
     }
 </style>

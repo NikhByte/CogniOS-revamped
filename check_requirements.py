@@ -171,7 +171,7 @@ def check_missing_packages(req_file: str = None) -> list[tuple[str, str]]:
     return missing
 
 
-def _print_setup_instructions(req_file: str | None = None) -> None:
+def _print_setup_instructions() -> None:
     """Tell the user how to install dependencies; this module never installs anything."""
     print(
         "\n[!] Dependencies are missing. Install them, then run again:\n"
@@ -189,7 +189,7 @@ def ensure_requirements(quiet: bool = False) -> bool:
     req_file = get_requirements_filepath()
     if not os.path.isfile(req_file):
         print(f"[!] Requirements file not found: {req_file}")
-        _print_setup_instructions(req_file)
+        _print_setup_instructions()
         return False
 
     missing_items = check_missing_packages(req_file)
@@ -201,7 +201,7 @@ def ensure_requirements(quiet: bool = False) -> bool:
 
     missing_pkgs = [pkg for _req, pkg in missing_items]
     print(f"[!] Missing or outdated packages ({len(missing_pkgs)}): {', '.join(missing_pkgs)}")
-    _print_setup_instructions(req_file)
+    _print_setup_instructions()
     return False
 
 

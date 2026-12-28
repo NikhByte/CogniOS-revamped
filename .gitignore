@@ -1,7 +1,6 @@
-# Python & Environments
+# Python and environments
 __pycache__/
 *.py[cod]
-*$py.class
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
@@ -10,79 +9,40 @@ venv/
 env/
 .conda/
 
-# Environment & Secret Files (IMPORTANT)
+# Secrets and local settings
 .env
 .env.local
 *.env
 config.ini
+config_overrides.json
 
-# SQLite Databases & WAL/SHM artifacts
-*.db
-*.db-shm
-*.db-wal
+# SQLite databases
+*.db*
 *.sqlite
 *.sqlite3
-cognios_telemetry.db*
-focusos_telemetry.db*
-alerts.db*
-blackbox.db*
-blackbox/blackbox.db-shm
-blackbox/blackbox.db-wal
 
-# Local data and generated artifacts
+# Runtime files
+.cognios_daemon.pid
+os_doctor/baseline.json
+logs/
+*.log
+
+# Local data and notes
 data/cognios.db
 data/models/*.pt
 data/traces/*
-!data/traces/.gitkeep
-!data/models/.gitkeep
 ui-overhead-results/
 hist.md
-.cognios_daemon.pid
+/Evolution of Blackbox
+os_doctor/host_models/
 
-config_overrides.json
-
-# Logs
-logs/
-*.log
-telemetry_daemon.log
-dashboard.log
-
-# OS / IDE
+# OS, editor and Streamlit
 .DS_Store
 .vscode/
 .idea/
-
-# Ignore SQLite database files
-*.db
-*.sqlite3
-*.sqlite
-
-# Logs
-logs/
-
-# Environment and secret files
-.env
-.env.local 
-*.env 
-
-.DS_Store
-*.db-shm
-*.db-wal
-# -shm, -wal files
-cognios_telemetry.db-shm
-cognios_telemetry.db-wal
-blackbox.db-shm
-blackbox.db-wal
-/Evolution of Blackbox
 .streamlit/*
 !.streamlit/config.toml
 
-# Rust / PyO3 build artifacts
+# Rust build artifacts
 target/
-rust/**/target/
 *.so
-
-# Runtime host-adapted OS Doctor baseline artifacts (keep shipped os_doctor/models/ clean)
-os_doctor/host_models/
-
-os_doctor/baseline.json

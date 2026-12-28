@@ -355,10 +355,6 @@ def call_llm(user_prompt: str, retries: int = 2) -> Optional[str]:
         offline_fallback=None,
     )
 
-# Alias for backward compatibility (delegates dynamically so patching either works)
-def call_gemma(user_prompt: str, retries: int = 2) -> Optional[str]:
-    return call_llm(user_prompt, retries=retries)
-
 
 def parse_llm_response(raw_text: Optional[str]) -> dict:
     if not raw_text or not raw_text.strip():
@@ -519,7 +515,7 @@ def process_alert(conn, alert_id, metadata_json, data_json):
         })
     else:
         prompt = build_polish_prompt(explanation_fields, top_process, top_metrics)
-        raw_response = call_gemma(prompt)
+        raw_response = call_llm(prompt)
         if raw_response is not None and raw_response.strip():
             polished = parse_llm_response(raw_response)
             valid_polish = {

@@ -549,9 +549,7 @@ fn focusos_kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(engineer_os_doctor_sys_rs, m)?)?;
     m.add_function(wrap_pyfunction!(blackbox_analyze_metrics_rs, m)?)?;
     m.add_function(wrap_pyfunction!(telemetry::sample_linux_layer1_rs, m)?)?;
-    m.add_function(wrap_pyfunction!(telemetry::get_cached_linux_layer1_rs, m)?)?;
     m.add_function(wrap_pyfunction!(telemetry::reset_linux_layer1_state_rs, m)?)?;
-    m.add_function(wrap_pyfunction!(os_doctor_core::evaluate_kernel_guardrails_rs, m)?)?;
     m.add_class::<proc_scanner::RustProcScanner>()?;
     m.add_class::<telemetry::RustLayer1Collector>()?;
     m.add_class::<os_doctor_core::RustKernelGuardrailEvaluator>()?;

@@ -57,9 +57,6 @@ When diagnosing performance issues or anomalies within your domain:
 3. Provide specific, actionable mitigation steps.
 """
 
-# Legacy SYSTEM_PROMPT kept for backward compatibility
-SYSTEM_PROMPT = GUARDRAIL_SYSTEM_PROMPT
-
 
 # ============================================================================
 # INPUT VALIDATION - Off-topic detection
@@ -240,7 +237,7 @@ def query_telemetry(
         bounded_history = (prior_history + [user_msg])[-MAX_CHAT_HISTORY:]
         response = ask_groq(
             user_content='',
-            system_prompt=SYSTEM_PROMPT,
+            system_prompt=GUARDRAIL_SYSTEM_PROMPT,
             model=model,
             stream=stream,
             api_key=api_key,
@@ -310,7 +307,7 @@ def _resolve_groq_model(model: str | None) -> str:
 
 def ask_groq(
     user_content: str,
-    system_prompt: str = SYSTEM_PROMPT,
+    system_prompt: str = GUARDRAIL_SYSTEM_PROMPT,
     model: str | None = None,
     stream: bool = True,
     api_key: str | None = None,

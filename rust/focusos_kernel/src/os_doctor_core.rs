@@ -200,24 +200,6 @@ fn build_guardrail_pydict<'py>(
     Ok(out)
 }
 
-#[pyfunction]
-pub fn evaluate_kernel_guardrails_rs<'py>(
-    py: Python<'py>,
-    raw_24: Vec<f64>,
-) -> PyResult<Bound<'py, PyDict>> {
-    if raw_24.len() != 24 {
-        return Err(PyValueError::new_err(format!(
-            "evaluate_kernel_guardrails_rs expects 24 features, got {}",
-            raw_24.len()
-        )));
-    }
-    let (triggered, violations, score) = py.allow_threads(|| {
-        let v = evaluate_single_tick_core(&raw_24, false);
-        finalize_guardrail_result(v)
-    });
-    build_guardrail_pydict(py, triggered, &violations, score, None)
-}
-
 struct GuardrailState {
     persistence_ticks: usize,
     dvfs_thermal_cooldown: usize,
@@ -419,18 +401,6 @@ impl RustKernelGuardrailEvaluator {
             guard.evaluate(&raw_24)
         });
         build_guardrail_pydict(py, triggered, &violations, score, Some(counts))
-    }
-
-    pub fn get_persistence_counts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let counts = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.counts()
-        };
-        let d = PyDict::new(py);
-        for (k, v) in counts {
-            d.set_item(k, v)?;
-        }
-        Ok(d)
     }
 
     pub fn reset(&self) {

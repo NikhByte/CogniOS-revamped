@@ -1410,13 +1410,6 @@ impl RustProcScanner {
             guard.reset();
         });
     }
-
-    fn tracked_count(&self, py: Python<'_>) -> usize {
-        py.allow_threads(|| {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.tracked.len()
-        })
-    }
 }
 
 #[cfg(test)]

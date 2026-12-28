@@ -25,7 +25,7 @@ from collectors.process_monitor import (
     ProcessMonitor,
     ProcessSnapshotPublisher,
 )
-from focusos.kernel import get_rust_kernel, is_rust_kernel_active
+from focusos.kernel import require_rust_kernel, is_rust_kernel_active
 
 
 def _write_fake_pid(
@@ -90,7 +90,7 @@ class TestRustProcScanner(unittest.TestCase):
     def test_01_stat_last_paren_status_cmdline_and_exclusions(self):
         """Parses /proc/<pid>/stat past the last ')' delimiter, status fields, and exclusion rules."""
         self.assertTrue(is_rust_kernel_active(), "focusos_kernel Rust extension must be active")
-        kernel = get_rust_kernel()
+        kernel = require_rust_kernel()
 
         with tempfile.TemporaryDirectory() as tmpdir:
             _init_fake_proc_root(tmpdir)
@@ -207,7 +207,7 @@ class TestRustProcScanner(unittest.TestCase):
 
     def test_02_pid_reuse_and_rolling_5tick_peaks_and_top5_fds(self):
         """(pid, starttime) resets baselines on PID reuse, computes 5-tick peaks, and counts /proc/<pid>/fd ONLY for top-5 RAM."""
-        kernel = get_rust_kernel()
+        kernel = require_rust_kernel()
 
         with tempfile.TemporaryDirectory() as tmpdir:
             _init_fake_proc_root(tmpdir)
@@ -336,11 +336,11 @@ class TestRustProcScanner(unittest.TestCase):
         stale_pub = ProcessSnapshotPublisher(interval_sec=1.0, window_ticks=5)
         stale_pub.tick(collect_layer1_status=False)
         stale_pub.tick(collect_layer1_status=False)
-        self.assertEqual(stale_pub.tick_count, 2)
+        self.assertEqual(stale_pub._tick_seq, 2)
         stale_pub._latest_mono = time.monotonic() - 10.0
         try:
             stale_pub.start()
-            self.assertEqual(stale_pub.tick_count, 1)
+            self.assertEqual(stale_pub._tick_seq, 1)
         finally:
             stale_pub.stop(timeout=1.0)
 

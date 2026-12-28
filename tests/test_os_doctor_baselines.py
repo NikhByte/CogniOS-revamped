@@ -16,103 +16,6 @@ from os_doctor.featuring import (
 )
 
 
-# All 16 Linux features that had 0 splits in the previously shipped macOS-trained models.
-PREVIOUSLY_BLIND_LINUX_FEATURES = {
-    "nr_running_per_core": 6.5,
-    "involuntary_context_switch_rate": 18000.0,
-    "uninterruptible_d_state_count": 4.0,
-    "cpu_iowait_time": 35.0,
-    "cpu_psi_some_avg10": 40.0,
-    "memory_psi_full_avg10": 8.5,
-    "direct_reclaim_rate": 45.0,
-    "major_page_fault_rate": 60.0,
-    "swap_out_rate": 12.0,
-    "io_psi_some_avg10": 35.0,
-    "io_psi_full_avg10": 15.0,
-    "open_fds_gradient": 55.0,
-    "zombie_process_count": 9.0,
-    "cpu_frequency_deviation": -900.0,
-    "thermal_throttling_events": 4.0,
-    "tcp_retrans_rate": 18.0,
-}
-
-
-def _populate_telemetry_db(db_path: str, workload_row: dict, n_sys: int = 125, n_proc: int = 26) -> None:
-    """Populate a minimal SQLite telemetry DB (layer1_sys + layer2_proc) for end-to-end flag_anomaly tests."""
-    conn = db.create_connection(db_path)
-    db.init_layer2_db(conn)
-    base_ts = datetime.now(timezone.utc) - timedelta(seconds=n_sys)
-
-    for i in range(n_sys):
-        ts = (base_ts + timedelta(seconds=i)).isoformat()
-        db.write_layer1(
-            conn,
-            ts,
-            workload_row["cpu_usage_percent"],
-            2800.0 + (workload_row["cpu_frequency_deviation"] if i == n_sys - 1 else 0.0),
-            100.0 + i,
-            20.0 + i * 0.2,
-            500.0 + i,
-            workload_row["cpu_iowait_time"],
-            120.0 + i,
-            1000 + i * 50,
-            workload_row["memory_percent"],
-            4 * 1024 * 1024 * 1024,
-            4 * 1024 * 1024 * 1024,
-            1024 * 1024 * 1024,
-            256 * 1024 * 1024,
-            2.0,
-            0,
-            0,
-            45.0,
-            workload_row["disk_read_mb_s"],
-            workload_row["disk_write_mb_s"],
-            100 + i,
-            100 + i,
-            0.5,
-            0.2,
-            0.2,
-            220,
-            2,
-            218,
-            int(workload_row["zombie_process_count"]),
-            52.0,
-            58.0,
-            95.0,
-            0.05,
-            10000 + i * 100,
-            20000 + i * 200,
-            100 + i,
-            200 + i,
-            0,
-            0,
-            "[]",
-            180,
-            nr_running_per_core=workload_row["nr_running_per_core"],
-            involuntary_context_switch_rate=workload_row["involuntary_context_switch_rate"],
-            uninterruptible_d_state_count=int(workload_row["uninterruptible_d_state_count"]),
-            cpu_iowait_percent=workload_row["cpu_iowait_time"],
-            cpu_psi_some_avg10=workload_row["cpu_psi_some_avg10"],
-            memory_psi_full_avg10=workload_row["memory_psi_full_avg10"],
-            io_psi_some_avg10=workload_row["io_psi_some_avg10"],
-            io_psi_full_avg10=workload_row["io_psi_full_avg10"],
-            direct_reclaim_rate=workload_row["direct_reclaim_rate"],
-            major_page_fault_rate=workload_row["major_page_fault_rate"],
-            swap_out_rate=workload_row["swap_out_rate"],
-            io_latency=workload_row["io_latency"],
-            system_open_fds=1200 + (int(workload_row["open_fds_gradient"]) if i == n_sys - 1 else 0),
-            thermal_throttling_events=workload_row["thermal_throttling_events"],
-            tcp_retrans_rate=workload_row["tcp_retrans_rate"],
-            udp_tcp_ratio=0.12,
-        )
-
-    top_cpu = [{"pid": 4242, "ppid": 1, "name": "app_worker", "status": "running", "cpu_peak": workload_row["cpu_usage_percent"]}]
-    top_mem = [{"pid": 4242, "ppid": 1, "name": "app_worker", "status": "running", "ram_peak": 512.0, "open_fds": 64}]
-    for _ in range(n_proc):
-        db.write_layer2(conn, top_cpu, top_mem)
-    conn.close()
-
-
 class TestOSDoctorBaselines(unittest.TestCase):
     """End-to-end validation of Linux baselines, rolling IQR calibration, and kernel guardrails."""
 
@@ -170,7 +73,7 @@ class TestOSDoctorBaselines(unittest.TestCase):
                  patch.object(llm_layer, "notify_critical", lambda *a, **k: None), \
                  patch.object(
                      llm_layer,
-                     "call_gemma",
+                     "call_llm",
                      return_value=json.dumps({
                          "cause": "Processes blocked in D-state under heavy block I/O stall.",
                          "suggested_action": "Inspect stuck tasks with 'iotop -o' and 'ps -eo stat,pid,comm'.",
