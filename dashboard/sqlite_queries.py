@@ -138,6 +138,17 @@ def fetch_latest_layer2_row(db_path: str) -> dict | None:
         return None
 
 
+def gauge_score(anomaly_score: float) -> int:
+    """Alert score -> gauge 0-100. Alerts score -0.15 (mild) .. -0.35 (severe), which maps
+    to 50 .. 99, so a mild alert reads ELEVATED and only a severe one reads HIGH RISK."""
+    a = abs(anomaly_score)
+    if a <= 0.15:
+        value = 15 + (a / 0.15) * 35
+    else:
+        value = 50 + (min(a, 0.35) - 0.15) / 0.20 * 49
+    return int(min(99, max(15, round(value))))
+
+
 def fetch_os_doctor_anomaly_inputs(
     alerts_db_path: str,
     telem_db_path: str,
@@ -166,7 +177,7 @@ def fetch_os_doctor_anomaly_inputs(
                         data_obj = json.loads(row[0])
                         anom_score = data_obj.get("anomaly_score") if isinstance(data_obj, dict) else None
                         if anom_score is not None:
-                            score = min(99, max(15, int(abs(float(anom_score)) * 450)))
+                            score = gauge_score(float(anom_score))
                             has_alert = True
 
         if telem_db_path and os.path.exists(telem_db_path):

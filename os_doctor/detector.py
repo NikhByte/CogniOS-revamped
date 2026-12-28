@@ -23,8 +23,8 @@ import time
 import numpy as np
 
 import config
-from os_doctor.alerts_db import write_to_alerts_table
-from os_doctor.culprit import sample_top_io_process
+from os_doctor.alerts_db import refresh_alert_row, write_to_alerts_table
+from os_doctor.culprit import sample_top_cpu_group, sample_top_io_process
 from os_doctor.explain import FEATURE_DOMAIN, primary_trigger
 from os_doctor.featuring import (
     CONTINUOUS_LINUX_FEATURES,
@@ -41,6 +41,21 @@ _FEATURE_INDEX = {name: i for i, name in enumerate(ML_FEATURES)}
 _MAD_TO_SIGMA_IQR = 1.349  # IQR of a normal distribution is 1.349 sigma
 _MIN_PRESSURE = 1.0  # percent; below this a PSI value is noise even if it beats its p75
 _STATE_VERSION = 1
+
+
+def _is_harmful(name: str, z: float) -> bool:
+    """Only a move in the bad direction is a problem. Less CPU, freed memory, threads
+    ending or a falling gradient are never issues; a slower CPU clock (heat) is."""
+    if name == "cpu_frequency_deviation":
+        return z < 0
+    return z > 0
+
+
+def learned_score(z: float, z_threshold: float) -> float:
+    """Map how far past the threshold the worst deviation is to -0.15 (just over) .. -0.35
+    (100x over), on a log scale, so the gauge shows how bad it is instead of always 99."""
+    ratio = max(1.0, abs(z) / max(z_threshold, 1e-9))
+    return -round(0.15 + 0.20 * min(1.0, math.log10(ratio) / 2.0), 4)
 
 
 class HostBaseline:
@@ -192,8 +207,7 @@ class Detector:
             high = {
                 name for name in LEARNED_FEATURES
                 if math.isfinite(z[_FEATURE_INDEX[name]]) and abs(z[_FEATURE_INDEX[name]]) >= self.z_threshold
-                # A CPU running faster than usual (turbo) is never a problem.
-                and not (name == "cpu_frequency_deviation" and z[_FEATURE_INDEX[name]] > 0)
+                and _is_harmful(name, float(z[_FEATURE_INDEX[name]]))
             }
             for name in list(self._streak):
                 if name not in high:
@@ -212,8 +226,7 @@ class Detector:
         if not learned:
             return None
         learned.sort(key=lambda item: abs(item["z"]), reverse=True)
-        ratio = abs(learned[0]["z"]) / self.z_threshold
-        score = -round(min(0.35, max(0.15, 0.08 + 0.07 * ratio)), 4)
+        score = learned_score(learned[0]["z"], self.z_threshold)
         return self._payload(raw, vec, score, [], learned)
 
     def _payload(self, raw: dict, vec: np.ndarray, score: float, violations: list, learned: list) -> dict:
@@ -241,11 +254,16 @@ def flag_anomaly(
     max_ticks: int | None = None,
     poll_interval: float | None = None,
     alert_writer=write_to_alerts_table,
+    alert_refresher=refresh_alert_row,
     detector: Detector | None = None,
     state_path: str | None = None,
 ):
     """Poll ``payload_provider() -> (raw_df, _, metadata)`` and write alerts. Returns tick results
-    when ``max_ticks`` is given (tests), otherwise runs until ``stop_event`` is set."""
+    when ``max_ticks`` is given (tests), otherwise runs until ``stop_event`` is set.
+
+    One incident is one alert row: while the same trigger keeps firing (gaps shorter than
+    ``OS_DOCTOR_INCIDENT_GAP_SEC``), the existing row is refreshed instead of adding a new
+    row, diagnosis and notification every tick."""
     interval = float(poll_interval if poll_interval is not None else getattr(config, "ANOMALY_CHECK_INTERVAL_SEC", 5))
     path = state_path if state_path is not None else baseline_progress_path()
     det = detector or Detector()
@@ -253,6 +271,8 @@ def flag_anomaly(
         det.baseline.load(path)
     last_save = time.monotonic()
     last_marker = None
+    gap = float(getattr(config, "OS_DOCTOR_INCIDENT_GAP_SEC", 60))
+    incident: dict | None = None  # {"key", "id", "last", "first_seen", "repeats", "culprit"}
     results: list[dict] = []
     ticks = 0
     while stop_event is None or not stop_event.is_set():
@@ -264,9 +284,7 @@ def flag_anomaly(
                 last_marker = marker
                 alert = det.check(vec)
                 if alert is not None:
-                    _attach_io_culprit(alert)
-                if alert is not None and alert_writer is not None:
-                    alert_writer(alert, metadata)
+                    incident = _record_alert(alert, metadata, incident, gap, alert_writer, alert_refresher)
                 if max_ticks is not None:
                     results.append({"alert": alert, "baseline_ready": det.baseline.ready})
         except Exception as exc:  # keep the thread alive on a single bad tick
@@ -287,16 +305,49 @@ def flag_anomaly(
     return results
 
 
-def _attach_io_culprit(alert: dict) -> None:
-    """For disk-related alerts, name the process that is doing the I/O right now."""
+def _record_alert(alert: dict, metadata, incident: dict | None, gap: float, writer, refresher) -> dict | None:
+    """Write a new alert row, or refresh the open one when it is the same incident."""
     trigger = primary_trigger(alert)
-    if trigger and FEATURE_DOMAIN.get(trigger[0]) == "io":
-        try:
-            culprit = sample_top_io_process(window_sec=1.0)
-        except OSError:
-            culprit = None
-        if culprit:
-            alert["culprit"] = culprit
+    key = trigger[0] if trigger else alert.get("trigger")
+    now = time.monotonic()
+    same = (
+        incident is not None
+        and incident["key"] == key
+        and incident["id"] is not None
+        and refresher is not None
+        and now - incident["last"] <= gap
+    )
+    if same:
+        incident["last"] = now
+        incident["repeats"] += 1
+        if incident.get("culprit"):
+            alert["culprit"] = incident["culprit"]
+        alert["first_seen"] = incident["first_seen"]
+        alert["repeats"] = incident["repeats"]
+        refresher(incident["id"], alert, metadata)
+        return incident
+
+    _attach_culprit(alert)
+    alert["first_seen"] = time.time()
+    alert["repeats"] = 1
+    row_id = writer(alert, metadata) if writer is not None else None
+    return {"key": key, "id": row_id, "last": now, "first_seen": alert["first_seen"],
+            "repeats": 1, "culprit": alert.get("culprit")}
+
+
+def _attach_culprit(alert: dict) -> None:
+    """Name the process (or group of same-named processes) using the stressed resource now."""
+    trigger = primary_trigger(alert)
+    domain = FEATURE_DOMAIN.get(trigger[0]) if trigger else None
+    sampler = {"io": sample_top_io_process, "cpu": sample_top_cpu_group}.get(domain)
+    if sampler is None:
+        return
+    try:
+        culprit = sampler(window_sec=1.0)
+    except OSError:
+        culprit = None
+    if culprit:
+        alert["culprit"] = culprit
 
 
 def _safe_save(baseline: HostBaseline, path: str) -> None:

@@ -179,6 +179,8 @@ def select_culprit(feature: str, payload: dict, metadata: dict) -> dict | None:
     domain = FEATURE_DOMAIN.get(feature)
     if domain == "io":
         return payload.get("culprit") or None
+    if domain == "cpu" and payload.get("culprit"):
+        return payload["culprit"]
     if domain == "cpu":
         prefix, peak = "cpu_1", "cpu_1_cpu_peak"
     elif domain in ("memory", "leak"):
@@ -206,7 +208,11 @@ def explain(payload: dict, metadata: dict) -> dict:
     title, cause, action = EXPLANATIONS[trigger]
     culprit = select_culprit(feature, payload, metadata or {})
     if culprit:
-        pid = f" (PID {culprit['pid']})" if culprit.get("pid") not in (None, "") else ""
-        cause = f"{cause} Most likely process: {culprit['name']}{pid}."
+        count = int(culprit.get("count") or 1)
+        if count > 1:
+            cause = f"{cause} Most likely process: {culprit['name']} ({count} processes)."
+        else:
+            pid = f" (PID {culprit['pid']})" if culprit.get("pid") not in (None, "") else ""
+            cause = f"{cause} Most likely process: {culprit['name']}{pid}."
     return {"issue": title, "cause": cause, "suggested_action": action,
             "culprit": culprit, "feature": feature, "direction": direction}

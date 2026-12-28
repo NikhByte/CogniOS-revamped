@@ -61,7 +61,7 @@ class DashboardGaugeAgeTests(unittest.TestCase):
                 now=now,
             )
             self.assertIs(has_alert, True)
-            self.assertEqual(score, 76)
+            self.assertEqual(score, 55)
 
     def test_dashboard_gauge_returns_nominal_for_stale_alert(self):
         now = time.time()
@@ -105,8 +105,8 @@ class DashboardGaugeAgeTests(unittest.TestCase):
                 with patch.object(config, "ALERTS_DB_PATH", fresh_db):
                     dp.clear_dashboard_caches()
                     fresh_gauge = dp.get_os_doctor_anomaly_score()
-                    self.assertEqual(fresh_gauge["score"], 76)
-                    self.assertEqual(fresh_gauge["status"], "HIGH RISK")
+                    self.assertEqual(fresh_gauge["score"], 55)
+                    self.assertEqual(fresh_gauge["status"], "ELEVATED RISK")
             dp.clear_dashboard_caches()
 
 

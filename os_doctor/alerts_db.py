@@ -66,19 +66,41 @@ def write_to_alerts_table(data, metadata):
     Stores detected anomaly payload (raw + scaled) alongside metadata.
     data: Dictionary containing "raw" and "scaled" metrics
     metadata: Dictionary containing process/system metadata
+    Returns the new row id.
     """
     conn = create_connection(ALERTS_DB_PATH)
-    init_alerts_db(conn)
-    conn.execute(
-        f"INSERT INTO {ALERTS_TABLE_NAME} (timestamp, metadata, data) VALUES (?, ?, ?)",
-        (
-            time.time(),
-            json.dumps(metadata, separators=(',', ':')),
-            json.dumps(data, separators=(',', ':'))
+    try:
+        init_alerts_db(conn)
+        cur = conn.execute(
+            f"INSERT INTO {ALERTS_TABLE_NAME} (timestamp, metadata, data) VALUES (?, ?, ?)",
+            (
+                time.time(),
+                json.dumps(metadata, separators=(',', ':')),
+                json.dumps(data, separators=(',', ':'))
+            )
         )
-    )
-    conn.commit()
-    conn.close()
+        conn.commit()
+        return cur.lastrowid
+    finally:
+        conn.close()
+
+
+def refresh_alert_row(alert_id, data, metadata):
+    """Update an existing alert in place (same incident still going on): new time, latest values."""
+    conn = create_connection(ALERTS_DB_PATH)
+    try:
+        conn.execute(
+            f"UPDATE {ALERTS_TABLE_NAME} SET timestamp = ?, metadata = ?, data = ? WHERE id = ?",
+            (
+                time.time(),
+                json.dumps(metadata, separators=(',', ':')),
+                json.dumps(data, separators=(',', ':')),
+                int(alert_id),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 
